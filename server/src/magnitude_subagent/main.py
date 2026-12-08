@@ -192,6 +192,8 @@ def create_server(
         allow_web: bool = False,
         max_tool_calls: int = 30,
         max_model_calls: int = 20,
+        enable_subagents: bool = False,
+        max_subagent_depth: int = 2,
         wait_seconds: int = 30,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude model as an Antigravity SDK subagent."""
@@ -219,6 +221,8 @@ def create_server(
                 allow_web=allow_web,
                 max_tool_calls=max_tool_calls,
                 max_model_calls=max_model_calls,
+                enable_subagents=enable_subagents,
+                max_subagent_depth=max_subagent_depth,
             )
             try:
                 build_agent_config(req, store.save_dir)
@@ -297,6 +301,8 @@ def create_server(
                 allow_web=bool(meta.get("allow_web", False)),
                 max_tool_calls=int(meta.get("max_tool_calls", 30)),
                 max_model_calls=int(meta.get("max_model_calls", 20)),
+                enable_subagents=bool(meta.get("enable_subagents", False)),
+                max_subagent_depth=int(meta.get("max_subagent_depth", 2)),
                 conversation_id=conversation_id,
             )
             try:

@@ -73,6 +73,8 @@ class AgentRunRequest:
     allow_web: bool = False
     max_tool_calls: int = 30
     max_model_calls: int = 20
+    enable_subagents: bool = False
+    max_subagent_depth: int = 2
     conversation_id: str | None = None
 
 
@@ -219,6 +221,119 @@ def _tools_for_mode(
     return tools
 
 
+def _build_child_subagents(
+    mode: AgentMode,
+    has_workspace: bool,
+    allow_shell: bool,
+    allow_web: bool,
+    depth_allows_nesting: bool,
+) -> list[types.SubagentConfig]:
+    """Build specialized child SubagentConfig definitions inheriting the parent model."""
+    ro_tools: list[types.BuiltinTools] = [types.BuiltinTools.FINISH]
+    if mode != "chat":
+        if has_workspace:
+            ro_tools.extend(
+                [
+                    types.BuiltinTools.LIST_DIR,
+                    types.BuiltinTools.SEARCH_DIR,
+                    types.BuiltinTools.FIND_FILE,
+                    types.BuiltinTools.VIEW_FILE,
+                ]
+            )
+        if allow_web:
+            ro_tools.extend(
+                [
+                    types.BuiltinTools.SEARCH_WEB,
+                    types.BuiltinTools.READ_URL_CONTENT,
+                ]
+            )
+
+    include_coder = mode == "coding" and has_workspace
+    allowed_names = (
+        ["researcher", "reviewer", "coder"]
+        if include_coder
+        else ["researcher", "reviewer"]
+    )
+
+    if depth_allows_nesting:
+        ro_tools.append(types.BuiltinTools.INVOKE_SUBAGENT)
+        nested_allowed: list[str] | None = list(allowed_names)
+    else:
+        nested_allowed = None
+
+    subagents: list[types.SubagentConfig] = [
+        types.SubagentConfig(
+            name="researcher",
+            description=(
+                "Read-only explorer for inspecting files, searching symbols, "
+                "and gathering context without modifying files."
+            ),
+            system_instructions=(
+                "You are a focused read-only researcher. Inspect only what is "
+                "needed, cite exact file paths and facts observed, and finish "
+                "with a concise summary."
+            ),
+            capabilities=types.SubagentCapabilities(
+                enabled_tools=list(ro_tools),
+                allowed_subagents=nested_allowed,
+            ),
+        ),
+        types.SubagentConfig(
+            name="reviewer",
+            description=(
+                "Read-only code and design reviewer focused on bugs, edge cases, "
+                "security risks, and verification gaps."
+            ),
+            system_instructions=(
+                "You are a rigorous code and design reviewer. Identify concrete "
+                "bugs, risks, and missing edge cases without editing files."
+            ),
+            capabilities=types.SubagentCapabilities(
+                enabled_tools=list(ro_tools),
+                allowed_subagents=nested_allowed,
+            ),
+        ),
+    ]
+
+    if include_coder:
+        coder_tools: list[types.BuiltinTools] = [
+            types.BuiltinTools.FINISH,
+            types.BuiltinTools.LIST_DIR,
+            types.BuiltinTools.SEARCH_DIR,
+            types.BuiltinTools.FIND_FILE,
+            types.BuiltinTools.VIEW_FILE,
+            types.BuiltinTools.CREATE_FILE,
+            types.BuiltinTools.EDIT_FILE,
+        ]
+        coder_run_cmd: types.RunCommandConfig | None = None
+        if allow_shell:
+            coder_tools.append(types.BuiltinTools.RUN_COMMAND)
+            coder_run_cmd = types.RunCommandConfig(enable_sandbox=True)
+        if depth_allows_nesting:
+            coder_tools.append(types.BuiltinTools.INVOKE_SUBAGENT)
+
+        subagents.append(
+            types.SubagentConfig(
+                name="coder",
+                description=(
+                    "Focused implementation subagent for making surgical code "
+                    "edits and running verification commands within the workspace."
+                ),
+                system_instructions=(
+                    "You are a disciplined implementation engineer. Make minimal, "
+                    "surgical changes and verify them before finishing."
+                ),
+                capabilities=types.SubagentCapabilities(
+                    enabled_tools=coder_tools,
+                    allowed_subagents=nested_allowed,
+                    run_command_config=coder_run_cmd,
+                ),
+            )
+        )
+
+    return subagents
+
+
 def build_agent_config(
     req: AgentRunRequest,
     save_dir: Path,
@@ -260,6 +375,19 @@ def build_agent_config(
     if req.conversation_id:
         kwargs["conversation_id"] = req.conversation_id
 
+    child_subagents: list[types.SubagentConfig] = []
+    clamped_depth: int | None = None
+    if req.enable_subagents:
+        clamped_depth = min(max(1, int(req.max_subagent_depth)), 3)
+        child_subagents = _build_child_subagents(
+            mode=req.mode,
+            has_workspace=bool(workspaces),
+            allow_shell=req.allow_shell,
+            allow_web=req.allow_web,
+            depth_allows_nesting=clamped_depth > 1,
+        )
+        kwargs["subagents"] = child_subagents
+
     config = LocalOpenAIAgentConfig(**kwargs)
     if req.profile == "lightweight":
         config = config.lightweight()
@@ -271,6 +399,8 @@ def build_agent_config(
         allow_shell=req.allow_shell,
         allow_web=req.allow_web,
     )
+    if req.enable_subagents and types.BuiltinTools.INVOKE_SUBAGENT not in enabled_tools:
+        enabled_tools.append(types.BuiltinTools.INVOKE_SUBAGENT)
 
     sandbox_requested = bool(req.mode == "coding" and req.allow_shell)
     run_cmd_cfg = (
@@ -278,12 +408,23 @@ def build_agent_config(
     )
 
     base_caps = config.capabilities or types.CapabilitiesConfig()
-    config.capabilities = types.CapabilitiesConfig(
-        enable_subagents=False,
-        agent_behavior=base_caps.agent_behavior,
-        enabled_tools=enabled_tools,
-        run_command_config=run_cmd_cfg,
-    )
+    if req.enable_subagents:
+        config.subagents = child_subagents
+        config.capabilities = types.CapabilitiesConfig(
+            enable_subagents=True,
+            max_subagent_depth=clamped_depth,
+            allowed_subagents=[s.name for s in child_subagents],
+            agent_behavior=base_caps.agent_behavior,
+            enabled_tools=enabled_tools,
+            run_command_config=run_cmd_cfg,
+        )
+    else:
+        config.capabilities = types.CapabilitiesConfig(
+            enable_subagents=False,
+            agent_behavior=base_caps.agent_behavior,
+            enabled_tools=enabled_tools,
+            run_command_config=run_cmd_cfg,
+        )
 
     if sandbox_requested:
         config.policies = [
@@ -393,6 +534,8 @@ async def run_agent_turn(
                 "allow_web": req.allow_web,
                 "max_tool_calls": req.max_tool_calls,
                 "max_model_calls": req.max_model_calls,
+                "enable_subagents": req.enable_subagents,
+                "max_subagent_depth": req.max_subagent_depth,
             },
         )
         session_store.append_turn(
