@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -283,6 +284,115 @@ async def test_send_message_handles_corrupt_session_metadata_gracefully(tmp_path
     )
     assert res["status"] == "error"
     assert res["error"] == "corrupt_session"
+
+
+@pytest.mark.asyncio
+async def test_invoke_subagent_and_send_message_propagate_subagent_settings(tmp_path):
+    captured_requests: list[AgentRunRequest] = []
+    store = SessionStore(tmp_path)
+    conv_id = "11111111-2222-3333-4444-555555555555"
+
+    async def recording_runner(req: AgentRunRequest) -> AgentRunResult:
+        captured_requests.append(req)
+        store.save_metadata(
+            conv_id,
+            {
+                "model": req.model,
+                "base_url": req.base_url,
+                "workspace": req.workspace,
+                "mode": req.mode,
+                "profile": req.profile,
+                "skills": req.skills,
+                "mcp_servers": req.mcp_servers,
+                "system_instructions": req.system_instructions,
+                "allow_shell": req.allow_shell,
+                "allow_web": req.allow_web,
+                "max_tool_calls": req.max_tool_calls,
+                "max_model_calls": req.max_model_calls,
+                "enable_subagents": req.enable_subagents,
+                "max_subagent_depth": req.max_subagent_depth,
+            },
+        )
+        return AgentRunResult(conversation_id=conv_id, model=req.model, text="ok")
+
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    client.get_active_models = AsyncMock(return_value=["m1"])
+
+    server = create_server(
+        magnitude_client=client,
+        task_manager=TaskManager(max_concurrent=1),
+        session_store=store,
+        runner=recording_runner,
+    )
+
+    res1 = _extract_payload(
+        await server.call_tool(
+            "magnitude_invoke_subagent",
+            {
+                "prompt": "delegate task",
+                "workspace": str(tmp_path),
+                "mode": "coding",
+                "enable_subagents": True,
+                "max_subagent_depth": 2,
+                "wait_seconds": 5,
+            },
+        )
+    )
+    assert res1["status"] == "completed"
+    assert len(captured_requests) == 1
+    assert captured_requests[0].enable_subagents is True
+    assert captured_requests[0].max_subagent_depth == 2
+
+    res2 = _extract_payload(
+        await server.call_tool(
+            "magnitude_send_message",
+            {
+                "conversation_id": conv_id,
+                "message": "follow up",
+                "wait_seconds": 5,
+            },
+        )
+    )
+    assert res2["status"] == "completed"
+    assert len(captured_requests) == 2
+    assert captured_requests[1].enable_subagents is True
+    assert captured_requests[1].max_subagent_depth == 2
+
+
+@pytest.mark.asyncio
+async def test_magnitude_status_exposes_harness_and_skill_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAGNITUDE_HARNESS", "codex")
+    monkeypatch.delenv("MAGNITUDE_SKILL_ROOTS", raising=False)
+
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.get_status = AsyncMock(
+        return_value={
+            "status": "ok",
+            "base_url": "http://127.0.0.1:10100/inference/v1",
+            "active_models": ["m1"],
+            "default_model": "m1",
+            "installed_models": [{"id": "m1", "name": "M1", "status": "Ready"}],
+        }
+    )
+    server = create_server(
+        magnitude_client=client,
+        task_manager=TaskManager(max_concurrent=1),
+        session_store=SessionStore(tmp_path),
+    )
+
+    res = _extract_payload(await server.call_tool("magnitude_status", {}))
+    assert res["status"] == "ok"
+    assert res["base_url"] == "http://127.0.0.1:10100/inference/v1"
+    assert res["active_models"] == ["m1"]
+    assert res["default_model"] == "m1"
+    assert res["installed_models"] == [{"id": "m1", "name": "M1", "status": "Ready"}]
+    assert res["harness"] == "codex"
+    assert res["skill_roots"] == [
+        str(Path.home() / ".codex" / "skills"),
+        str(Path.home() / ".agents" / "skills"),
+    ]
+
 
 
 

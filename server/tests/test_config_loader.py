@@ -173,3 +173,171 @@ def test_named_skill_not_shadowed_by_cwd_folder_without_skill_md(tmp_path, monke
     assert paths == [str(real_skill)]
 
 
+def test_mcp_allowlist_loads_codex_toml_and_skips_disabled_and_self(tmp_path, capsys):
+    toml_cfg = tmp_path / "config.toml"
+    toml_cfg.write_text(
+        """
+[mcp_servers.maglocal]
+command = "uv"
+args = ["run", "magnitude-subagent"]
+
+[mcp_servers.disabled_srv]
+command = "node"
+args = ["disabled.js"]
+enabled = false
+
+[mcp_servers.docs]
+command = "python"
+args = ["docs_server.py"]
+
+[mcp_servers.docs.env]
+API_KEY = "secret"
+
+[mcp_servers.remote]
+url = "http://localhost:9000/mcp"
+""",
+        encoding="utf-8",
+    )
+
+    servers = load_allowlisted_mcp_servers(
+        ["maglocal", "docs", "remote"],
+        mcp_config_paths=[toml_cfg],
+    )
+    assert len(servers) == 2
+    assert isinstance(servers[0], types.McpStdioServer)
+    assert servers[0].name == "docs"
+    assert servers[0].command == "python"
+    assert servers[0].args == ["docs_server.py"]
+    assert servers[0].env == {"API_KEY": "secret"}
+
+    assert isinstance(servers[1], types.McpStreamableHttpServer)
+    assert servers[1].name == "remote"
+    assert servers[1].url == "http://localhost:9000/mcp"
+
+    assert "maglocal" in capsys.readouterr().err
+
+    with pytest.raises(ValueError, match="disabled_srv"):
+        load_allowlisted_mcp_servers(
+            ["disabled_srv"],
+            mcp_config_paths=[toml_cfg],
+        )
+
+
+def test_mcp_allowlist_loads_opencode_json_mcp_key(tmp_path, capsys):
+    opencode_cfg = tmp_path / "opencode.json"
+    opencode_cfg.write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "local-fs": {
+                        "type": "local",
+                        "command": ["npx", "-y", "fs-server"],
+                        "environment": {"ROOT": "/workspace"},
+                        "enabled": True,
+                    },
+                    "remote-api": {
+                        "type": "remote",
+                        "url": "https://mcp.example.com/http",
+                        "headers": {"Authorization": "Bearer tok"},
+                    },
+                    "off-srv": {
+                        "type": "local",
+                        "command": ["node", "off.js"],
+                        "enabled": False,
+                    },
+                    "alias-self": {
+                        "type": "local",
+                        "command": ["uv", "run", "magnitude-subagent"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    servers = load_allowlisted_mcp_servers(
+        ["alias-self", "local-fs", "remote-api"],
+        mcp_config_paths=[opencode_cfg],
+    )
+    assert len(servers) == 2
+    assert isinstance(servers[0], types.McpStdioServer)
+    assert servers[0].name == "local-fs"
+    assert servers[0].command == "npx"
+    assert servers[0].args == ["-y", "fs-server"]
+    assert servers[0].env == {"ROOT": "/workspace"}
+
+    assert isinstance(servers[1], types.McpStreamableHttpServer)
+    assert servers[1].name == "remote-api"
+    assert servers[1].url == "https://mcp.example.com/http"
+    assert servers[1].headers == {"Authorization": "Bearer tok"}
+
+    assert "alias-self" in capsys.readouterr().err
+
+    with pytest.raises(ValueError, match="off-srv"):
+        load_allowlisted_mcp_servers(["off-srv"], mcp_config_paths=[opencode_cfg])
+
+
+def test_mcp_allowlist_loads_claude_code_json(tmp_path, monkeypatch):
+    claude_json = tmp_path / ".claude.json"
+    claude_json.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "claude-tool": {
+                        "command": "node",
+                        "args": ["tool.js"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("MAGNITUDE_HARNESS", "claude-code")
+
+    servers = load_allowlisted_mcp_servers(["claude-tool"])
+    assert len(servers) == 1
+    assert isinstance(servers[0], types.McpStdioServer)
+    assert servers[0].name == "claude-tool"
+    assert servers[0].command == "node"
+    assert servers[0].args == ["tool.js"]
+
+
+def test_resolve_codex_skill_by_name_with_magnitude_harness(tmp_path, monkeypatch):
+    codex_skill = tmp_path / ".codex" / "skills" / "codex-helper"
+    codex_skill.mkdir(parents=True)
+    (codex_skill / "SKILL.md").write_text("---\nname: codex-helper\n---", encoding="utf-8")
+
+    antigravity_skill = tmp_path / ".gemini" / "config" / "skills" / "agy-only"
+    antigravity_skill.mkdir(parents=True)
+    (antigravity_skill / "SKILL.md").write_text("---\nname: agy-only\n---", encoding="utf-8")
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("MAGNITUDE_HARNESS", "codex")
+
+    paths = resolve_skills_paths(["codex-helper"], None)
+    assert paths == [str(codex_skill)]
+
+    with pytest.raises(ValueError, match="agy-only"):
+        resolve_skills_paths(["agy-only"], None)
+
+
+def test_skills_none_discovers_multi_harness_workspace_dirs_deduped(tmp_path):
+    ws = tmp_path / "ws"
+    agents_skills = ws / ".agents" / "skills"
+    claude_skills = ws / ".claude" / "skills"
+    cursor_skills = ws / ".cursor" / "skills"
+    codex_skills = ws / ".codex" / "skills"
+    for d in (agents_skills, claude_skills, cursor_skills, codex_skills):
+        d.mkdir(parents=True)
+
+    paths = resolve_skills_paths(None, str(ws))
+    assert paths == [
+        str(agents_skills),
+        str(claude_skills),
+        str(cursor_skills),
+        str(codex_skills),
+    ]
+
+
+

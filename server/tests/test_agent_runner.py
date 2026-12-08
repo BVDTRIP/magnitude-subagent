@@ -320,4 +320,166 @@ async def test_run_agent_turn_reads_agent_sandbox_status(tmp_path):
     assert res.sandbox_active is True
 
 
+def test_subagents_disabled_by_default(tmp_path):
+    req = AgentRunRequest(
+        prompt="fix bug",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="coding",
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert cfg.capabilities.enable_subagents is False
+    assert types.BuiltinTools.INVOKE_SUBAGENT not in (cfg.capabilities.enabled_tools or [])
+    assert cfg.subagents == []
+
+
+def test_subagents_enabled_in_coding_mode_lightweight_and_clamped(tmp_path):
+    req_high = AgentRunRequest(
+        prompt="refactor module",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="coding",
+        profile="lightweight",
+        allow_shell=True,
+        allow_web=True,
+        enable_subagents=True,
+        max_subagent_depth=99,
+    )
+    cfg_high, _ = build_agent_config(req_high, tmp_path / "sessions")
+    assert cfg_high.capabilities.enable_subagents is True
+    assert types.BuiltinTools.INVOKE_SUBAGENT in (cfg_high.capabilities.enabled_tools or [])
+    assert cfg_high.capabilities.max_subagent_depth == 3
+    sub_by_name = {s.name: s for s in cfg_high.subagents}
+    assert set(sub_by_name.keys()) == {"researcher", "reviewer", "coder"}
+    assert cfg_high.capabilities.allowed_subagents == ["researcher", "reviewer", "coder"]
+
+    coder_tools = set(sub_by_name["coder"].capabilities.enabled_tools or [])
+    assert types.BuiltinTools.RUN_COMMAND in coder_tools
+    assert types.BuiltinTools.EDIT_FILE in coder_tools
+    assert types.BuiltinTools.CREATE_FILE in coder_tools
+    assert types.BuiltinTools.INVOKE_SUBAGENT in coder_tools
+    assert sub_by_name["coder"].capabilities.run_command_config is not None
+    assert sub_by_name["coder"].capabilities.run_command_config.enable_sandbox is True
+
+    req_low = AgentRunRequest(
+        prompt="refactor module",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="coding",
+        profile="lightweight",
+        allow_shell=False,
+        enable_subagents=True,
+        max_subagent_depth=0,
+    )
+    cfg_low, _ = build_agent_config(req_low, tmp_path / "sessions")
+    assert cfg_low.capabilities.max_subagent_depth == 1
+    low_subs = {s.name: s for s in cfg_low.subagents}
+    low_coder_tools = set(low_subs["coder"].capabilities.enabled_tools or [])
+    assert types.BuiltinTools.RUN_COMMAND not in low_coder_tools
+    assert types.BuiltinTools.INVOKE_SUBAGENT not in low_coder_tools
+    assert low_subs["coder"].capabilities.run_command_config is None
+    assert low_subs["coder"].capabilities.allowed_subagents is None
+
+
+def test_subagents_enabled_in_readonly_mode_excludes_coder(tmp_path):
+    req = AgentRunRequest(
+        prompt="audit codebase",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+        allow_shell=True,
+        allow_web=True,
+        enable_subagents=True,
+        max_subagent_depth=2,
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert cfg.capabilities.enable_subagents is True
+    assert cfg.capabilities.max_subagent_depth == 2
+    sub_names = [s.name for s in cfg.subagents]
+    assert sub_names == ["researcher", "reviewer"]
+    assert "coder" not in sub_names
+    for sub in cfg.subagents:
+        tools = set(sub.capabilities.enabled_tools or [])
+        assert types.BuiltinTools.VIEW_FILE in tools
+        assert types.BuiltinTools.SEARCH_WEB in tools
+        assert types.BuiltinTools.EDIT_FILE not in tools
+        assert types.BuiltinTools.RUN_COMMAND not in tools
+
+
+def test_subagents_enabled_in_chat_mode_have_no_file_tools(tmp_path):
+    req = AgentRunRequest(
+        prompt="brainstorm architecture",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="chat",
+        allow_shell=True,
+        allow_web=True,
+        enable_subagents=True,
+        max_subagent_depth=2,
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert cfg.capabilities.enable_subagents is True
+    sub_names = [s.name for s in cfg.subagents]
+    assert sub_names == ["researcher", "reviewer"]
+    forbidden = {
+        types.BuiltinTools.LIST_DIR,
+        types.BuiltinTools.SEARCH_DIR,
+        types.BuiltinTools.FIND_FILE,
+        types.BuiltinTools.VIEW_FILE,
+        types.BuiltinTools.CREATE_FILE,
+        types.BuiltinTools.EDIT_FILE,
+        types.BuiltinTools.RUN_COMMAND,
+    }
+    for sub in cfg.subagents:
+        tools = set(sub.capabilities.enabled_tools or [])
+        assert types.BuiltinTools.FINISH in tools
+        assert tools.isdisjoint(forbidden)
+
+
+@pytest.mark.asyncio
+async def test_run_agent_turn_persists_subagent_metadata(tmp_path):
+    class FakeResp:
+        @property
+        async def tool_calls(self):
+            if False:
+                yield None
+
+        async def text(self) -> str:
+            return "done"
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.conversation_id = "conv-sub-meta"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt: str):
+            return FakeResp()
+
+    store = SessionStore(tmp_path / "sessions")
+    req = AgentRunRequest(
+        prompt="delegate",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+        enable_subagents=True,
+        max_subagent_depth=3,
+    )
+    await run_agent_turn(req, store, agent_factory=FakeAgent)
+    meta = store.load_metadata("conv-sub-meta")
+    assert meta["enable_subagents"] is True
+    assert meta["max_subagent_depth"] == 3
+
+
+
 

@@ -1,13 +1,16 @@
-"""Safe discovery of Antigravity skills_paths and allowlisted MCP servers."""
+"""Safe discovery of multi-harness skills_paths and allowlisted MCP servers."""
 
 from __future__ import annotations
 
 import json
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
 from google.antigravity import types
+
+from magnitude_subagent.harness_profiles import get_active_harness_profile
 
 
 SELF_MCP_SERVER_NAMES = frozenset({
@@ -18,12 +21,23 @@ SELF_MCP_SERVER_NAMES = frozenset({
 })
 
 
-def _default_skill_roots() -> list[Path]:
-    home = Path.home()
-    return [
-        home / ".gemini" / "config" / "skills",
-        home / ".agents" / "skills",
-    ]
+def _workspace_skill_roots(workspace: str | None) -> list[Path]:
+    if not workspace:
+        return []
+    ws = Path(workspace)
+    candidates = (
+        ws / ".agents" / "skills",
+        ws / ".claude" / "skills",
+        ws / ".cursor" / "skills",
+        ws / ".codex" / "skills",
+    )
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate.is_dir() and candidate not in seen:
+            seen.add(candidate)
+            roots.append(candidate)
+    return roots
 
 
 def resolve_skills_paths(
@@ -33,25 +47,31 @@ def resolve_skills_paths(
 ) -> list[str]:
     """Resolve skills_paths for a Magnitude subagent.
 
-    - skills=None: auto-loads only <workspace>/.agents/skills if it exists.
+    - skills=None: auto-loads existing workspace skill directories (.agents, .claude,
+      .cursor, .codex) in priority order, deduplicated.
     - skills=[]: disables all skills.
     - skills=[...]: resolves each entry as an explicit directory path or a skill name
-      under workspace/.agents/skills or global skill roots.
+      under workspace skill directories or active harness global skill roots.
     """
-    ws_skills_dir = (Path(workspace) / ".agents" / "skills") if workspace else None
+    ws_roots = _workspace_skill_roots(workspace)
 
     if skills is None:
-        if ws_skills_dir and ws_skills_dir.is_dir():
-            return [str(ws_skills_dir)]
-        return []
+        return [str(p) for p in ws_roots]
 
     if not skills:
         return []
 
+    global_roots = (
+        global_skill_roots
+        if global_skill_roots is not None
+        else list(get_active_harness_profile().skill_roots)
+    )
     roots: list[Path] = []
-    if ws_skills_dir and ws_skills_dir.is_dir():
-        roots.append(ws_skills_dir)
-    roots.extend(global_skill_roots if global_skill_roots is not None else _default_skill_roots())
+    seen_roots: set[Path] = set()
+    for root in [*ws_roots, *global_roots]:
+        if root not in seen_roots:
+            seen_roots.add(root)
+            roots.append(root)
 
     resolved: list[str] = []
     seen: set[str] = set()
@@ -97,19 +117,73 @@ def _expand_plugin_root(value: Any, plugin_root: str | None) -> Any:
     return value
 
 
+def _normalize_mcp_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(spec)
+    command = normalized.get("command")
+    if isinstance(command, list):
+        if command:
+            extra_args = [str(a) for a in command[1:]]
+            existing_args = normalized.get("args") if isinstance(normalized.get("args"), list) else []
+            normalized["command"] = str(command[0])
+            normalized["args"] = extra_args + [str(a) for a in existing_args]
+        else:
+            normalized.pop("command", None)
+    if not isinstance(normalized.get("env"), dict) and isinstance(normalized.get("environment"), dict):
+        normalized["env"] = normalized["environment"]
+    if not isinstance(normalized.get("headers"), dict) and isinstance(normalized.get("http_headers"), dict):
+        normalized["headers"] = normalized["http_headers"]
+    return normalized
+
+
 def _load_mcp_json(path: Path, plugin_root: str | None = None) -> dict[str, dict[str, Any]]:
     if not path.is_file():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
-    servers = raw.get("mcpServers", {}) if isinstance(raw, dict) else {}
-    return {
-        k: _expand_plugin_root(v, plugin_root)
-        for k, v in servers.items()
-        if isinstance(k, str) and isinstance(v, dict)
-    }
+    if not isinstance(raw, dict):
+        return {}
+
+    result: dict[str, dict[str, Any]] = {}
+    for key in ("mcpServers", "mcp"):
+        servers = raw.get(key)
+        if not isinstance(servers, dict):
+            continue
+        for k, v in servers.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            if v.get("enabled") is False:
+                continue
+            result[k] = _normalize_mcp_spec(_expand_plugin_root(v, plugin_root))
+    return result
+
+
+def _load_mcp_toml(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    servers = raw.get("mcp_servers", {}) if isinstance(raw, dict) else {}
+    if not isinstance(servers, dict):
+        return {}
+
+    result: dict[str, dict[str, Any]] = {}
+    for k, v in servers.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        if v.get("enabled") is False:
+            continue
+        result[k] = _normalize_mcp_spec(v)
+    return result
+
+
+def _load_mcp_file(path: Path, plugin_root: str | None = None) -> dict[str, dict[str, Any]]:
+    if path.suffix.lower() == ".toml":
+        return _load_mcp_toml(path)
+    return _load_mcp_json(path, plugin_root=plugin_root)
 
 
 def _disabled_plugin_names(config_json: Path) -> set[str]:
@@ -168,24 +242,40 @@ def load_allowlisted_mcp_servers(
     global_mcp_config: Path | None = None,
     plugins_dir: Path | None = None,
     config_json: Path | None = None,
+    mcp_config_paths: list[Path] | None = None,
 ) -> list[types.McpStdioServer | types.McpStreamableHttpServer]:
     """Load only explicitly allowlisted MCP servers, always stripping self."""
     if not names:
         return []
 
-    gemini_cfg_dir = Path.home() / ".gemini" / "config"
-    mcp_path = global_mcp_config if global_mcp_config is not None else gemini_cfg_dir / "mcp_config.json"
-    p_dir = plugins_dir if plugins_dir is not None else gemini_cfg_dir / "plugins"
-    cfg_json = config_json if config_json is not None else gemini_cfg_dir / "config.json"
+    if global_mcp_config is None and mcp_config_paths is None:
+        profile = get_active_harness_profile()
+        config_paths = list(profile.mcp_config_paths)
+        p_dir = plugins_dir if plugins_dir is not None else profile.plugins_dir
+        cfg_json = config_json if config_json is not None else profile.config_json
+    elif mcp_config_paths is not None:
+        config_paths = list(mcp_config_paths)
+        if global_mcp_config is not None and global_mcp_config not in config_paths:
+            config_paths.append(global_mcp_config)
+        p_dir = plugins_dir
+        cfg_json = config_json
+    else:
+        gemini_cfg_dir = Path.home() / ".gemini" / "config"
+        config_paths = [global_mcp_config] if global_mcp_config is not None else []
+        p_dir = plugins_dir if plugins_dir is not None else gemini_cfg_dir / "plugins"
+        cfg_json = config_json if config_json is not None else gemini_cfg_dir / "config.json"
 
     catalog: dict[str, dict[str, Any]] = {}
-    disabled = _disabled_plugin_names(cfg_json)
-    if p_dir.is_dir():
+    disabled = _disabled_plugin_names(cfg_json) if cfg_json is not None else set()
+    if p_dir is not None and p_dir.is_dir():
         for plugin_sub in sorted(p_dir.iterdir()):
             if not plugin_sub.is_dir() or plugin_sub.name in disabled:
                 continue
-            catalog.update(_load_mcp_json(plugin_sub / "mcp_config.json", plugin_root=str(plugin_sub)))
-    catalog.update(_load_mcp_json(mcp_path))
+            catalog.update(
+                _load_mcp_file(plugin_sub / "mcp_config.json", plugin_root=str(plugin_sub))
+            )
+    for cfg_path in reversed(config_paths):
+        catalog.update(_load_mcp_file(cfg_path))
 
     result: list[types.McpStdioServer | types.McpStreamableHttpServer] = []
     seen: set[str] = set()

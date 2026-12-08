@@ -21,6 +21,7 @@ from magnitude_subagent.agent_runner import (
     build_agent_config,
     run_agent_turn,
 )
+from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.task_manager import TaskManager
 
@@ -156,10 +157,13 @@ def create_server(
     async def magnitude_status() -> dict[str, Any]:
         """Check Magnitude reachability, active loaded models, and installed catalog."""
         try:
-            status = await client.get_status()
+            status = dict(await client.get_status())
             busy = tm.is_busy()
             if busy is not None:
                 status["busy"] = busy
+            profile = get_active_harness_profile()
+            status["harness"] = profile.name
+            status["skill_roots"] = [str(p) for p in profile.skill_roots]
             return status
         except MagnitudeError as exc:
             return _error_payload(exc.code, exc.detail)
@@ -192,6 +196,8 @@ def create_server(
         allow_web: bool = False,
         max_tool_calls: int = 30,
         max_model_calls: int = 20,
+        enable_subagents: bool = False,
+        max_subagent_depth: int = 2,
         wait_seconds: int = 30,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude model as an Antigravity SDK subagent."""
@@ -219,6 +225,8 @@ def create_server(
                 allow_web=allow_web,
                 max_tool_calls=max_tool_calls,
                 max_model_calls=max_model_calls,
+                enable_subagents=enable_subagents,
+                max_subagent_depth=max_subagent_depth,
             )
             try:
                 build_agent_config(req, store.save_dir)
@@ -297,6 +305,8 @@ def create_server(
                 allow_web=bool(meta.get("allow_web", False)),
                 max_tool_calls=int(meta.get("max_tool_calls", 30)),
                 max_model_calls=int(meta.get("max_model_calls", 20)),
+                enable_subagents=bool(meta.get("enable_subagents", False)),
+                max_subagent_depth=int(meta.get("max_subagent_depth", 2)),
                 conversation_id=conversation_id,
             )
             try:
@@ -326,8 +336,17 @@ def create_server(
     return server
 
 
-def run() -> None:
-    """Entrypoint for the `magnitude-subagent` stdio MCP server."""
+_CLI_COMMANDS = frozenset({"install", "uninstall", "harnesses", "-h", "--help"})
+
+
+def run(argv: list[str] | None = None) -> None:
+    """Entrypoint for the `magnitude-subagent` stdio MCP server and installer CLI."""
+    args = sys.argv[1:] if argv is None else argv
+    if args and args[0] in _CLI_COMMANDS:
+        from magnitude_subagent.cli_installer import cli_main
+
+        raise SystemExit(cli_main(args))
+
     logging.basicConfig(
         level=logging.WARNING,
         stream=sys.stderr,
