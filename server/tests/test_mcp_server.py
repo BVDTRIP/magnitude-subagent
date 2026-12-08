@@ -51,6 +51,7 @@ async def test_create_server_registers_six_tools_with_zero_stdout(tmp_path, caps
         "magnitude_open_chat",
         "magnitude_ui_list_sessions",
         "magnitude_ui_get_session",
+        "magnitude_ui_delete_session",
     }
     assert capsys.readouterr().out == ""
 
@@ -165,6 +166,7 @@ async def test_send_message_detects_model_mismatch_when_auto_load_false(tmp_path
     assert res["status"] == "error"
     assert res["error"] == "model_mismatch"
     assert res["expected_model"] == "model-a"
+    assert res["active_model"] == "model-b"
     assert res["active_models"] == ["model-b"]
 
 
@@ -255,5 +257,32 @@ async def test_open_chat_and_ui_session_tools_return_transcript(tmp_path):
     )
     assert detail["status"] == "ok"
     assert detail["transcript"][0]["text"] == "world"
+
+    deleted = _extract_payload(
+        await server.call_tool("magnitude_ui_delete_session", {"conversation_id": "conv-ui-1"})
+    )
+    assert deleted["status"] == "deleted"
+    assert store.list_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_send_message_handles_corrupt_session_metadata_gracefully(tmp_path):
+    store = SessionStore(tmp_path)
+    (tmp_path / "bad-conv.meta.json").write_text('{"mode": "chat"}', encoding="utf-8")
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    server = create_server(
+        magnitude_client=client,
+        task_manager=TaskManager(max_concurrent=1),
+        session_store=store,
+    )
+    res = _extract_payload(
+        await server.call_tool(
+            "magnitude_send_message",
+            {"conversation_id": "bad-conv", "message": "hello"},
+        )
+    )
+    assert res["status"] == "error"
+    assert res["error"] == "corrupt_session"
+
 
 

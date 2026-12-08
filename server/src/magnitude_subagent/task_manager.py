@@ -39,7 +39,7 @@ class _ManagedTask:
 class TaskManager:
     """Manages Magnitude subagent runs with hybrid sync/async wait and concurrency limit."""
 
-    def __init__(self, max_concurrent: int | None = None) -> None:
+    def __init__(self, max_concurrent: int | None = None, max_history: int = 100) -> None:
         if max_concurrent is None:
             raw = os.environ.get("MAGNITUDE_MAX_CONCURRENT_TASKS", "1")
             try:
@@ -47,9 +47,23 @@ class TaskManager:
             except ValueError:
                 max_concurrent = 1
         self.max_concurrent = max_concurrent
+        self.max_history = max(1, max_history)
         self._tasks: dict[str, _ManagedTask] = {}
         self._reservations: dict[str, str] = {}
         self._lock = asyncio.Lock()
+
+    def _prune_finished(self) -> None:
+        finished = [
+            (tid, entry.started_at)
+            for tid, entry in self._tasks.items()
+            if entry.asyncio_task.done()
+        ]
+        if len(finished) <= self.max_history:
+            return
+        finished.sort(key=lambda item: item[1])
+        excess = len(finished) - self.max_history
+        for tid, _ in finished[:excess]:
+            self._tasks.pop(tid, None)
 
     def _active_entries(self) -> list[_ManagedTask]:
         return [t for t in self._tasks.values() if t.status == "running" and not t.asyncio_task.done()]
@@ -197,7 +211,10 @@ class TaskManager:
             entry = _ManagedTask(task_id=task_id, model=req.model, asyncio_task=async_task)
             entry_holder.append(entry)
             self._tasks[task_id] = entry
-            async_task.add_done_callback(lambda _t: self._sync_done_state(entry))
+            def _on_done(_t: asyncio.Task[AgentRunResult]) -> None:
+                self._sync_done_state(entry)
+                self._prune_finished()
+            async_task.add_done_callback(_on_done)
 
         if wait_seconds > 0:
             await asyncio.wait({async_task}, timeout=float(wait_seconds))

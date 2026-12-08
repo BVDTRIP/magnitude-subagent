@@ -144,6 +144,14 @@ def create_server(
             "transcript": store.load_transcript(conversation_id),
         }
 
+    @server.tool(meta=APP_ONLY_META)
+    async def magnitude_ui_delete_session(conversation_id: str) -> dict[str, Any]:
+        """App-only tool: delete a saved session's metadata and transcript."""
+        deleted = store.delete_session(conversation_id)
+        if not deleted:
+            return _error_payload("unknown_conversation", f"Unknown conversation_id '{conversation_id}'.")
+        return {"status": "deleted", "conversation_id": conversation_id}
+
     @server.tool()
     async def magnitude_status() -> dict[str, Any]:
         """Check Magnitude reachability, active loaded models, and installed catalog."""
@@ -242,6 +250,14 @@ def create_server(
                 meta = store.load_metadata(conversation_id)
             except ValueError as exc:
                 return _error_payload("unknown_conversation", str(exc))
+            except OSError as exc:
+                return _error_payload("corrupt_session", str(exc))
+
+            if not isinstance(meta, dict) or not meta.get("model"):
+                return _error_payload(
+                    "corrupt_session",
+                    f"Session metadata for '{conversation_id}' is missing required 'model' field.",
+                )
 
             expected_model = str(meta["model"])
             try:
@@ -257,6 +273,7 @@ def create_server(
                         f"but Magnitude currently has {active_models} loaded. "
                         "Pass auto_load=True or call magnitude_load_model first.",
                         expected_model=expected_model,
+                        active_model=active_models[0] if active_models else None,
                         active_models=active_models,
                     )
                 try:

@@ -168,6 +168,15 @@ class SessionStore:
         sessions.sort(key=lambda s: s["updated_at"], reverse=True)
         return sessions[:limit]
 
+    def delete_session(self, conversation_id: str) -> bool:
+        """Delete stored metadata and transcript files for a conversation."""
+        removed = False
+        for path in (self._meta_path(conversation_id), self._transcript_path(conversation_id)):
+            if path.is_file():
+                path.unlink()
+                removed = True
+        return removed
+
 
 def _tools_for_mode(
     mode: AgentMode,
@@ -220,7 +229,10 @@ def build_agent_config(
 
     workspaces: list[str] = []
     if req.workspace:
-        ws_path = os.path.abspath(os.path.expanduser(req.workspace))
+        expanded = os.path.expanduser(req.workspace)
+        if not os.path.isabs(expanded):
+            raise ValueError(f"Workspace path must be absolute, got relative path: '{req.workspace}'")
+        ws_path = os.path.abspath(expanded)
         if not os.path.isdir(ws_path):
             raise ValueError(f"Workspace directory does not exist: {ws_path}")
         workspaces = [ws_path]
@@ -357,9 +369,11 @@ async def run_agent_turn(
         _emit("finalizing")
         text = await response.text()
         conv_id = str(getattr(agent, "conversation_id", None) or req.conversation_id or "")
-
-    # On Windows, OS sandbox availability is not guaranteed by SDK; report False unless confirmed.
-    sandbox_active = bool(sandbox_requested and sys.platform != "win32")
+        sdk_sbx = getattr(agent, "sandbox_status", None)
+        if sdk_sbx is not None and hasattr(sdk_sbx, "available"):
+            sandbox_active = bool(sandbox_requested and sdk_sbx.available)
+        else:
+            sandbox_active = bool(sandbox_requested and sys.platform != "win32")
 
     elapsed = round(time.monotonic() - started, 3)
 

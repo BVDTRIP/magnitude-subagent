@@ -257,3 +257,67 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
     assert any("inspect the files" in e.get("thought_preview", "") for e in events)
 
 
+def test_relative_workspace_path_is_rejected(tmp_path):
+    req = AgentRunRequest(
+        prompt="fix",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=".",
+        mode="coding",
+    )
+    with pytest.raises(ValueError, match="absolute"):
+        build_agent_config(req, tmp_path)
+
+
+def test_session_store_delete_session_removes_files(tmp_path):
+    store = SessionStore(tmp_path)
+    store.save_metadata("conv-del", {"model": "m1", "mode": "chat"})
+    store.append_turn("conv-del", {"prompt": "hi", "text": "hello"})
+    assert len(store.list_sessions()) == 1
+    assert store.delete_session("conv-del") is True
+    assert store.list_sessions() == []
+    assert store.delete_session("conv-del") is False
+
+
+@pytest.mark.asyncio
+async def test_run_agent_turn_reads_agent_sandbox_status(tmp_path):
+    class FakeSandboxStatus:
+        available = True
+
+    class FakeResp:
+        @property
+        async def tool_calls(self):
+            if False:
+                yield None
+
+        async def text(self) -> str:
+            return "ok"
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.conversation_id = "conv-sbx"
+            self.sandbox_status = FakeSandboxStatus()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt: str):
+            return FakeResp()
+
+    store = SessionStore(tmp_path / "sessions")
+    req = AgentRunRequest(
+        prompt="run",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="coding",
+        allow_shell=True,
+    )
+    res = await run_agent_turn(req, store, agent_factory=FakeAgent)
+    assert res.sandbox_active is True
+
+
+

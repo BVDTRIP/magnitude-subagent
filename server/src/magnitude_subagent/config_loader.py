@@ -57,7 +57,8 @@ def resolve_skills_paths(
     seen: set[str] = set()
     for entry in skills:
         candidate_path = Path(entry).expanduser()
-        if candidate_path.is_dir():
+        is_explicit_path = candidate_path.is_absolute() or ("/" in entry) or ("\\" in entry)
+        if candidate_path.is_dir() and (is_explicit_path or (candidate_path / "SKILL.md").is_file()):
             norm = str(candidate_path.resolve())
             if norm not in seen:
                 seen.add(norm)
@@ -151,6 +152,17 @@ def _to_sdk_mcp_server(
     raise ValueError(f"MCP server '{name}' has neither 'command' nor 'url'.")
 
 
+def _is_self_mcp_server(name: str, spec: dict[str, Any] | None = None) -> bool:
+    if name.strip().lower() in SELF_MCP_SERVER_NAMES:
+        return True
+    if isinstance(spec, dict):
+        cmd = str(spec.get("command") or "").lower()
+        args = " ".join(str(a).lower() for a in (spec.get("args") or []) if isinstance(a, (str, int, float)))
+        if "magnitude-subagent" in cmd or "magnitude-subagent" in args or "magnitude_subagent" in args:
+            return True
+    return False
+
+
 def load_allowlisted_mcp_servers(
     names: list[str] | None,
     global_mcp_config: Path | None = None,
@@ -178,7 +190,8 @@ def load_allowlisted_mcp_servers(
     result: list[types.McpStdioServer | types.McpStreamableHttpServer] = []
     seen: set[str] = set()
     for name in names:
-        if name in SELF_MCP_SERVER_NAMES:
+        spec = catalog.get(name)
+        if _is_self_mcp_server(name, spec):
             print(
                 f"[magnitude-subagent] Stripped '{name}' from child mcp_servers to prevent recursion.",
                 file=sys.stderr,
@@ -186,11 +199,11 @@ def load_allowlisted_mcp_servers(
             continue
         if name in seen:
             continue
-        if name not in catalog:
+        if spec is None:
             raise ValueError(
-                f"Unknown MCP server '{name}'. Available: {sorted(k for k in catalog if k not in SELF_MCP_SERVER_NAMES)}"
+                f"Unknown MCP server '{name}'. Available: {sorted(k for k, v in catalog.items() if not _is_self_mcp_server(k, v))}"
             )
         seen.add(name)
-        result.append(_to_sdk_mcp_server(name, catalog[name]))
+        result.append(_to_sdk_mcp_server(name, spec))
 
     return result

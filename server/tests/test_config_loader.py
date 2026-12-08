@@ -132,3 +132,44 @@ def test_mcp_allowlist_expands_plugin_root_variable(tmp_path):
     assert servers[0].args == [f"{plugin_dir}/dist/cli.js"]
     assert servers[0].env == {"ROOT": str(plugin_dir)}
 
+
+def test_mcp_allowlist_strips_case_and_aliased_self_command(tmp_path, capsys):
+    cfg = tmp_path / "mcp_config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "MAGLOCAL": {"command": "uv", "args": ["run", "other"]},
+                    "my-custom-alias": {
+                        "command": "uv",
+                        "args": ["--directory", "/x", "run", "magnitude-subagent"],
+                    },
+                    "safe-srv": {"url": "http://localhost:8080/mcp"},
+                }
+            }
+        )
+    )
+    servers = load_allowlisted_mcp_servers(
+        ["MAGLOCAL", "my-custom-alias", "safe-srv"],
+        global_mcp_config=cfg,
+        plugins_dir=tmp_path / "plugins",
+    )
+    assert [s.name for s in servers] == ["safe-srv"]
+    err = capsys.readouterr().err
+    assert "MAGLOCAL" in err and "my-custom-alias" in err
+
+
+def test_named_skill_not_shadowed_by_cwd_folder_without_skill_md(tmp_path, monkeypatch):
+    cwd_dir = tmp_path / "cwd"
+    (cwd_dir / "ponytail").mkdir(parents=True)  # plain folder, NOT a skill
+    monkeypatch.chdir(cwd_dir)
+
+    global_skills = tmp_path / "global_skills"
+    real_skill = global_skills / "ponytail"
+    real_skill.mkdir(parents=True)
+    (real_skill / "SKILL.md").write_text("---\nname: ponytail\n---")
+
+    paths = resolve_skills_paths(["ponytail"], None, [global_skills])
+    assert paths == [str(real_skill)]
+
+

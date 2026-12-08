@@ -190,3 +190,20 @@ async def test_running_task_status_exposes_live_progress():
     await tm.get_status(first["task_id"], wait_seconds=2)
 
 
+@pytest.mark.asyncio
+async def test_task_manager_prunes_oldest_finished_tasks():
+    tm = TaskManager(max_concurrent=1, max_history=2)
+
+    async def fast_runner(req: AgentRunRequest) -> AgentRunResult:
+        return AgentRunResult(conversation_id="c", model=req.model, text="ok")
+
+    r1 = await tm.start_task(_dummy_req(), fast_runner, wait_seconds=2)
+    r2 = await tm.start_task(_dummy_req(), fast_runner, wait_seconds=2)
+    r3 = await tm.start_task(_dummy_req(), fast_runner, wait_seconds=2)
+
+    assert (await tm.get_status(r1["task_id"]))["status"] == "not_found"
+    assert (await tm.get_status(r2["task_id"]))["status"] == "completed"
+    assert (await tm.get_status(r3["task_id"]))["status"] == "completed"
+
+
+

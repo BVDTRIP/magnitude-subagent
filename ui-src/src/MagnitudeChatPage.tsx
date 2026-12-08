@@ -33,6 +33,7 @@ import {
   CpuChipIcon,
   ChatBubbleLeftRightIcon,
   FolderIcon,
+  TrashIcon,
 } from '@heroicons/react/24/outline';
 
 import { themes, defaultThemeSlug } from './astryx-themes';
@@ -61,6 +62,12 @@ interface Turn {
   sandbox_active?: boolean;
   elapsed_seconds?: number;
   timestamp?: number;
+}
+
+interface InstalledModel {
+  id: string;
+  name?: string;
+  status?: string;
 }
 
 interface SessionSummary {
@@ -141,6 +148,8 @@ export default function MagnitudeChatPage() {
   const [colorMode, setColorMode] = useState<'light' | 'dark' | 'system'>('system');
   const [magnitudeStatus, setMagnitudeStatus] = useState<'loading' | 'ok' | 'error'>('loading');
   const [activeModel, setActiveModel] = useState<string>('');
+  const [installedModels, setInstalledModels] = useState<InstalledModel[]>([]);
+  const [switchingModel, setSwitchingModel] = useState<boolean>(false);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [selectedMeta, setSelectedMeta] = useState<Record<string, unknown> | null>(null);
@@ -205,6 +214,9 @@ export default function MagnitudeChatPage() {
         if (data.magnitude?.status === 'ok') {
           setMagnitudeStatus('ok');
           setActiveModel(data.magnitude.default_model || '');
+          if (Array.isArray(data.magnitude.installed_models)) {
+            setInstalledModels(data.magnitude.installed_models);
+          }
         } else if (data.magnitude?.error) {
           setMagnitudeStatus('error');
           setErrorText(data.magnitude.detail || data.magnitude.error);
@@ -246,6 +258,9 @@ export default function MagnitudeChatPage() {
         if (data.magnitude?.status === 'ok') {
           setMagnitudeStatus('ok');
           setActiveModel(data.magnitude.default_model || '');
+          if (Array.isArray(data.magnitude.installed_models)) {
+            setInstalledModels(data.magnitude.installed_models);
+          }
         } else if (data.magnitude?.error) {
           setMagnitudeStatus('error');
           setErrorText(data.magnitude.detail || data.magnitude.error);
@@ -399,6 +414,64 @@ export default function MagnitudeChatPage() {
     };
   }, [applyPayload, refreshSessions, stopPolling]);
 
+  // Visibility-aware 4s idle auto-sync so runs triggered from the main chat appear automatically.
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !runningTaskId && !sending && !switchingModel) {
+        void refreshSessions(true);
+      }
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [refreshSessions, runningTaskId, sending, switchingModel]);
+
+  const handleLoadModel = useCallback(
+    async (modelId: string) => {
+      const app = appRef.current;
+      if (!app || switchingModel || runningTaskId) return;
+      setSwitchingModel(true);
+      setErrorText(null);
+      try {
+        const res = await app.callServerTool({
+          name: 'magnitude_load_model',
+          arguments: { model_id: modelId },
+        });
+        const data = extractResultPayload(res);
+        if (data?.status === 'loaded') {
+          await refreshSessions(true);
+        } else if (data) {
+          setErrorText(data.detail || data.error || `Status: ${data.status}`);
+        }
+      } catch (err) {
+        setErrorText(`Model load failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setSwitchingModel(false);
+      }
+    },
+    [refreshSessions, runningTaskId, switchingModel],
+  );
+
+  const handleDeleteSession = useCallback(async () => {
+    const app = appRef.current;
+    if (!app || !selectedConversationId || runningTaskId) return;
+    try {
+      const res = await app.callServerTool({
+        name: 'magnitude_ui_delete_session',
+        arguments: { conversation_id: selectedConversationId },
+      });
+      const data = extractResultPayload(res);
+      if (data?.status === 'deleted') {
+        setSelectedConversationId(null);
+        setSelectedMeta(null);
+        setTranscript([]);
+        await refreshSessions(false);
+      } else if (data) {
+        setErrorText(data.detail || data.error || 'Delete failed');
+      }
+    } catch (err) {
+      setErrorText(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [refreshSessions, runningTaskId, selectedConversationId]);
+
   const handleSendFollowUp = useCallback(
     async (value: string) => {
       const app = appRef.current;
@@ -479,7 +552,16 @@ export default function MagnitudeChatPage() {
     .filter(Boolean)
     .join(' · ');
 
-  const isBusy = Boolean(runningTaskId) || sending;
+  const modelMenuItems = installedModels
+    .filter((m) => m.id && m.status !== 'Unknown')
+    .map((m) => ({
+      label: `${m.name || shortModel(m.id)} (${m.status || 'Installed'})`,
+      onClick: () => {
+        void handleLoadModel(m.id);
+      },
+    }));
+
+  const isBusy = Boolean(runningTaskId) || sending || switchingModel;
 
   return (
     <Theme theme={themes[defaultThemeSlug]} mode={colorMode}>
@@ -489,7 +571,19 @@ export default function MagnitudeChatPage() {
             <HStack gap={2} align="center">
               <Icon icon={CpuChipIcon} size="sm" />
               <Heading level={4}>Magnitude Chat</Heading>
-              <Badge variant={statusBadgeVariant} label={shortModel(activeModel)} />
+              {modelMenuItems.length > 0 && !isBusy ? (
+                <DropdownMenu
+                  button={{
+                    label: switchingModel ? 'Loading...' : shortModel(activeModel),
+                    variant: 'ghost',
+                    size: 'sm',
+                  }}
+                  items={modelMenuItems}
+                  menuMaxHeight={260}
+                />
+              ) : (
+                <Badge variant={statusBadgeVariant} label={shortModel(activeModel)} />
+              )}
             </HStack>
             <HStack gap={1} align="center">
               {sessionMenuItems.length > 0 && (
@@ -501,6 +595,17 @@ export default function MagnitudeChatPage() {
                   }}
                   items={sessionMenuItems}
                   menuMaxHeight={280}
+                />
+              )}
+              {selectedConversationId && (
+                <Button
+                  label="Delete session"
+                  variant="ghost"
+                  size="sm"
+                  icon={<Icon icon={TrashIcon} size="sm" />}
+                  isIconOnly
+                  isDisabled={isBusy}
+                  onClick={() => void handleDeleteSession()}
                 />
               )}
               <Button
