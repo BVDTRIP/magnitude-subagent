@@ -157,11 +157,14 @@ def create_server(
     async def magnitude_status() -> dict[str, Any]:
         """Check Magnitude reachability, active loaded models, and installed catalog."""
         try:
+            profile = get_active_harness_profile()
+        except ValueError as exc:
+            return _error_payload("invalid_harness", str(exc))
+        try:
             status = dict(await client.get_status())
             busy = tm.is_busy()
             if busy is not None:
                 status["busy"] = busy
-            profile = get_active_harness_profile()
             status["harness"] = profile.name
             status["skill_roots"] = [str(p) for p in profile.skill_roots]
             return status
@@ -291,6 +294,16 @@ def create_server(
 
             mode_val: AgentMode = meta.get("mode", "coding")
             profile_val: AgentProfile = meta.get("profile", "lightweight")
+            try:
+                max_tool_calls_val = int(meta.get("max_tool_calls", 30))
+                max_model_calls_val = int(meta.get("max_model_calls", 20))
+                max_depth_val = int(meta.get("max_subagent_depth", 2))
+            except (TypeError, ValueError) as exc:
+                return _error_payload(
+                    "corrupt_session",
+                    f"Session metadata for '{conversation_id}' has invalid numeric field: {exc}",
+                )
+
             req = AgentRunRequest(
                 prompt=message,
                 model=expected_model,
@@ -303,10 +316,10 @@ def create_server(
                 system_instructions=meta.get("system_instructions"),
                 allow_shell=bool(meta.get("allow_shell", False)),
                 allow_web=bool(meta.get("allow_web", False)),
-                max_tool_calls=int(meta.get("max_tool_calls", 30)),
-                max_model_calls=int(meta.get("max_model_calls", 20)),
+                max_tool_calls=max_tool_calls_val,
+                max_model_calls=max_model_calls_val,
                 enable_subagents=bool(meta.get("enable_subagents", False)),
-                max_subagent_depth=int(meta.get("max_subagent_depth", 2)),
+                max_subagent_depth=max_depth_val,
                 conversation_id=conversation_id,
             )
             try:
@@ -336,7 +349,7 @@ def create_server(
     return server
 
 
-_CLI_COMMANDS = frozenset({"install", "uninstall", "harnesses", "-h", "--help"})
+_CLI_COMMANDS = frozenset({"install", "uninstall", "harnesses", "doctor", "-h", "--help"})
 
 
 def run(argv: list[str] | None = None) -> None:

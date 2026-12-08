@@ -6,11 +6,32 @@ import asyncio
 import json
 import os
 from typing import Any, TypedDict
+from urllib.parse import urlparse
 
 import httpx
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:10100/inference/v1"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_base_url(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise MagnitudeError("invalid_base_url", f"Invalid Magnitude base URL: '{url}'.")
+    allow_remote = os.environ.get("MAGNITUDE_ALLOW_REMOTE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    host = parsed.hostname.lower()
+    if not allow_remote and host not in _LOOPBACK_HOSTS:
+        raise MagnitudeError(
+            "remote_host_blocked",
+            f"Refusing non-loopback Magnitude URL '{url}'. "
+            "Set MAGNITUDE_ALLOW_REMOTE=1 to allow remote inference hosts.",
+        )
+    return url.rstrip("/")
 
 
 class MagnitudeError(Exception):
@@ -62,7 +83,7 @@ class MagnitudeClient:
         timeout: float = 10.0,
     ) -> None:
         raw_url = base_url or os.environ.get("MAGNITUDE_BASE_URL") or DEFAULT_BASE_URL
-        self.base_url = raw_url.rstrip("/")
+        self.base_url = _validate_base_url(raw_url)
         self.api_key = api_key if api_key is not None else os.environ.get("MAGNITUDE_API_KEY")
         self.timeout = timeout
 

@@ -298,3 +298,29 @@ def test_cli_main_and_main_run_routing(tmp_path: Path, capsys, monkeypatch):
     main_module.run([])
     fake_server.run.assert_called_once_with(transport="stdio")
     assert capsys.readouterr().out == ""
+
+
+def test_doctor_reports_checks_and_cli_exit_code(tmp_path, capsys):
+    from magnitude_subagent.cli_installer import cli_main, run_doctor
+
+    report = run_doctor(home=tmp_path, base_url="http://127.0.0.1:1", check_magnitude=False)
+    assert report["status"] == "ok"
+    assert report["sdk_installed"] is True
+    assert isinstance(report["harnesses"], list)
+
+    code = cli_main(["doctor", "--json", "--home", str(tmp_path), "--offline"])
+    assert code == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["status"] == "ok"
+
+
+def test_backup_preserves_original_snapshot_across_reinstalls(tmp_path):
+    cfg = tmp_path / ".cursor" / "mcp.json"
+    cfg.parent.mkdir(parents=True)
+    original = '{"mcpServers": {"orig": {"url": "http://localhost:9000"}}}\n'
+    cfg.write_text(original, encoding="utf-8")
+
+    install_harness("cursor", home=tmp_path)
+    install_harness("cursor", home=tmp_path, server_name="mag2")
+    bak = tmp_path / ".cursor" / "mcp.json.bak"
+    assert bak.read_text(encoding="utf-8") == original

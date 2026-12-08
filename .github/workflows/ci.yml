@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync server dependencies
+        run: uv --directory server sync --dev
+
+      - name: Run unit test suite (warnings as errors)
+        run: uv --directory server run pytest -v -W error
+
+      - name: Verify CLI doctor (offline)
+        run: uv --directory server run --no-sync magnitude-subagent doctor --offline --json
+
+  privacy-and-portability:
+    name: Privacy & Portability Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fail on hardcoded personal paths or token prefixes
+        run: |
+          if git grep -n -E 'C:\\Users\\|/Users/[A-Za-z0-9_.-]+/|/home/[A-Za-z0-9_.-]+/|gho_[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{20,}' -- ':!server/tests/*' ':!server/uv.lock' ':!ui-src/package-lock.json' ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Hardcoded personal path or token prefix detected."
+            exit 1
+          fi
+
+      - name: Fail on Windows-only hook binaries
+        run: |
+          if git grep -n -E '\.venv\\Scripts\\python' -- hooks.json mcp_config.json; then
+            echo "ERROR: Windows-only venv path detected in plugin manifest."
+            exit 1
+          fi

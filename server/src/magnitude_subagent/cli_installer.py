@@ -77,7 +77,7 @@ def _render_skill_md(harness: str, server_name: str, base_url: str) -> str:
         "## Workflow\n\n"
         f"1. **Check active model:** call `magnitude_status` on `{server_name}` to verify Magnitude is reachable and see which model is loaded.\n"
         "2. **Switch model only if requested:** call `magnitude_load_model(model_id)` or pass `auto_load=True` only when explicitly asked to switch models.\n"
-        "3. **Invoke the subagent:** call `magnitude_invoke_subagent(...)` with `prompt`, absolute `workspace` (required for `coding`, recommended for `readonly`), `mode` (`\"coding\"`, `\"readonly\"`, or `\"chat\"`), `profile` (`\"lightweight\"` or `\"full\"`), optional `skills`, and optional `mcp_servers`.\n"
+        "3. **Invoke the subagent:** call `magnitude_invoke_subagent(...)` with `prompt`, absolute `workspace` (required for `coding`, recommended for `readonly`), `mode` (`\"coding\"`, `\"readonly\"`, or `\"chat\"`), `profile` (`\"lightweight\"` or `\"full\"`), optional `skills` (omit to auto-load workspace `.agents`/`.claude`/`.cursor`/`.codex` skills), optional `mcp_servers`, and optional `enable_subagents=True` with `max_subagent_depth` (`1..3`) to let the local Magnitude subagent spawn child Magnitude subagents (`researcher`, `reviewer`, `coder`).\n"
         "4. **Poll long-running tasks:** if `status` is `\"running\"`, call `magnitude_task_status(task_id, wait_seconds=30)` until finished, or `magnitude_cancel_task(task_id)` to abort.\n"
         "5. **Continue or inspect:** call `magnitude_send_message(conversation_id, message)` to continue a session, or `magnitude_open_chat(conversation_id?)` to inspect saved transcripts.\n"
     )
@@ -85,7 +85,8 @@ def _render_skill_md(harness: str, server_name: str, base_url: str) -> str:
 
 def _backup_file(path: Path) -> Path:
     backup = path.with_name(f"{path.name}.bak")
-    shutil.copy2(path, backup)
+    if not backup.exists():
+        shutil.copy2(path, backup)
     return backup
 
 
@@ -107,7 +108,7 @@ def _write_json_dict(path: Path, data: dict[str, Any]) -> None:
 
 
 def _toml_key(key: str) -> str:
-    return key if _BARE_TOML_KEY_RE.fullmatch(key) else json.dumps(key)
+    return key if _BARE_TOML_KEY_RE.fullmatch(key) else json.dumps(key, ensure_ascii=False)
 
 
 def _parse_toml_table_header(line: str) -> dict[str, Any] | None:
@@ -156,7 +157,7 @@ def _remove_codex_server_section(text: str, server_name: str) -> tuple[str, bool
 
 def _render_codex_server_block(server_name: str, args: list[str], env: dict[str, str]) -> str:
     key = _toml_key(server_name)
-    args_literal = "[" + ", ".join(json.dumps(arg) for arg in args) + "]"
+    args_literal = "[" + ", ".join(json.dumps(arg, ensure_ascii=False) for arg in args) + "]"
     lines = [
         f"[mcp_servers.{key}]",
         'command = "uv"',
@@ -165,7 +166,7 @@ def _render_codex_server_block(server_name: str, args: list[str], env: dict[str,
         f"[mcp_servers.{key}.env]",
     ]
     for env_key, env_val in env.items():
-        lines.append(f"{_toml_key(env_key)} = {json.dumps(env_val)}")
+        lines.append(f"{_toml_key(env_key)} = {json.dumps(env_val, ensure_ascii=False)}")
     return "\n".join(lines) + "\n"
 
 
@@ -324,6 +325,64 @@ def uninstall_harness(
     }
 
 
+def run_doctor(
+    *,
+    home: Path | None = None,
+    base_url: str | None = None,
+    check_magnitude: bool = True,
+) -> dict[str, Any]:
+    """Run local diagnostic checks for magnitude-subagent."""
+    import asyncio
+    import importlib.util
+
+    from magnitude_subagent.harness_profiles import get_active_harness_profile
+    from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
+
+    sdk_installed = importlib.util.find_spec("google.antigravity") is not None
+    ui_html = Path(__file__).resolve().parent / "ui" / "chat.html"
+    ui_present = ui_html.is_file() and ui_html.stat().st_size > 0
+    harnesses = detect_harnesses(home=home)
+
+    active_harness: str | None = None
+    harness_error: str | None = None
+    try:
+        active_harness = get_active_harness_profile(home=home).name
+    except ValueError as exc:
+        harness_error = str(exc)
+
+    magnitude_info: dict[str, Any] = {"checked": False}
+    healthy = sdk_installed and harness_error is None
+    if check_magnitude:
+        magnitude_info["checked"] = True
+        try:
+            client = MagnitudeClient(base_url=base_url)
+            st = asyncio.run(client.get_status())
+            magnitude_info.update(
+                {
+                    "reachable": True,
+                    "base_url": st.get("base_url"),
+                    "active_models": st.get("active_models", []),
+                    "default_model": st.get("default_model"),
+                }
+            )
+            if not st.get("active_models"):
+                healthy = False
+        except MagnitudeError as exc:
+            magnitude_info.update({"reachable": False, "error": exc.code, "detail": exc.detail})
+            healthy = False
+
+    return {
+        "status": "ok" if healthy else "degraded",
+        "python": sys.version.split()[0],
+        "sdk_installed": sdk_installed,
+        "ui_bundled": ui_present,
+        "active_harness": active_harness,
+        "harness_error": harness_error,
+        "harnesses": harnesses,
+        "magnitude": magnitude_info,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="magnitude-subagent",
@@ -359,6 +418,15 @@ def _build_parser() -> argparse.ArgumentParser:
     uninstall_p.add_argument("--dry-run", action="store_true", help="Preview without modifying files.")
     uninstall_p.add_argument("--home", type=Path, default=None, help="Override user home directory.")
     uninstall_p.add_argument("--json", action="store_true", help="Output JSON.")
+
+    doctor_p = subparsers.add_parser(
+        "doctor",
+        help="Verify SDK, harnesses, UI bundle, and live Magnitude connectivity.",
+    )
+    doctor_p.add_argument("--base-url", default=None, help="Override Magnitude inference base URL.")
+    doctor_p.add_argument("--home", type=Path, default=None, help="Override user home directory.")
+    doctor_p.add_argument("--offline", action="store_true", help="Skip live Magnitude HTTP check.")
+    doctor_p.add_argument("--json", action="store_true", help="Output JSON.")
 
     return parser
 
@@ -415,6 +483,28 @@ def cli_main(argv: list[str]) -> int:
                     f"(skill_removed={result['skill_removed']}, mcp_removed={result['mcp_removed']})"
                 )
             return 0
+
+        if args.command == "doctor":
+            report = run_doctor(
+                home=args.home,
+                base_url=args.base_url,
+                check_magnitude=not args.offline,
+            )
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(f"Status:       {report['status']}")
+                print(f"Python:       {report['python']}")
+                print(f"SDK ready:    {report['sdk_installed']}")
+                print(f"UI bundled:   {report['ui_bundled']}")
+                print(f"Harness:      {report['active_harness'] or report['harness_error']}")
+                mag = report["magnitude"]
+                if mag.get("checked"):
+                    if mag.get("reachable"):
+                        print(f"Magnitude:    reachable ({mag.get('base_url')}) active={len(mag.get('active_models', []))}")
+                    else:
+                        print(f"Magnitude:    ERROR {mag.get('error')} ({mag.get('detail')})")
+            return 0 if report["status"] == "ok" else 1
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

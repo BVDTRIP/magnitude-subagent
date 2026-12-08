@@ -19,7 +19,7 @@ Use the `magnitude-subagent` MCP tools to delegate tasks on demand to local mode
      - `"readonly"` for code exploration, review, or analysis without mutations.
      - `"chat"` for pure reasoning, writing, or drafting without filesystem tools.
    - `profile`: default to `"lightweight"` for 7B–14B models (e.g. Qwen3.5 9B) and use `"full"` for larger 30B+ models.
-   - `skills`: omit (`None`) to auto-load only `<workspace>/.agents/skills`, or pass explicit skill names/paths needed for the task — never dump all global skills onto a small local model.
+   - `skills`: omit (`None`) to auto-load workspace skill directories (`.agents/skills`, `.claude/skills`, `.cursor/skills`, `.codex/skills` when present), or pass explicit skill names/paths needed for the task — never dump all global skills onto a small local model.
    - `mcp_servers`: pass only the specific MCP server names needed for the task (recursion into `magnitude-subagent` is automatically blocked).
    - `enable_subagents` / `max_subagent_depth`: for complex multi-step tasks, set `enable_subagents=True` (and optional `max_subagent_depth` `1..3`, default `2`) so the local Magnitude subagent can delegate to specialized child Magnitude subagents (`researcher`, `reviewer`, and `coder` in `coding` mode) on the same local model.
 4. **Handle long-running tasks:** if `magnitude_invoke_subagent` returns `{"status": "running", "task_id": "..."}`, poll `magnitude_task_status(task_id, wait_seconds=30)` until `status` is `"completed"`, `"failed"`, or `"cancelled"`.

@@ -37,6 +37,12 @@ _DESTRUCTIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bdiskpart\b"),
     re.compile(r"\bmkfs(?:\.[a-z0-9]+)?\b"),
     re.compile(r"\bdd\s+if="),
+    re.compile(r"\b(?:curl|wget)\b.*\|\s*(?:sh|bash|zsh|pwsh|powershell)\b"),
+    re.compile(r"\b(?:invoke-expression|iex)\b"),
+    re.compile(r"\b(?:powershell|pwsh)\b.*\s-(?:enc|encodedcommand)\b"),
+    re.compile(r"\bchmod\b.*\s-(?:r|recursive)\b.*\b777\b"),
+    re.compile(r"\bchown\b.*\s-(?:r|recursive)\b"),
+    re.compile(r"\bsudo\b"),
 )
 
 
@@ -95,12 +101,22 @@ class SessionStore:
         self.save_dir = save_dir if save_dir is not None else DEFAULT_SESSIONS_DIR
         self.save_dir.mkdir(parents=True, exist_ok=True)
 
+    def _validate_conversation_id(self, conversation_id: str) -> str:
+        if (
+            not conversation_id
+            or ".." in conversation_id
+            or "/" in conversation_id
+            or "\\" in conversation_id
+        ):
+            raise ValueError(f"Invalid conversation_id '{conversation_id}'.")
+        return re.sub(r"[^A-Za-z0-9_.-]", "_", conversation_id)
+
     def _meta_path(self, conversation_id: str) -> Path:
-        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", conversation_id)
+        safe_id = self._validate_conversation_id(conversation_id)
         return self.save_dir / f"{safe_id}.meta.json"
 
     def _transcript_path(self, conversation_id: str) -> Path:
-        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", conversation_id)
+        safe_id = self._validate_conversation_id(conversation_id)
         return self.save_dir / f"{safe_id}.transcript.json"
 
     def save_metadata(self, conversation_id: str, meta: dict[str, Any]) -> None:
@@ -227,6 +243,7 @@ def _build_child_subagents(
     allow_shell: bool,
     allow_web: bool,
     depth_allows_nesting: bool,
+    child_behavior: types.AgentBehavior | None = None,
 ) -> list[types.SubagentConfig]:
     """Build specialized child SubagentConfig definitions inheriting the parent model."""
     ro_tools: list[types.BuiltinTools] = [types.BuiltinTools.FINISH]
@@ -257,9 +274,11 @@ def _build_child_subagents(
 
     if depth_allows_nesting:
         ro_tools.append(types.BuiltinTools.INVOKE_SUBAGENT)
-        nested_allowed: list[str] | None = list(allowed_names)
+        ro_nested_allowed: list[str] | None = ["researcher", "reviewer"]
+        coder_nested_allowed: list[str] | None = list(allowed_names)
     else:
-        nested_allowed = None
+        ro_nested_allowed = None
+        coder_nested_allowed = None
 
     subagents: list[types.SubagentConfig] = [
         types.SubagentConfig(
@@ -274,8 +293,9 @@ def _build_child_subagents(
                 "with a concise summary."
             ),
             capabilities=types.SubagentCapabilities(
+                agent_behavior=child_behavior,
                 enabled_tools=list(ro_tools),
-                allowed_subagents=nested_allowed,
+                allowed_subagents=list(ro_nested_allowed) if ro_nested_allowed is not None else None,
             ),
         ),
         types.SubagentConfig(
@@ -289,8 +309,9 @@ def _build_child_subagents(
                 "bugs, risks, and missing edge cases without editing files."
             ),
             capabilities=types.SubagentCapabilities(
+                agent_behavior=child_behavior,
                 enabled_tools=list(ro_tools),
-                allowed_subagents=nested_allowed,
+                allowed_subagents=list(ro_nested_allowed) if ro_nested_allowed is not None else None,
             ),
         ),
     ]
@@ -324,8 +345,9 @@ def _build_child_subagents(
                     "surgical changes and verify them before finishing."
                 ),
                 capabilities=types.SubagentCapabilities(
+                    agent_behavior=child_behavior,
                     enabled_tools=coder_tools,
-                    allowed_subagents=nested_allowed,
+                    allowed_subagents=list(coder_nested_allowed) if coder_nested_allowed is not None else None,
                     run_command_config=coder_run_cmd,
                 ),
             )
@@ -385,6 +407,9 @@ def build_agent_config(
             allow_shell=req.allow_shell,
             allow_web=req.allow_web,
             depth_allows_nesting=clamped_depth > 1,
+            child_behavior=(
+                types.AgentBehavior.MINIMAL if req.profile == "lightweight" else None
+            ),
         )
         kwargs["subagents"] = child_subagents
 

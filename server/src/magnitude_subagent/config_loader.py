@@ -153,7 +153,7 @@ def _load_mcp_json(path: Path, plugin_root: str | None = None) -> dict[str, dict
         for k, v in servers.items():
             if not isinstance(k, str) or not isinstance(v, dict):
                 continue
-            if v.get("enabled") is False:
+            if v.get("enabled") is False or v.get("disabled") is True:
                 continue
             result[k] = _normalize_mcp_spec(_expand_plugin_root(v, plugin_root))
     return result
@@ -232,7 +232,12 @@ def _is_self_mcp_server(name: str, spec: dict[str, Any] | None = None) -> bool:
     if isinstance(spec, dict):
         cmd = str(spec.get("command") or "").lower()
         args = " ".join(str(a).lower() for a in (spec.get("args") or []) if isinstance(a, (str, int, float)))
-        if "magnitude-subagent" in cmd or "magnitude-subagent" in args or "magnitude_subagent" in args:
+        if (
+            "magnitude-subagent" in cmd
+            or "magnitude_subagent" in cmd
+            or "magnitude-subagent" in args
+            or "magnitude_subagent" in args
+        ):
             return True
     return False
 

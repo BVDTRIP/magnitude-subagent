@@ -173,6 +173,30 @@ def test_named_skill_not_shadowed_by_cwd_folder_without_skill_md(tmp_path, monke
     assert paths == [str(real_skill)]
 
 
+def test_cline_disabled_server_and_underscore_cmd_self_stripped(tmp_path, capsys):
+    cfg = tmp_path / "mcp_settings.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "disabled-srv": {"command": "node", "args": ["a.js"], "disabled": True},
+                    "alias-bin": {"command": "/usr/local/bin/magnitude_subagent", "args": []},
+                    "ok-srv": {"url": "http://localhost:8080/mcp"},
+                }
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="disabled-srv"):
+        load_allowlisted_mcp_servers(["disabled-srv"], global_mcp_config=cfg, plugins_dir=tmp_path / "p")
+
+    servers = load_allowlisted_mcp_servers(
+        ["alias-bin", "ok-srv"], global_mcp_config=cfg, plugins_dir=tmp_path / "p"
+    )
+    assert [s.name for s in servers] == ["ok-srv"]
+    assert "alias-bin" in capsys.readouterr().err
+
+
+
 def test_mcp_allowlist_loads_codex_toml_and_skips_disabled_and_self(tmp_path, capsys):
     toml_cfg = tmp_path / "config.toml"
     toml_cfg.write_text(

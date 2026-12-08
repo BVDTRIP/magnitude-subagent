@@ -287,6 +287,46 @@ async def test_send_message_handles_corrupt_session_metadata_gracefully(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_magnitude_status_handles_invalid_harness_env_gracefully(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAGNITUDE_HARNESS", "nonexistent-harness")
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.get_status = AsyncMock(return_value={"status": "ok", "active_models": ["m1"]})
+    server = create_server(
+        magnitude_client=client,
+        task_manager=TaskManager(max_concurrent=1),
+        session_store=SessionStore(tmp_path),
+    )
+    res = _extract_payload(await server.call_tool("magnitude_status", {}))
+    assert res["status"] == "error"
+    assert res["error"] == "invalid_harness"
+
+
+@pytest.mark.asyncio
+async def test_send_message_handles_null_numeric_metadata_gracefully(tmp_path):
+    store = SessionStore(tmp_path)
+    (tmp_path / "null-meta.meta.json").write_text(
+        json.dumps({"model": "m1", "max_subagent_depth": None, "max_tool_calls": "bad"}),
+        encoding="utf-8",
+    )
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.get_active_models = AsyncMock(return_value=["m1"])
+    server = create_server(
+        magnitude_client=client,
+        task_manager=TaskManager(max_concurrent=1),
+        session_store=store,
+    )
+    res = _extract_payload(
+        await server.call_tool(
+            "magnitude_send_message",
+            {"conversation_id": "null-meta", "message": "hello"},
+        )
+    )
+    assert res["status"] == "error"
+    assert res["error"] == "corrupt_session"
+
+
+
+@pytest.mark.asyncio
 async def test_invoke_subagent_and_send_message_propagate_subagent_settings(tmp_path):
     captured_requests: list[AgentRunRequest] = []
     store = SessionStore(tmp_path)

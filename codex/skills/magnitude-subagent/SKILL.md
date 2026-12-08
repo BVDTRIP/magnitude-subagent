@@ -16,7 +16,7 @@ Use the `maglocal` MCP server tools to delegate tasks on demand to local models 
    - `workspace`: **always pass the absolute workspace path** for `coding` (required) and `readonly` tasks.
    - `mode`: `"coding"`, `"readonly"`, or `"chat"`.
    - `profile`: `"lightweight"` for 7B–14B models (or faster MoE runs) and `"full"` for larger models.
-   - `skills`: omit (`None`) to auto-load only `<workspace>/.agents/skills`, or pass explicit skill paths.
+   - `skills`: omit (`None`) to auto-load workspace skill directories (`.agents/skills`, `.claude/skills`, `.cursor/skills`, `.codex/skills` when present), or pass explicit skill names/paths.
    - `mcp_servers`: pass only specific MCP server names needed for the task (`maglocal` recursion is blocked automatically).
    - `enable_subagents` / `max_subagent_depth`: for complex multi-step tasks, set `enable_subagents=True` (and optional `max_subagent_depth` `1..3`, default `2`) so the local Magnitude subagent can delegate to specialized child Magnitude subagents (`researcher`, `reviewer`, and `coder` in `coding` mode) on the same local model.
 4. **Handle long-running tasks:** if `magnitude_invoke_subagent` returns `{"status": "running", "task_id": "..."}`, poll `magnitude_task_status(task_id, wait_seconds=30)` (which includes live `progress` with `phase`, `tool_calls`, `thought_preview`, and `last_activity_seconds_ago`) until completed.

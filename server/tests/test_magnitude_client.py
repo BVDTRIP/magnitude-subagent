@@ -155,3 +155,15 @@ async def test_get_active_models_filters_unloaded_via_cli_residency(respx_mock):
         active = await client.get_active_models()
     assert active == ["model-ready"]
 
+
+def test_remote_base_url_blocked_by_default_unless_allow_remote(monkeypatch):
+    monkeypatch.delenv("MAGNITUDE_ALLOW_REMOTE", raising=False)
+    with pytest.raises(MagnitudeError) as exc:
+        MagnitudeClient(base_url="http://192.168.1.50:10100/inference/v1")
+    assert exc.value.code == "remote_host_blocked"
+
+    monkeypatch.setenv("MAGNITUDE_ALLOW_REMOTE", "1")
+    allowed = MagnitudeClient(base_url="http://192.168.1.50:10100/inference/v1")
+    assert allowed.base_url == "http://192.168.1.50:10100/inference/v1"
+
+
