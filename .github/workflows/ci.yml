@@ -9,10 +9,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -39,14 +44,15 @@ jobs:
   privacy-and-portability:
     name: Privacy & Portability Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fail on hardcoded personal paths or token prefixes
+      - name: Fail on hardcoded personal paths, tokens, or private keys
         run: |
-          if git grep -n -E 'C:\\Users\\|/Users/[A-Za-z0-9_.-]+/|/home/[A-Za-z0-9_.-]+/|gho_[A-Za-z0-9]{10,}|AIza[A-Za-z0-9_-]{20,}' -- ':!server/tests/*' ':!server/uv.lock' ':!ui-src/package-lock.json' ':!.github/workflows/ci.yml'; then
-            echo "ERROR: Hardcoded personal path or token prefix detected."
+          if git grep -n -E 'C:\\Users\\|/Users/[A-Za-z0-9_.-]+/|/home/[A-Za-z0-9_.-]+/|gho_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY' -- ':!server/tests/*' ':!server/uv.lock' ':!ui-src/package-lock.json' ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Hardcoded personal path, token prefix, or private key detected."
             exit 1
           fi
 
@@ -56,3 +62,13 @@ jobs:
             echo "ERROR: Windows-only venv path detected in plugin manifest."
             exit 1
           fi
+
+      - name: Validate JSON manifests and environment configs
+        run: |
+          python3 -c '
+          import json, pathlib
+          for p in ["plugin.json", "hooks.json", "mcp_config.json", ".agents/skills.json", ".agents/plugins.json"]:
+              data = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{p} must be a JSON object"
+          print("All JSON manifests valid.")
+          '
