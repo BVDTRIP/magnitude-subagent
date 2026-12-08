@@ -1,3 +1,3 @@
 {
-  "install": "uv --directory server sync --dev && npm --prefix ui-src ci --no-audit --no-fund"
+  "install": "export PATH=\"$HOME/.local/bin:$PATH\" && (command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh) && uv --directory server sync --frozen --dev && npm --prefix ui-src ci --no-audit --no-fund && uv --directory server run --no-sync magnitude-subagent doctor --offline --json"
 }

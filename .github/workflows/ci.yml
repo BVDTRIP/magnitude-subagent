@@ -67,8 +67,10 @@ jobs:
         run: |
           python3 -c '
           import json, pathlib
-          for p in ["plugin.json", "hooks.json", "mcp_config.json", ".agents/skills.json", ".agents/plugins.json"]:
+          for p in ["plugin.json", "hooks.json", "mcp_config.json", ".agents/environment.json", ".agents/skills.json", ".agents/plugins.json"]:
               data = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
               assert isinstance(data, dict), f"{p} must be a JSON object"
-          print("All JSON manifests valid.")
+          skill = pathlib.Path(".agents/skills/magnitude-subagent-dev/SKILL.md").read_text(encoding="utf-8")
+          assert skill.startswith("---\n"), "Repo skill must include YAML frontmatter"
+          print("All JSON manifests and repo skills valid.")
           '
