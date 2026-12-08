@@ -26,7 +26,14 @@ from magnitude_subagent.task_manager import TaskManager
 
 
 APP_URI = "ui://magnitude-subagent/chat.html"
-INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
+AUX_PANE_UI_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Magnitude Chat"},
+        ]
+    },
+}
 PANE_UI_META: dict[str, Any] = {
     "ui": {"resourceUri": APP_URI},
     "com.google.antigravity/ui": {
@@ -170,7 +177,7 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
-    @server.tool(meta=INLINE_UI_META)
+    @server.tool(meta=AUX_PANE_UI_META)
     async def magnitude_invoke_subagent(
         prompt: str,
         workspace: str | None = None,
@@ -226,7 +233,7 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
-    @server.tool(meta=INLINE_UI_META)
+    @server.tool(meta=AUX_PANE_UI_META)
     async def magnitude_send_message(
         conversation_id: str,
         message: str,
@@ -296,7 +303,7 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
-    @server.tool()
+    @server.tool(meta=AUX_PANE_UI_META)
     async def magnitude_task_status(task_id: str, wait_seconds: int = 0) -> dict[str, Any]:
         """Check status of a running or finished Magnitude subagent task."""
         return await tm.get_status(task_id, wait_seconds=wait_seconds)
