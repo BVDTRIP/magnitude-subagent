@@ -58,8 +58,13 @@ async def test_create_server_registers_six_tools_with_zero_stdout(tmp_path, caps
     assert tools_by_name["magnitude_open_chat"].meta["ui"]["resourceUri"] == "ui://magnitude-subagent/chat.html"
     entrypoints = tools_by_name["magnitude_open_chat"].meta["com.google.antigravity/ui"]["entrypoints"]
     assert {e["type"] for e in entrypoints} == {"aux_pane", "global"}
-    assert tools_by_name["magnitude_invoke_subagent"].meta["ui"]["resourceUri"] == "ui://magnitude-subagent/chat.html"
-    assert tools_by_name["magnitude_send_message"].meta["ui"]["resourceUri"] == "ui://magnitude-subagent/chat.html"
+    # Only magnitude_open_chat should declare aux_pane/global entrypoints so Magnitude Chat appears once.
+    aux_tools = [
+        t.name
+        for t in tools
+        if t.meta and "com.google.antigravity/ui" in t.meta
+    ]
+    assert aux_tools == ["magnitude_open_chat"]
     assert tools_by_name["magnitude_ui_list_sessions"].meta["ui"]["visibility"] == ["app"]
     assert tools_by_name["magnitude_ui_get_session"].meta["ui"]["visibility"] == ["app"]
 
