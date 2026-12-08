@@ -4,9 +4,25 @@ server/.venv/
 **/*.pyc
 **/.pytest_cache/
 **/*.egg-info/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
 
 # Node / UI build deps (keep bundled chat.html committed!)
 ui-src/node_modules/
+ui-src/dist/
+
+# Secrets & local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+*.bak
 
 # OS / editors
 .DS_Store
