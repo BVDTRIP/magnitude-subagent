@@ -8,10 +8,10 @@
   },
   "dependencies": {
     "@astryxdesign/cli": "0.7.17",
-    "@astryxdesign/core": "0.7.17",
-    "@astryxdesign/theme-neutral": "0.7.17",
+    "@astryxdesign/core": "0.7.19",
+    "@astryxdesign/theme-neutral": "0.7.19",
     "@heroicons/react": "^2.2.0",
-    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@stylexjs/stylex": "^0.19.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
