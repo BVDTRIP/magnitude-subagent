@@ -18,5 +18,6 @@ Use the `maglocal` MCP server tools to delegate tasks on demand to local models 
    - `profile`: `"lightweight"` for 7B–14B models (or faster MoE runs) and `"full"` for larger models.
    - `skills`: omit (`None`) to auto-load only `<workspace>/.agents/skills`, or pass explicit skill paths.
    - `mcp_servers`: pass only specific MCP server names needed for the task (`maglocal` recursion is blocked automatically).
+   - `enable_subagents` / `max_subagent_depth`: for complex multi-step tasks, set `enable_subagents=True` (and optional `max_subagent_depth` `1..3`, default `2`) so the local Magnitude subagent can delegate to specialized child Magnitude subagents (`researcher`, `reviewer`, and `coder` in `coding` mode) on the same local model.
 4. **Handle long-running tasks:** if `magnitude_invoke_subagent` returns `{"status": "running", "task_id": "..."}`, poll `magnitude_task_status(task_id, wait_seconds=30)` (which includes live `progress` with `phase`, `tool_calls`, `thought_preview`, and `last_activity_seconds_ago`) until completed.
 5. **Continue or inspect a session:** use `magnitude_send_message(conversation_id, message)` to follow up on an existing conversation, or `magnitude_open_chat(conversation_id?)` to retrieve saved session summaries and full turn transcripts.

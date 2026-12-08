@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -357,6 +358,40 @@ async def test_invoke_subagent_and_send_message_propagate_subagent_settings(tmp_
     assert len(captured_requests) == 2
     assert captured_requests[1].enable_subagents is True
     assert captured_requests[1].max_subagent_depth == 2
+
+
+@pytest.mark.asyncio
+async def test_magnitude_status_exposes_harness_and_skill_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAGNITUDE_HARNESS", "codex")
+    monkeypatch.delenv("MAGNITUDE_SKILL_ROOTS", raising=False)
+
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.get_status = AsyncMock(
+        return_value={
+            "status": "ok",
+            "base_url": "http://127.0.0.1:10100/inference/v1",
+            "active_models": ["m1"],
+            "default_model": "m1",
+            "installed_models": [{"id": "m1", "name": "M1", "status": "Ready"}],
+        }
+    )
+    server = create_server(
+        magnitude_client=client,
+        task_manager=TaskManager(max_concurrent=1),
+        session_store=SessionStore(tmp_path),
+    )
+
+    res = _extract_payload(await server.call_tool("magnitude_status", {}))
+    assert res["status"] == "ok"
+    assert res["base_url"] == "http://127.0.0.1:10100/inference/v1"
+    assert res["active_models"] == ["m1"]
+    assert res["default_model"] == "m1"
+    assert res["installed_models"] == [{"id": "m1", "name": "M1", "status": "Ready"}]
+    assert res["harness"] == "codex"
+    assert res["skill_roots"] == [
+        str(Path.home() / ".codex" / "skills"),
+        str(Path.home() / ".agents" / "skills"),
+    ]
 
 
 

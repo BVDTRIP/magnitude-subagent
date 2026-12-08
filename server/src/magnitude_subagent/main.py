@@ -21,6 +21,7 @@ from magnitude_subagent.agent_runner import (
     build_agent_config,
     run_agent_turn,
 )
+from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.task_manager import TaskManager
 
@@ -156,10 +157,13 @@ def create_server(
     async def magnitude_status() -> dict[str, Any]:
         """Check Magnitude reachability, active loaded models, and installed catalog."""
         try:
-            status = await client.get_status()
+            status = dict(await client.get_status())
             busy = tm.is_busy()
             if busy is not None:
                 status["busy"] = busy
+            profile = get_active_harness_profile()
+            status["harness"] = profile.name
+            status["skill_roots"] = [str(p) for p in profile.skill_roots]
             return status
         except MagnitudeError as exc:
             return _error_payload(exc.code, exc.detail)
