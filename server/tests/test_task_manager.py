@@ -1,0 +1,192 @@
+"""Tests for magnitude_subagent.task_manager."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult
+from magnitude_subagent.task_manager import TaskManager
+
+
+def _dummy_req(model: str = "m1") -> AgentRunRequest:
+    return AgentRunRequest(
+        prompt="hello",
+        model=model,
+        base_url="http://127.0.0.1:10100/inference/v1",
+        mode="chat",
+    )
+
+
+@pytest.mark.asyncio
+async def test_fast_task_returns_completed_synchronously():
+    tm = TaskManager(max_concurrent=1)
+
+    async def fast_runner(req: AgentRunRequest) -> AgentRunResult:
+        return AgentRunResult(
+            conversation_id="c1",
+            model=req.model,
+            text="done",
+            tool_calls=[],
+            sandbox_active=False,
+            elapsed_seconds=0.05,
+        )
+
+    res = await tm.start_task(_dummy_req(), fast_runner, wait_seconds=5)
+    assert res["status"] == "completed"
+    assert res["text"] == "done"
+    assert res["conversation_id"] == "c1"
+    assert tm.is_busy() is None
+
+
+@pytest.mark.asyncio
+async def test_slow_task_returns_running_and_second_task_returns_busy():
+    tm = TaskManager(max_concurrent=1)
+    gate = asyncio.Event()
+
+    async def slow_runner(req: AgentRunRequest) -> AgentRunResult:
+        await gate.wait()
+        return AgentRunResult(
+            conversation_id="c1",
+            model=req.model,
+            text="finished later",
+            tool_calls=[{"name": "view_file", "args": {}}],
+            sandbox_active=False,
+            elapsed_seconds=1.2,
+        )
+
+    first = await tm.start_task(_dummy_req("qwen-9b"), slow_runner, wait_seconds=0)
+    assert first["status"] == "running"
+    assert tm.is_busy() == {"active_task_id": first["task_id"], "active_model": "qwen-9b"}
+
+    second = await tm.start_task(_dummy_req("qwen-9b"), slow_runner, wait_seconds=0)
+    assert second["status"] == "busy"
+    assert second["active_task_id"] == first["task_id"]
+    assert second["active_model"] == "qwen-9b"
+
+    gate.set()
+    done = await tm.get_status(first["task_id"], wait_seconds=2)
+    assert done["status"] == "completed"
+    assert done["text"] == "finished later"
+    assert tm.is_busy() is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_cancels_inflight_coroutine():
+    tm = TaskManager(max_concurrent=1)
+    started = asyncio.Event()
+
+    async def hanging_runner(req: AgentRunRequest) -> AgentRunResult:
+        started.set()
+        await asyncio.sleep(60)
+        raise AssertionError("should be cancelled")
+
+    first = await tm.start_task(_dummy_req(), hanging_runner, wait_seconds=0)
+    await started.wait()
+
+    cancelled = await tm.cancel_task(first["task_id"])
+    assert cancelled["status"] == "cancelled"
+    assert tm.is_busy() is None
+
+
+@pytest.mark.asyncio
+async def test_failed_task_reports_error_payload():
+    tm = TaskManager(max_concurrent=1)
+
+    async def failing_runner(req: AgentRunRequest) -> AgentRunResult:
+        raise RuntimeError("boom")
+
+    res = await tm.start_task(_dummy_req(), failing_runner, wait_seconds=5)
+    assert res["status"] == "failed"
+    assert "boom" in res["error"]
+    assert tm.is_busy() is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_task_id_returns_not_found():
+    tm = TaskManager(max_concurrent=1)
+    assert (await tm.get_status("missing"))["status"] == "not_found"
+    assert (await tm.cancel_task("missing"))["status"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_all_cancels_all_active_tasks():
+    tm = TaskManager(max_concurrent=2)
+    started = asyncio.Event()
+
+    async def hanging_runner(req: AgentRunRequest) -> AgentRunResult:
+        started.set()
+        await asyncio.sleep(60)
+        raise AssertionError("should be cancelled")
+
+    first = await tm.start_task(_dummy_req(), hanging_runner, wait_seconds=0)
+    await started.wait()
+    await tm.shutdown_all()
+    status = await tm.get_status(first["task_id"])
+    assert status["status"] == "cancelled"
+    assert tm.is_busy() is None
+
+
+@pytest.mark.asyncio
+async def test_wait_seconds_zero_reports_immediate_failure_not_running():
+    tm = TaskManager(max_concurrent=1)
+
+    async def immediate_fail(req: AgentRunRequest) -> AgentRunResult:
+        raise RuntimeError("instant boom")
+
+    res = await tm.start_task(_dummy_req(), immediate_fail, wait_seconds=0)
+    assert res["status"] == "failed"
+    assert "instant boom" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_has_active_tasks_detects_any_running_even_when_max_concurrent_gt_1():
+    tm = TaskManager(max_concurrent=2)
+    gate = asyncio.Event()
+
+    async def slow_runner(req: AgentRunRequest) -> AgentRunResult:
+        await gate.wait()
+        return AgentRunResult(conversation_id="c1", model=req.model, text="ok")
+
+    first = await tm.start_task(_dummy_req("m1"), slow_runner, wait_seconds=0)
+    assert tm.is_busy() is None
+    assert tm.has_active_tasks() == {"active_task_id": first["task_id"], "active_model": "m1"}
+    gate.set()
+    await tm.get_status(first["task_id"], wait_seconds=2)
+
+
+@pytest.mark.asyncio
+async def test_running_task_status_exposes_live_progress():
+    tm = TaskManager(max_concurrent=1)
+    gate = asyncio.Event()
+    reported = asyncio.Event()
+
+    async def streaming_runner(req: AgentRunRequest, on_progress=None) -> AgentRunResult:
+        if on_progress is not None:
+            on_progress(
+                {
+                    "phase": "thinking",
+                    "thought_chars": 120,
+                    "thought_preview": "Analyzing workspace structure...",
+                    "tool_calls": [{"name": "list_directory", "args": {}}],
+                    "text_chars": 0,
+                    "text_preview": "",
+                }
+            )
+            reported.set()
+        await gate.wait()
+        return AgentRunResult(conversation_id="c1", model=req.model, text="done")
+
+    first = await tm.start_task(_dummy_req("qwen3.8"), streaming_runner, wait_seconds=0)
+    await reported.wait()
+    st = await tm.get_status(first["task_id"], wait_seconds=0)
+    assert st["status"] == "running"
+    assert st["progress"]["phase"] == "thinking"
+    assert st["progress"]["thought_chars"] == 120
+    assert st["progress"]["tool_calls"] == [{"name": "list_directory", "args": {}}]
+    assert "last_activity_seconds_ago" in st["progress"]
+    gate.set()
+    await tm.get_status(first["task_id"], wait_seconds=2)
+
+

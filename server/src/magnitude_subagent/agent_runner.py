@@ -1,0 +1,404 @@
+"""Google Antigravity SDK agent runner targeting Magnitude's local OpenAI API."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from google.antigravity import Agent, LocalOpenAIAgentConfig, types
+from google.antigravity.hooks import policy
+
+from magnitude_subagent.config_loader import (
+    load_allowlisted_mcp_servers,
+    resolve_skills_paths,
+)
+
+
+AgentMode = Literal["coding", "readonly", "chat"]
+AgentProfile = Literal["lightweight", "full"]
+
+DEFAULT_SESSIONS_DIR = Path.home() / ".gemini" / "antigravity" / "magnitude-subagent" / "sessions"
+
+_DESTRUCTIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\brm\s+-[a-z]*[rf][a-z]*\b"),
+    re.compile(r"\b(?:remove-item|ri)\b.*\s-(?:recurse|r|force|fo)\b"),
+    re.compile(r"\bgit\s+reset\b.*\s--hard\b"),
+    re.compile(r"\bgit\s+clean\b.*\s(?:-[a-z]*f[a-z]*|--force)\b"),
+    re.compile(r"\bformat\b.*\b[a-z]:"),
+    re.compile(r"\bdel\b.*\s(?:/[a-z]*s|-(?:recurse|r))\b"),
+    re.compile(r"\b(?:rd|rmdir)\b.*\s(?:/[a-z]*s|-(?:recurse|r))\b"),
+    re.compile(r"\bshutdown\b"),
+    re.compile(r"\bdiskpart\b"),
+    re.compile(r"\bmkfs(?:\.[a-z0-9]+)?\b"),
+    re.compile(r"\bdd\s+if="),
+)
+
+
+def is_destructive_command(args: dict[str, Any]) -> bool:
+    """Return True if a `run_command` argument dict contains a destructive command.
+
+    Fails closed (returns True) if no recognized command string is present.
+    """
+    raw_cmd = ""
+    for key in ("CommandLine", "command", "command_line", "cmd"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_cmd = val
+            break
+    if not raw_cmd:
+        return True
+
+    normalized = re.sub(r"\s+", " ", raw_cmd.strip().lower())
+    return any(pat.search(normalized) for pat in _DESTRUCTIVE_PATTERNS)
+
+
+@dataclass
+class AgentRunRequest:
+    prompt: str
+    model: str
+    base_url: str
+    workspace: str | None = None
+    mode: AgentMode = "coding"
+    profile: AgentProfile = "lightweight"
+    skills: list[str] | None = None
+    mcp_servers: list[str] | None = None
+    system_instructions: str | None = None
+    allow_shell: bool = False
+    allow_web: bool = False
+    max_tool_calls: int = 30
+    max_model_calls: int = 20
+    conversation_id: str | None = None
+
+
+@dataclass
+class AgentRunResult:
+    conversation_id: str
+    model: str
+    text: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    sandbox_active: bool = False
+    elapsed_seconds: float = 0.0
+
+
+class SessionStore:
+    """Stores per-conversation metadata alongside SDK `save_dir` trajectories."""
+
+    def __init__(self, save_dir: Path | None = None) -> None:
+        self.save_dir = save_dir if save_dir is not None else DEFAULT_SESSIONS_DIR
+        self.save_dir.mkdir(parents=True, exist_ok=True)
+
+    def _meta_path(self, conversation_id: str) -> Path:
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", conversation_id)
+        return self.save_dir / f"{safe_id}.meta.json"
+
+    def _transcript_path(self, conversation_id: str) -> Path:
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", conversation_id)
+        return self.save_dir / f"{safe_id}.transcript.json"
+
+    def save_metadata(self, conversation_id: str, meta: dict[str, Any]) -> None:
+        self.save_dir.mkdir(parents=True, exist_ok=True)
+        enriched = dict(meta)
+        enriched["conversation_id"] = conversation_id
+        enriched["updated_at"] = time.time()
+        self._meta_path(conversation_id).write_text(
+            json.dumps(enriched, indent=2), encoding="utf-8"
+        )
+
+    def load_metadata(self, conversation_id: str) -> dict[str, Any]:
+        path = self._meta_path(conversation_id)
+        if not path.is_file():
+            raise ValueError(f"Unknown conversation_id '{conversation_id}'.")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def load_transcript(self, conversation_id: str) -> list[dict[str, Any]]:
+        path = self._transcript_path(conversation_id)
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def append_turn(self, conversation_id: str, turn: dict[str, Any]) -> None:
+        self.save_dir.mkdir(parents=True, exist_ok=True)
+        turns = self.load_transcript(conversation_id)
+        entry = dict(turn)
+        entry.setdefault("timestamp", time.time())
+        turns.append(entry)
+        self._transcript_path(conversation_id).write_text(
+            json.dumps(turns, indent=2), encoding="utf-8"
+        )
+
+    def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List saved Magnitude subagent sessions ordered by most recent update."""
+        if not self.save_dir.is_dir():
+            return []
+        sessions: list[dict[str, Any]] = []
+        for meta_file in self.save_dir.glob("*.meta.json"):
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            conv_id = str(meta.get("conversation_id") or meta_file.name.removesuffix(".meta.json"))
+            turns = self.load_transcript(conv_id)
+            last_turn = turns[-1] if turns else None
+            updated_at = float(meta.get("updated_at") or meta_file.stat().st_mtime)
+            sessions.append(
+                {
+                    "conversation_id": conv_id,
+                    "model": meta.get("model"),
+                    "mode": meta.get("mode", "coding"),
+                    "profile": meta.get("profile", "lightweight"),
+                    "workspace": meta.get("workspace"),
+                    "updated_at": updated_at,
+                    "turn_count": len(turns),
+                    "last_prompt": (last_turn.get("prompt", "")[:140] if last_turn else ""),
+                    "last_reply": (last_turn.get("text", "")[:140] if last_turn else ""),
+                }
+            )
+        sessions.sort(key=lambda s: s["updated_at"], reverse=True)
+        return sessions[:limit]
+
+
+def _tools_for_mode(
+    mode: AgentMode,
+    has_workspace: bool,
+    allow_shell: bool,
+    allow_web: bool,
+) -> list[types.BuiltinTools]:
+    if mode == "chat":
+        return [types.BuiltinTools.FINISH]
+
+    tools: list[types.BuiltinTools] = [types.BuiltinTools.FINISH]
+    if has_workspace:
+        tools.extend(
+            [
+                types.BuiltinTools.LIST_DIR,
+                types.BuiltinTools.SEARCH_DIR,
+                types.BuiltinTools.FIND_FILE,
+                types.BuiltinTools.VIEW_FILE,
+            ]
+        )
+
+    if mode == "coding":
+        tools.extend(
+            [
+                types.BuiltinTools.CREATE_FILE,
+                types.BuiltinTools.EDIT_FILE,
+            ]
+        )
+        if allow_shell:
+            tools.append(types.BuiltinTools.RUN_COMMAND)
+
+    if allow_web:
+        tools.extend(
+            [
+                types.BuiltinTools.SEARCH_WEB,
+                types.BuiltinTools.READ_URL_CONTENT,
+            ]
+        )
+
+    return tools
+
+
+def build_agent_config(
+    req: AgentRunRequest,
+    save_dir: Path,
+) -> tuple[LocalOpenAIAgentConfig, bool]:
+    """Construct a `LocalOpenAIAgentConfig` enforcing profile, mode, and safety policies."""
+    if req.mode == "coding" and not req.workspace:
+        raise ValueError("coding mode requires an explicit absolute 'workspace' path.")
+
+    workspaces: list[str] = []
+    if req.workspace:
+        ws_path = os.path.abspath(os.path.expanduser(req.workspace))
+        if not os.path.isdir(ws_path):
+            raise ValueError(f"Workspace directory does not exist: {ws_path}")
+        workspaces = [ws_path]
+
+    skills_paths = resolve_skills_paths(req.skills, workspaces[0] if workspaces else None)
+    mcp_servers = load_allowlisted_mcp_servers(req.mcp_servers)
+
+    save_dir.mkdir(parents=True, exist_ok=True)
+    kwargs: dict[str, Any] = {
+        "model": req.model,
+        "base_url": req.base_url,
+        "workspaces": workspaces,
+        "save_dir": str(save_dir),
+        "budget_config": types.BudgetConfig(
+            max_tool_calls=req.max_tool_calls,
+            max_model_calls=req.max_model_calls,
+        ),
+    }
+    if skills_paths:
+        kwargs["skills_paths"] = skills_paths
+    if mcp_servers:
+        kwargs["mcp_servers"] = mcp_servers
+    if req.system_instructions:
+        kwargs["system_instructions"] = req.system_instructions
+    if req.conversation_id:
+        kwargs["conversation_id"] = req.conversation_id
+
+    config = LocalOpenAIAgentConfig(**kwargs)
+    if req.profile == "lightweight":
+        config = config.lightweight()
+
+    # Apply mode tool cap AFTER profile so mode always governs capabilities.
+    enabled_tools = _tools_for_mode(
+        mode=req.mode,
+        has_workspace=bool(workspaces),
+        allow_shell=req.allow_shell,
+        allow_web=req.allow_web,
+    )
+
+    sandbox_requested = bool(req.mode == "coding" and req.allow_shell)
+    run_cmd_cfg = (
+        types.RunCommandConfig(enable_sandbox=True) if sandbox_requested else None
+    )
+
+    base_caps = config.capabilities or types.CapabilitiesConfig()
+    config.capabilities = types.CapabilitiesConfig(
+        enable_subagents=False,
+        agent_behavior=base_caps.agent_behavior,
+        enabled_tools=enabled_tools,
+        run_command_config=run_cmd_cfg,
+    )
+
+    if sandbox_requested:
+        config.policies = [
+            policy.deny(
+                "run_command",
+                when=is_destructive_command,
+                name="deny_destructive_shell",
+            ),
+            policy.workspace_only(workspaces),
+            policy.allow_all(),
+        ]
+    else:
+        config.policies = [policy.confirm_run_command()]
+
+    return config, sandbox_requested
+
+
+async def run_agent_turn(
+    req: AgentRunRequest,
+    session_store: SessionStore,
+    agent_factory: Any = Agent,
+    on_progress: Any = None,
+) -> AgentRunResult:
+    """Execute one turn against a Magnitude-backed Antigravity SDK Agent."""
+    started = time.monotonic()
+    config, sandbox_requested = build_agent_config(req, session_store.save_dir)
+
+    tool_calls_log: list[dict[str, Any]] = []
+    thought_buf = ""
+    text_buf = ""
+    thought_chars = 0
+    text_chars = 0
+
+    def _emit(phase: str) -> None:
+        if on_progress is None:
+            return
+        on_progress(
+            {
+                "phase": phase,
+                "tool_calls": list(tool_calls_log),
+                "thought_chars": thought_chars,
+                "thought_preview": thought_buf[-240:],
+                "text_chars": text_chars,
+                "text_preview": text_buf[-240:],
+            }
+        )
+
+    _emit("starting")
+    async with agent_factory(config=config) as agent:
+        response = await agent.chat(req.prompt)
+        if hasattr(response, "chunks"):
+            async for chunk in response.chunks:
+                if isinstance(chunk, types.Thought):
+                    delta = getattr(chunk, "text", "") or ""
+                    thought_chars += len(delta)
+                    thought_buf = (thought_buf + delta)[-600:]
+                    _emit("thinking")
+                elif isinstance(chunk, types.ToolCall):
+                    tool_calls_log.append(
+                        {
+                            "name": getattr(chunk, "name", str(chunk)),
+                            "args": getattr(chunk, "args", {}),
+                        }
+                    )
+                    _emit("tool_call")
+                elif isinstance(chunk, types.ToolResult):
+                    _emit("tool_result")
+                else:
+                    delta = getattr(chunk, "text", None)
+                    if isinstance(delta, str) and delta:
+                        text_chars += len(delta)
+                        text_buf = (text_buf + delta)[-600:]
+                        _emit("responding")
+        else:
+            async for call in response.tool_calls:
+                tool_calls_log.append(
+                    {
+                        "name": getattr(call, "name", str(call)),
+                        "args": getattr(call, "args", {}),
+                    }
+                )
+                _emit("tool_call")
+        _emit("finalizing")
+        text = await response.text()
+        conv_id = str(getattr(agent, "conversation_id", None) or req.conversation_id or "")
+
+    # On Windows, OS sandbox availability is not guaranteed by SDK; report False unless confirmed.
+    sandbox_active = bool(sandbox_requested and sys.platform != "win32")
+
+    elapsed = round(time.monotonic() - started, 3)
+
+    if conv_id:
+        session_store.save_metadata(
+            conv_id,
+            {
+                "model": req.model,
+                "base_url": req.base_url,
+                "workspace": req.workspace,
+                "mode": req.mode,
+                "profile": req.profile,
+                "skills": req.skills,
+                "mcp_servers": req.mcp_servers,
+                "system_instructions": req.system_instructions,
+                "allow_shell": req.allow_shell,
+                "allow_web": req.allow_web,
+                "max_tool_calls": req.max_tool_calls,
+                "max_model_calls": req.max_model_calls,
+            },
+        )
+        session_store.append_turn(
+            conv_id,
+            {
+                "prompt": req.prompt,
+                "text": text,
+                "tool_calls": tool_calls_log,
+                "model": req.model,
+                "mode": req.mode,
+                "sandbox_active": sandbox_active,
+                "elapsed_seconds": elapsed,
+            },
+        )
+
+    return AgentRunResult(
+        conversation_id=conv_id,
+        model=req.model,
+        text=text,
+        tool_calls=tool_calls_log,
+        sandbox_active=sandbox_active,
+        elapsed_seconds=elapsed,
+    )

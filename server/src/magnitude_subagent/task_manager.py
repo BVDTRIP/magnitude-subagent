@@ -1,0 +1,246 @@
+"""Async task registry, fail-fast concurrency guard, cancellation, and cleanup."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import os
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult
+
+
+@dataclass
+class _ManagedTask:
+    task_id: str
+    model: str
+    asyncio_task: asyncio.Task[AgentRunResult]
+    started_at: float = field(default_factory=time.monotonic)
+    last_activity_at: float = field(default_factory=time.monotonic)
+    status: str = "running"
+    progress: dict[str, Any] = field(
+        default_factory=lambda: {
+            "phase": "starting",
+            "tool_calls": [],
+            "thought_chars": 0,
+            "thought_preview": "",
+            "text_chars": 0,
+            "text_preview": "",
+        }
+    )
+    result: AgentRunResult | None = None
+    error: str | None = None
+
+
+class TaskManager:
+    """Manages Magnitude subagent runs with hybrid sync/async wait and concurrency limit."""
+
+    def __init__(self, max_concurrent: int | None = None) -> None:
+        if max_concurrent is None:
+            raw = os.environ.get("MAGNITUDE_MAX_CONCURRENT_TASKS", "1")
+            try:
+                max_concurrent = max(1, int(raw))
+            except ValueError:
+                max_concurrent = 1
+        self.max_concurrent = max_concurrent
+        self._tasks: dict[str, _ManagedTask] = {}
+        self._reservations: dict[str, str] = {}
+        self._lock = asyncio.Lock()
+
+    def _active_entries(self) -> list[_ManagedTask]:
+        return [t for t in self._tasks.values() if t.status == "running" and not t.asyncio_task.done()]
+
+    def has_active_tasks(self) -> dict[str, Any] | None:
+        """Return active task/reservation info if ANY task or model load is in progress."""
+        active = self._active_entries()
+        if active:
+            first = active[0]
+            return {
+                "active_task_id": first.task_id,
+                "active_model": first.model,
+            }
+        if self._reservations:
+            res_id, res_model = next(iter(self._reservations.items()))
+            return {
+                "active_task_id": res_id,
+                "active_model": res_model,
+            }
+        return None
+
+    def is_busy(self) -> dict[str, Any] | None:
+        """Return active task info if concurrency limit is reached, else None."""
+        active = self._active_entries()
+        total_in_flight = len(active) + len(self._reservations)
+        if total_in_flight >= self.max_concurrent:
+            if active:
+                first = active[0]
+                return {
+                    "active_task_id": first.task_id,
+                    "active_model": first.model,
+                }
+            res_id, res_model = next(iter(self._reservations.items()))
+            return {
+                "active_task_id": res_id,
+                "active_model": res_model,
+            }
+        return None
+
+    async def try_reserve(self, label: str = "preflight", exclusive: bool = False) -> tuple[str | None, dict[str, Any] | None]:
+        """Atomically reserve a concurrency slot (or exclusive lock for model loading)."""
+        async with self._lock:
+            conflict = self.has_active_tasks() if exclusive else self.is_busy()
+            if conflict is not None:
+                return None, conflict
+            token = f"res-{uuid.uuid4().hex[:8]}"
+            self._reservations[token] = label
+            return token, None
+
+    async def release_reservation(self, token: str | None) -> None:
+        if token is None:
+            return
+        async with self._lock:
+            self._reservations.pop(token, None)
+
+    @staticmethod
+    def _sync_done_state(entry: _ManagedTask) -> None:
+        """Synchronize entry fields if its asyncio.Task has already completed."""
+        t = entry.asyncio_task
+        if not t.done():
+            return
+        if t.cancelled():
+            entry.status = "cancelled"
+        else:
+            exc = t.exception()
+            if exc is not None:
+                entry.status = "failed"
+                entry.error = f"{type(exc).__name__}: {exc}"
+            else:
+                entry.status = "completed"
+                entry.result = t.result()
+
+    def _format_entry(self, entry: _ManagedTask) -> dict[str, Any]:
+        self._sync_done_state(entry)
+        elapsed = round(time.monotonic() - entry.started_at, 3)
+        if entry.status == "completed" and entry.result is not None:
+            return {
+                "status": "completed",
+                "task_id": entry.task_id,
+                "conversation_id": entry.result.conversation_id,
+                "model": entry.result.model,
+                "text": entry.result.text,
+                "tool_calls": entry.result.tool_calls,
+                "sandbox_active": entry.result.sandbox_active,
+                "elapsed_seconds": entry.result.elapsed_seconds,
+            }
+        if entry.status == "failed":
+            return {
+                "status": "failed",
+                "task_id": entry.task_id,
+                "model": entry.model,
+                "error": entry.error or "Unknown error",
+                "elapsed_seconds": elapsed,
+            }
+        if entry.status == "cancelled":
+            return {
+                "status": "cancelled",
+                "task_id": entry.task_id,
+                "model": entry.model,
+                "elapsed_seconds": elapsed,
+            }
+        progress_view = dict(entry.progress)
+        progress_view["last_activity_seconds_ago"] = round(
+            max(0.0, time.monotonic() - entry.last_activity_at), 1
+        )
+        return {
+            "status": "running",
+            "task_id": entry.task_id,
+            "model": entry.model,
+            "elapsed_seconds": elapsed,
+            "progress": progress_view,
+        }
+
+    async def start_task(
+        self,
+        req: AgentRunRequest,
+        runner: Callable[[AgentRunRequest], Awaitable[AgentRunResult]],
+        wait_seconds: int = 30,
+        reservation_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Start a subagent run, waiting up to `wait_seconds` before returning `running`."""
+        async with self._lock:
+            if reservation_token is not None:
+                self._reservations.pop(reservation_token, None)
+            busy = self.is_busy()
+            if busy is not None:
+                return {"status": "busy", **busy}
+
+            task_id = uuid.uuid4().hex[:12]
+            entry_holder: list[_ManagedTask] = []
+
+            def _on_progress(update: dict[str, Any]) -> None:
+                if entry_holder:
+                    entry_holder[0].progress = dict(update)
+                    entry_holder[0].last_activity_at = time.monotonic()
+
+            accepts_progress = "on_progress" in inspect.signature(runner).parameters
+
+            async def _wrapped() -> AgentRunResult:
+                if accepts_progress:
+                    return await runner(req, on_progress=_on_progress)  # type: ignore[call-arg]
+                return await runner(req)
+
+            async_task = asyncio.create_task(_wrapped(), name=f"magnitude-task-{task_id}")
+            entry = _ManagedTask(task_id=task_id, model=req.model, asyncio_task=async_task)
+            entry_holder.append(entry)
+            self._tasks[task_id] = entry
+            async_task.add_done_callback(lambda _t: self._sync_done_state(entry))
+
+        if wait_seconds > 0:
+            await asyncio.wait({async_task}, timeout=float(wait_seconds))
+        else:
+            await asyncio.sleep(0)
+
+        return self._format_entry(entry)
+
+    async def get_status(self, task_id: str, wait_seconds: int = 0) -> dict[str, Any]:
+        """Return task state, optionally long-polling up to `wait_seconds`."""
+        entry = self._tasks.get(task_id)
+        if entry is None:
+            return {"status": "not_found", "task_id": task_id}
+
+        if wait_seconds > 0 and not entry.asyncio_task.done():
+            await asyncio.wait({entry.asyncio_task}, timeout=float(wait_seconds))
+
+        return self._format_entry(entry)
+
+    async def cancel_task(self, task_id: str) -> dict[str, Any]:
+        """Cancel an in-flight task and wait for its coroutine cleanup."""
+        entry = self._tasks.get(task_id)
+        if entry is None:
+            return {"status": "not_found", "task_id": task_id}
+
+        if not entry.asyncio_task.done():
+            entry.asyncio_task.cancel()
+            try:
+                await entry.asyncio_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        return self._format_entry(entry)
+
+    async def shutdown_all(self) -> None:
+        """Cancel all active tasks cleanly on server shutdown."""
+        active = self._active_entries()
+        for entry in active:
+            entry.asyncio_task.cancel()
+        if active:
+            await asyncio.gather(
+                *(entry.asyncio_task for entry in active),
+                return_exceptions=True,
+            )
+            for entry in active:
+                self._sync_done_state(entry)

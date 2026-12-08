@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "maglocal": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "${PLUGIN_ROOT}/server",
+        "run",
+        "--no-sync",
+        "magnitude-subagent"
+      ],
+      "env": {
+        "MAGNITUDE_BASE_URL": "http://127.0.0.1:10100/inference/v1",
+        "MAGNITUDE_MAX_CONCURRENT_TASKS": "1"
+      }
+    }
+  }
+}

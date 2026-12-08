@@ -1,0 +1,325 @@
+"""MCP Stdio server exposing local Magnitude models as Antigravity subagents."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+from mcp.server.mcpserver import MCPServer
+
+from magnitude_subagent.agent_runner import (
+    AgentMode,
+    AgentProfile,
+    AgentRunRequest,
+    AgentRunResult,
+    SessionStore,
+    build_agent_config,
+    run_agent_turn,
+)
+from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
+from magnitude_subagent.task_manager import TaskManager
+
+
+APP_URI = "ui://magnitude-subagent/chat.html"
+INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
+PANE_UI_META: dict[str, Any] = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "Magnitude Chat"},
+            {"type": "global", "title": "Magnitude Chat"},
+        ]
+    },
+}
+APP_ONLY_META: dict[str, Any] = {"ui": {"visibility": ["app"]}}
+_DEFAULT_UI_HTML_PATH = Path(__file__).parent / "ui" / "chat.html"
+
+
+def _load_ui_html() -> str:
+    override = os.environ.get("MAGNITUDE_APP_HTML")
+    path = Path(override) if override else _DEFAULT_UI_HTML_PATH
+    if path.is_file():
+        return path.read_text(encoding="utf-8")
+    return "<!doctype html><html><body><p>Magnitude Chat UI not built yet.</p></body></html>"
+
+
+def _error_payload(code: str, detail: str, **extra: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {"status": "error", "error": code, "detail": detail}
+    payload.update(extra)
+    return payload
+
+
+def create_server(
+    magnitude_client: MagnitudeClient | None = None,
+    task_manager: TaskManager | None = None,
+    session_store: SessionStore | None = None,
+    runner: Callable[[AgentRunRequest], Awaitable[AgentRunResult]] | None = None,
+) -> MCPServer:
+    """Create and configure the `magnitude-subagent` MCP server."""
+    client = magnitude_client or MagnitudeClient()
+    tm = task_manager or TaskManager()
+    store = session_store or SessionStore()
+
+    async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
+        return await run_agent_turn(req, store, on_progress=on_progress)
+
+    active_runner = runner or _default_runner
+
+    @asynccontextmanager
+    async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await tm.shutdown_all()
+
+    server = MCPServer("magnitude-subagent", lifespan=_lifespan)
+
+    @server.resource(
+        APP_URI,
+        name="Magnitude Subagent Chat",
+        mime_type="text/html;profile=mcp-app",
+        meta={"ui": {"prefersBorder": False}},
+    )
+    def magnitude_chat_app_html() -> str:
+        """Interactive MCP App UI for viewing and continuing Magnitude subagent chats."""
+        return _load_ui_html()
+
+    @server.tool(title="Magnitude Chat", meta=PANE_UI_META)
+    async def magnitude_open_chat(conversation_id: str | None = None) -> dict[str, Any]:
+        """Open the Magnitude Subagent Chat panel (side pane or sidebar)."""
+        sessions = store.list_sessions()
+        selected_id = conversation_id or (sessions[0]["conversation_id"] if sessions else None)
+        transcript = store.load_transcript(selected_id) if selected_id else []
+        meta_info: dict[str, Any] | None = None
+        if selected_id:
+            try:
+                meta_info = store.load_metadata(selected_id)
+            except ValueError:
+                meta_info = None
+        try:
+            mag_status = await client.get_status()
+        except MagnitudeError as exc:
+            mag_status = _error_payload(exc.code, exc.detail)
+
+        return {
+            "status": "ok",
+            "view": "magnitude_chat",
+            "magnitude": mag_status,
+            "busy": tm.has_active_tasks(),
+            "sessions": sessions,
+            "selected_conversation_id": selected_id,
+            "selected_meta": meta_info,
+            "transcript": transcript,
+        }
+
+    @server.tool(meta=APP_ONLY_META)
+    async def magnitude_ui_list_sessions() -> dict[str, Any]:
+        """App-only tool: return Magnitude status, active task state, and saved sessions."""
+        try:
+            mag_status = await client.get_status()
+        except MagnitudeError as exc:
+            mag_status = _error_payload(exc.code, exc.detail)
+        return {
+            "status": "ok",
+            "magnitude": mag_status,
+            "busy": tm.has_active_tasks(),
+            "sessions": store.list_sessions(),
+        }
+
+    @server.tool(meta=APP_ONLY_META)
+    async def magnitude_ui_get_session(conversation_id: str) -> dict[str, Any]:
+        """App-only tool: return metadata and full turn transcript for a session."""
+        try:
+            meta_info = store.load_metadata(conversation_id)
+        except ValueError as exc:
+            return _error_payload("unknown_conversation", str(exc))
+        return {
+            "status": "ok",
+            "conversation_id": conversation_id,
+            "meta": meta_info,
+            "transcript": store.load_transcript(conversation_id),
+        }
+
+    @server.tool()
+    async def magnitude_status() -> dict[str, Any]:
+        """Check Magnitude reachability, active loaded models, and installed catalog."""
+        try:
+            status = await client.get_status()
+            busy = tm.is_busy()
+            if busy is not None:
+                status["busy"] = busy
+            return status
+        except MagnitudeError as exc:
+            return _error_payload(exc.code, exc.detail)
+
+    @server.tool()
+    async def magnitude_load_model(model_id: str) -> dict[str, Any]:
+        """Load a specific Magnitude model by ID. Blocked if any subagent task is running."""
+        token, conflict = await tm.try_reserve(label=f"loading:{model_id}", exclusive=True)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+        try:
+            return await client.load_model(model_id)
+        except MagnitudeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        finally:
+            await tm.release_reservation(token)
+
+    @server.tool(meta=INLINE_UI_META)
+    async def magnitude_invoke_subagent(
+        prompt: str,
+        workspace: str | None = None,
+        model: str | None = None,
+        auto_load: bool = False,
+        mode: Literal["coding", "readonly", "chat"] = "coding",
+        profile: Literal["lightweight", "full"] = "lightweight",
+        skills: list[str] | None = None,
+        mcp_servers: list[str] | None = None,
+        system_instructions: str | None = None,
+        allow_shell: bool = False,
+        allow_web: bool = False,
+        max_tool_calls: int = 30,
+        max_model_calls: int = 20,
+        wait_seconds: int = 30,
+    ) -> dict[str, Any]:
+        """Invoke a local Magnitude model as an Antigravity SDK subagent."""
+        token, conflict = await tm.try_reserve(label=model or "active-model", exclusive=False)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+
+        try:
+            try:
+                resolved_model = await client.resolve_model(model, auto_load=auto_load)
+            except MagnitudeError as exc:
+                return _error_payload(exc.code, exc.detail)
+
+            req = AgentRunRequest(
+                prompt=prompt,
+                model=resolved_model,
+                base_url=client.base_url,
+                workspace=workspace,
+                mode=mode,
+                profile=profile,
+                skills=skills,
+                mcp_servers=mcp_servers,
+                system_instructions=system_instructions,
+                allow_shell=allow_shell,
+                allow_web=allow_web,
+                max_tool_calls=max_tool_calls,
+                max_model_calls=max_model_calls,
+            )
+            try:
+                build_agent_config(req, store.save_dir)
+            except ValueError as exc:
+                return _error_payload("invalid_request", str(exc))
+
+            reserved = token
+            token = None  # Ownership transferred to start_task
+            return await tm.start_task(
+                req, active_runner, wait_seconds=wait_seconds, reservation_token=reserved
+            )
+        finally:
+            await tm.release_reservation(token)
+
+    @server.tool(meta=INLINE_UI_META)
+    async def magnitude_send_message(
+        conversation_id: str,
+        message: str,
+        auto_load: bool = False,
+        wait_seconds: int = 30,
+    ) -> dict[str, Any]:
+        """Continue an existing Magnitude subagent conversation by conversation_id."""
+        token, conflict = await tm.try_reserve(label=f"resume:{conversation_id}", exclusive=False)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+
+        try:
+            try:
+                meta = store.load_metadata(conversation_id)
+            except ValueError as exc:
+                return _error_payload("unknown_conversation", str(exc))
+
+            expected_model = str(meta["model"])
+            try:
+                active_models = await client.get_active_models()
+            except MagnitudeError as exc:
+                return _error_payload(exc.code, exc.detail)
+
+            if expected_model not in active_models:
+                if not auto_load:
+                    return _error_payload(
+                        "model_mismatch",
+                        f"Session '{conversation_id}' uses model '{expected_model}', "
+                        f"but Magnitude currently has {active_models} loaded. "
+                        "Pass auto_load=True or call magnitude_load_model first.",
+                        expected_model=expected_model,
+                        active_models=active_models,
+                    )
+                try:
+                    await client.load_model(expected_model)
+                except MagnitudeError as exc:
+                    return _error_payload(exc.code, exc.detail)
+
+            mode_val: AgentMode = meta.get("mode", "coding")
+            profile_val: AgentProfile = meta.get("profile", "lightweight")
+            req = AgentRunRequest(
+                prompt=message,
+                model=expected_model,
+                base_url=str(meta.get("base_url") or client.base_url),
+                workspace=meta.get("workspace"),
+                mode=mode_val,
+                profile=profile_val,
+                skills=meta.get("skills"),
+                mcp_servers=meta.get("mcp_servers"),
+                system_instructions=meta.get("system_instructions"),
+                allow_shell=bool(meta.get("allow_shell", False)),
+                allow_web=bool(meta.get("allow_web", False)),
+                max_tool_calls=int(meta.get("max_tool_calls", 30)),
+                max_model_calls=int(meta.get("max_model_calls", 20)),
+                conversation_id=conversation_id,
+            )
+            try:
+                build_agent_config(req, store.save_dir)
+            except ValueError as exc:
+                return _error_payload("invalid_request", str(exc))
+
+            reserved = token
+            token = None
+            return await tm.start_task(
+                req, active_runner, wait_seconds=wait_seconds, reservation_token=reserved
+            )
+        finally:
+            await tm.release_reservation(token)
+
+    @server.tool()
+    async def magnitude_task_status(task_id: str, wait_seconds: int = 0) -> dict[str, Any]:
+        """Check status of a running or finished Magnitude subagent task."""
+        return await tm.get_status(task_id, wait_seconds=wait_seconds)
+
+    @server.tool()
+    async def magnitude_cancel_task(task_id: str) -> dict[str, Any]:
+        """Cancel an in-flight Magnitude subagent task."""
+        return await tm.cancel_task(task_id)
+
+    server._magnitude_task_manager = tm  # type: ignore[attr-defined]
+    return server
+
+
+def run() -> None:
+    """Entrypoint for the `magnitude-subagent` stdio MCP server."""
+    logging.basicConfig(
+        level=logging.WARNING,
+        stream=sys.stderr,
+        format="[magnitude-subagent] %(levelname)s %(message)s",
+    )
+    server = create_server()
+    server.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    run()

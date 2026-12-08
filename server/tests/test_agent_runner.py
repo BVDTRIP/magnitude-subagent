@@ -1,0 +1,259 @@
+"""Tests for magnitude_subagent.agent_runner."""
+
+from __future__ import annotations
+
+import pytest
+from google.antigravity import types
+
+from magnitude_subagent.agent_runner import (
+    AgentRunRequest,
+    SessionStore,
+    build_agent_config,
+    is_destructive_command,
+    run_agent_turn,
+)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "rm -rf /",
+        "rm -fr ./something",
+        "REMOVE-ITEM   -Recurse -Force C:\\Users",
+        "git reset --hard HEAD~5",
+        "git clean -fdx",
+        "format C:",
+        "del /s /q C:\\temp",
+        "del /q /s C:\\temp",
+        "del C:\\temp /s",
+        "rd /s /q C:\\temp",
+        "rd /q /s C:\\temp",
+        "rmdir /q /s C:\\temp",
+        "ri -Recurse -Force C:\\temp",
+        "Remove-Item -r -fo C:\\temp",
+        "git clean -d -f",
+        "git clean --force",
+        "git reset -q --hard",
+        "format /q C:",
+        "shutdown /s /t 0",
+        "diskpart",
+    ],
+)
+def test_destructive_command_denylist_blocks_variants(cmd):
+    assert is_destructive_command({"CommandLine": cmd}) is True
+
+
+def test_destructive_command_fails_closed_on_missing_key():
+    assert is_destructive_command({}) is True
+    assert is_destructive_command({"unknown_key": "echo hi"}) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "pytest tests/ -v",
+        "git status",
+        "python -c \"print('hello')\"",
+        "dir",
+    ],
+)
+def test_safe_commands_allowed(cmd):
+    assert is_destructive_command({"CommandLine": cmd}) is False
+
+
+def test_coding_mode_requires_workspace(tmp_path):
+    req = AgentRunRequest(
+        prompt="fix bug",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=None,
+        mode="coding",
+    )
+    with pytest.raises(ValueError, match="workspace"):
+        build_agent_config(req, tmp_path)
+
+
+def test_readonly_without_workspace_disables_file_tools(tmp_path):
+    req = AgentRunRequest(
+        prompt="analyze",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=None,
+        mode="readonly",
+        allow_web=False,
+    )
+    cfg, _ = build_agent_config(req, tmp_path)
+    assert cfg.workspaces == []
+    assert types.BuiltinTools.VIEW_FILE not in cfg.capabilities.enabled_tools
+    assert types.BuiltinTools.EDIT_FILE not in cfg.capabilities.enabled_tools
+    assert types.BuiltinTools.FINISH in cfg.capabilities.enabled_tools
+
+
+def test_readonly_with_workspace_enables_read_tools_and_workspace(tmp_path):
+    req = AgentRunRequest(
+        prompt="inspect",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+        allow_web=True,
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    enabled = set(cfg.capabilities.enabled_tools)
+    assert types.BuiltinTools.LIST_DIR in enabled
+    assert types.BuiltinTools.VIEW_FILE in enabled
+    assert types.BuiltinTools.SEARCH_WEB in enabled
+    assert types.BuiltinTools.READ_URL_CONTENT in enabled
+    assert types.BuiltinTools.EDIT_FILE not in enabled
+    assert types.BuiltinTools.RUN_COMMAND not in enabled
+    assert cfg.workspaces == [str(tmp_path)]
+
+
+def test_profile_applied_before_mode_tool_cap(tmp_path):
+    req = AgentRunRequest(
+        prompt="hello",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="chat",
+        profile="full",
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert set(cfg.capabilities.enabled_tools) == {types.BuiltinTools.FINISH}
+
+
+def test_coding_allow_shell_enables_sandbox_and_denylist(tmp_path):
+    req = AgentRunRequest(
+        prompt="run tests",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="coding",
+        allow_shell=True,
+    )
+    cfg, sandbox_requested = build_agent_config(req, tmp_path / "sessions")
+    assert sandbox_requested is True
+    assert types.BuiltinTools.RUN_COMMAND in cfg.capabilities.enabled_tools
+    assert types.BuiltinTools.EDIT_FILE in cfg.capabilities.enabled_tools
+    assert cfg.capabilities.run_command_config is not None
+    assert cfg.capabilities.run_command_config.enable_sandbox is True
+    assert cfg.budget_config.max_tool_calls == 30
+    assert cfg.budget_config.max_model_calls == 20
+    # Workspace containment must remain enabled even when allow_shell=True (Critical #2).
+    policy_names = [getattr(p, "name", "") for p in (cfg.policies or [])]
+    assert any("workspace" in n for n in policy_names)
+
+
+def test_session_store_roundtrip(tmp_path):
+    store = SessionStore(tmp_path)
+    store.save_metadata("conv-123", {"model": "m1", "workspace": "C:\\repo", "mode": "coding"})
+    loaded = store.load_metadata("conv-123")
+    assert loaded["model"] == "m1"
+    assert loaded["workspace"] == "C:\\repo"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_turn_persists_metadata_and_collects_tool_calls(tmp_path):
+    class FakeToolCall:
+        def __init__(self, name: str, args: dict):
+            self.name = name
+            self.args = args
+
+    class FakeResponse:
+        @property
+        async def tool_calls(self):
+            yield FakeToolCall("list_directory", {"path": str(tmp_path)})
+
+        async def text(self) -> str:
+            return "Found 3 files."
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.config = config
+            self.conversation_id = "conv-abc"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt: str):
+            return FakeResponse()
+
+    store = SessionStore(tmp_path / "sessions")
+    req = AgentRunRequest(
+        prompt="list files",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+    )
+    result = await run_agent_turn(req, store, agent_factory=FakeAgent)
+    assert result.conversation_id == "conv-abc"
+    assert result.text == "Found 3 files."
+    assert result.tool_calls == [{"name": "list_directory", "args": {"path": str(tmp_path)}}]
+    meta = store.load_metadata("conv-abc")
+    assert meta["model"] == "m1"
+    assert meta["mode"] == "readonly"
+    transcript = store.load_transcript("conv-abc")
+    assert len(transcript) == 1
+    assert transcript[0]["prompt"] == "list files"
+    assert transcript[0]["text"] == "Found 3 files."
+    assert transcript[0]["tool_calls"] == [{"name": "list_directory", "args": {"path": str(tmp_path)}}]
+    sessions = store.list_sessions()
+    assert len(sessions) == 1
+    assert sessions[0]["conversation_id"] == "conv-abc"
+    assert sessions[0]["turn_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
+    from google.antigravity.types import Thought, ToolCall
+
+    class FakeTextChunk:
+        def __init__(self, text: str):
+            self.text = text
+
+    class FakeChunkResponse:
+        @property
+        async def chunks(self):
+            yield Thought(text="Let me inspect the files first.", step_index=0)
+            yield ToolCall(id="tc1", name="list_directory", args={"path": str(tmp_path)}, step_index=1)
+            yield FakeTextChunk("All done!")
+
+        async def text(self) -> str:
+            return "All done!"
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.conversation_id = "conv-live"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt: str):
+            return FakeChunkResponse()
+
+    events: list[dict] = []
+    store = SessionStore(tmp_path / "sessions")
+    req = AgentRunRequest(
+        prompt="inspect",
+        model="qwen3.8",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+    )
+    res = await run_agent_turn(req, store, agent_factory=FakeAgent, on_progress=events.append)
+    assert res.text == "All done!"
+    assert res.tool_calls == [{"name": "list_directory", "args": {"path": str(tmp_path)}}]
+    phases = [e["phase"] for e in events]
+    assert "thinking" in phases
+    assert "tool_call" in phases
+    assert "responding" in phases
+    assert any("inspect the files" in e.get("thought_preview", "") for e in events)
+
+

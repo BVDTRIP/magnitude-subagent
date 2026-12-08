@@ -1,0 +1,4 @@
+{
+  "name": "magnitude-subagent",
+  "description": "Invoke local Magnitude models on demand as full-capability Antigravity SDK subagents with tools, skills, selective MCP servers, and session continuity."
+}

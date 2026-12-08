@@ -1,0 +1,11 @@
+{
+  "magnitude-subagent-trigger": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "server\\.venv\\Scripts\\python.exe hooks\\pre_invocation.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

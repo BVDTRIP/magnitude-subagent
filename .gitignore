@@ -1,0 +1,13 @@
+# Python / uv
+server/.venv/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/*.egg-info/
+
+# Node / UI build deps (keep bundled chat.html committed!)
+ui-src/node_modules/
+
+# OS / editors
+.DS_Store
+Thumbs.db
