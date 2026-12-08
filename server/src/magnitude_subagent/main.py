@@ -326,8 +326,17 @@ def create_server(
     return server
 
 
-def run() -> None:
-    """Entrypoint for the `magnitude-subagent` stdio MCP server."""
+_CLI_COMMANDS = frozenset({"install", "uninstall", "harnesses", "-h", "--help"})
+
+
+def run(argv: list[str] | None = None) -> None:
+    """Entrypoint for the `magnitude-subagent` stdio MCP server and installer CLI."""
+    args = sys.argv[1:] if argv is None else argv
+    if args and args[0] in _CLI_COMMANDS:
+        from magnitude_subagent.cli_installer import cli_main
+
+        raise SystemExit(cli_main(args))
+
     logging.basicConfig(
         level=logging.WARNING,
         stream=sys.stderr,
