@@ -35,3 +35,11 @@ uv --directory server run --no-sync magnitude-subagent doctor --offline --json
 - Work on a dedicated feature/fix branch and merge into `main` via Pull Request after all CI checks (`Test (ubuntu-latest)`, `Test (macos-latest)`, `Test (windows-latest)`, `Privacy & Portability Audit`) pass.
 - Never run destructive Git commands (`git reset --hard`, `git push --force` to `main`) without explicit user authorization.
 - Keep commits small, focused, and easy to revert.
+
+## 5. Environment Setup (Remote Agents & Local)
+
+- **Automatic Cloud Bootstrap (`.agents/environment.json`)**: Every fresh Antigravity Remote Agents session runs `.agents/environment.json` to ensure `uv` is installed, sync locked Python dev dependencies (`uv --directory server sync --frozen --dev`), install `ui-src` dependencies (`npm --prefix ui-src ci --no-audit --no-fund`), and verify health with `magnitude-subagent doctor --offline --json`.
+- **Skills & Plugins Visibility**:
+  - **Local Antigravity environments** discover `.agents/skills.json` (`skills/`, `~/.gemini/config/skills`), `.agents/plugins.json` (`~/.gemini/config/plugins`), `.agents/skills/`, and `AGENTS.md`.
+  - **Remote Agents (Cloud)** automatically load `AGENTS.md` and repository skills committed under `.agents/skills/` (including `.agents/skills/magnitude-subagent-dev/SKILL.md`). Local-only `~/.gemini/config/` directories are not mounted in cloud VMs; upload personal skills via **Customizations > Skills > + Add Skill** and add cloud plugins via **Customizations > Marketplace**.
+- **Secrets**: Never hardcode credentials or API keys in `.agents/environment.json`. Use Antigravity **Network secrets** or **Environment variables** in Project Settings.
