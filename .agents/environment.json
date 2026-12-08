@@ -1,0 +1,3 @@
+{
+  "install": "uv --directory server sync --dev && npm --prefix ui-src ci --no-audit --no-fund"
+}
