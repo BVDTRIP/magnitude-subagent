@@ -1,84 +1,51 @@
+<p align="center">
+  <img src="docs/assets/hero.svg" width="880" alt="magnitude-subagent — Local Magnitude models across MCP clients">
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#nested-delegation">Nested delegation</a> ·
+  <a href="#environment-variables">Configuration</a> ·
+  <a href="#mcp-tools">MCP tools</a> ·
+  <a href="#development--testing">Development</a>
+</p>
+
 # magnitude-subagent
 
-An open-source **multi-harness MCP server & Antigravity plugin** that lets AI coding agents invoke **local Magnitude models** on demand as full-capability autonomous subagents — complete with file/search/shell tools, `SKILL.md` loading, selective MCP server mounting, nested child subagents, live progress streaming, multi-turn persistence, and an interactive **Magnitude Chat** MCP App UI.
+Delegate tasks from your coding client to a local [Magnitude](https://magnitude.dev) model over MCP. The server runs agent turns with the `google-antigravity` SDK and Magnitude’s OpenAI-compatible endpoint. It supports coding, read-only and chat modes, live task progress, and resumable sessions.
 
-Powered by the official **`google-antigravity` Python SDK** (`LocalOpenAIAgentConfig`) pointing at [Magnitude](https://magnitude.dev)'s local OpenAI-compatible inference server (`http://127.0.0.1:10100/inference/v1`).
+## Quickstart
 
-## Features
-
-- **Real Subagents on Local Models**: Runs `localharness` with Magnitude as the LLM brain (`coding`, `readonly`, and `chat` modes; `lightweight` and `full` profiles).
-- **Multi-Harness Support**: Works across `antigravity`, `codex`, `claude-code`, `cursor`, `opencode`, `cline`, and `generic` MCP clients with a one-command CLI installer (`harnesses`, `install`, `uninstall`) and cross-harness skill/MCP discovery.
-- **Nested / Multi-Subagent Delegation**: Pass `enable_subagents=True` and `max_subagent_depth` (`1..3`, default `2`) to let a Magnitude subagent spawn specialized local child subagents (`researcher`, `reviewer`, and `coder` in `coding` mode) on the same local Magnitude model.
-- **Interactive `Magnitude Chat` MCP App UI**: Native Antigravity side-pane (`+` menu), left sidebar, and inline chat view built with `@modelcontextprotocol/ext-apps` — browse sessions, inspect expandable tool calls, watch live thinking/tool progress, cancel tasks, and send follow-up messages directly to the local model.
-- **Live Progress Streaming**: `magnitude_task_status` reports real-time `phase` (`starting` → `thinking` → `tool_call` → `responding`), `tool_calls`, `thought_preview`, `text_preview`, and `last_activity_seconds_ago`.
-- **On-Demand `/magnitude-subagent` Hook**: Automatically injects delegation instructions and the active workspace path when you type `/magnitude-subagent` (zero overhead on normal messages).
-- **Safety & Reliability Guardrails**:
-  - Strict `policy.workspace_only` containment for file tools even when `allow_shell=True`.
-  - Fail-closed destructive shell command denylist (`rm -rf`, `Remove-Item -Recurse -Force`, `git reset --hard`, `git clean -fdx`, `del /s`, `format`, etc.).
-  - Anti-recursion filter stripping `maglocal` / `magnitude-subagent` from child `mcp_servers`.
-  - Fail-fast concurrency lock (`MAGNITUDE_MAX_CONCURRENT_TASKS=1`) and `model_mismatch` protection on session resume.
-  - Proper MCP `lifespan` teardown so child `localharness` processes are cleaned up on shutdown.
-
-## Repository Structure
-
-```text
-magnitude-subagent/
-├── plugin.json                     # Antigravity plugin manifest
-├── mcp_config.json                 # Antigravity MCP server config (uses ${PLUGIN_ROOT})
-├── hooks.json                      # Antigravity PreInvocation hook for /magnitude-subagent
-├── hooks/
-│   └── pre_invocation.py
-├── skills/
-│   └── magnitude-subagent/
-│       └── SKILL.md                # Antigravity skill
-├── server/                         # Isolated uv Python MCP server (google-antigravity + mcp)
-│   ├── pyproject.toml
-│   ├── src/magnitude_subagent/
-│   │   ├── main.py                 # MCPServer (stdio), CLI dispatch & MCP App UI resource/tools
-│   │   ├── agent_runner.py         # LocalOpenAIAgentConfig builder, child subagents, policies, session store
-│   │   ├── cli_installer.py        # Multi-harness CLI (`harnesses`, `install`, `uninstall`)
-│   │   ├── harness_profiles.py     # Harness profile registry & env resolution
-│   │   ├── magnitude_client.py     # Magnitude HTTP + CLI Ready-model discovery & loading
-│   │   ├── config_loader.py        # Multi-harness skills_paths & allowlisted MCP server loader
-│   │   ├── task_manager.py         # Hybrid sync/async runner, live progress, concurrency guard
-│   │   └── ui/chat.html            # Pre-built single-file MCP App UI bundle
-│   ├── tests/                      # 104 unit tests (pytest + respx)
-│   └── scripts/                    # Phase 0 spike & live E2E MCP smoke test
-├── ui-src/                         # TypeScript source & esbuild single-file bundler for chat.html
-└── codex/                          # Codex skill & UserPromptSubmit hook adapter
-```
-
-## Prerequisites
-
-- [Magnitude](https://magnitude.dev) running locally (`http://127.0.0.1:10100`) with at least one model loaded (`Ready`).
-- [`uv`](https://docs.astral.sh/uv/) (Python package & venv manager).
-- Node.js 20+ (only if rebuilding `ui-src/`).
-
-## Multi-Harness Support & Installation
-
-Supported harnesses: `antigravity`, `codex`, `claude-code`, `cursor`, `opencode`, `cline`, `generic`.
-
-### One-Command CLI Installer
-
-After cloning the repository and syncing `server/`:
+Start Magnitude with a model in the `Ready` state. You need [uv](https://docs.astral.sh/uv/) and Python 3.11–3.13 for the server. Node.js 20+ and npm are needed only to rebuild the chat UI.
 
 ```bash
+git clone https://github.com/BVDTRIP/magnitude-subagent.git
+cd magnitude-subagent
 uv --directory server sync
-
-# List supported harnesses and auto-detected paths on this machine
 uv --directory server run magnitude-subagent harnesses
-
-# Preview changes without modifying any files
-uv --directory server run magnitude-subagent install <harness> --dry-run
-
-# Install SKILL.md and MCP config entry (creates .bak backup if config exists)
-uv --directory server run magnitude-subagent install <harness>
-
-# Uninstall SKILL.md and MCP config entry
-uv --directory server run magnitude-subagent uninstall <harness>
 ```
 
-For `generic`, `install generic` writes the skill under `~/.agents/skills/magnitude-subagent/SKILL.md` and prints a standard `mcpServers` JSON snippet you can paste into any MCP-compatible client.
+Choose the installer profile for your client. This example previews the Codex changes before writing them.
+
+```bash
+uv --directory server run magnitude-subagent install codex --dry-run
+uv --directory server run magnitude-subagent install codex
+```
+
+| Client | Installer profile |
+|---|---|
+| Antigravity | `antigravity` |
+| Codex | `codex` |
+| Claude Code | `claude-code` |
+| Cursor | `cursor` |
+| OpenCode | `opencode` |
+| Cline | `cline` |
+| Other MCP clients | `generic` |
+
+The installer writes a skill and registers the server as `maglocal` by default. It backs up an existing config file with a `.bak` suffix. The `generic` profile writes the skill under `~/.agents/skills/magnitude-subagent/` and prints a JSON snippet for manual registration.
+
+Reload your client and call `magnitude_status` to check the active harness and model. Then call `magnitude_invoke_subagent` with a prompt. To remove an installer-managed registration, run `uv --directory server run magnitude-subagent uninstall codex` with the profile you installed.
 
 ### Antigravity Quickstart
 
@@ -92,18 +59,71 @@ For `generic`, `install generic` writes the skill under `~/.agents/skills/magnit
    ```
 3. Reload Antigravity (or open a new chat).
    - Type `/magnitude-subagent <your task>` to delegate immediately.
-   - Open **Magnitude Chat** from the side pane `+` menu or left sidebar.
+   - Open **Magnitude Chat** from the side pane `+` menu or the global app entry.
 
 ### Codex Quickstart
 
-1. Run the one-command installer:
+1. From a checkout with a synced server environment, run the installer:
    ```bash
    uv --directory ~/.gemini/config/plugins/magnitude-subagent/server run magnitude-subagent install codex
    ```
-   (Or register manually with `codex mcp add maglocal ...` and copy `codex/skills/magnitude-subagent/SKILL.md` to `~/.codex/skills/magnitude-subagent/SKILL.md`.)
 2. Optionally copy `codex/hooks/magnitude_subagent_prompt_submit.py` → `~/.codex/hooks/magnitude_subagent_prompt_submit.py` and add the `UserPromptSubmit` entry to `~/.codex/hooks.json` (approve the hook when Codex prompts on first run).
 
-## Nested / Multi-Subagent Delegation
+<details>
+<summary>Manual Codex MCP registration</summary>
+
+Run from the checkout root after syncing the Python environment. Use the absolute path to this checkout’s `server` directory so the command works from any workspace.
+
+```bash
+codex mcp add maglocal \
+  --env MAGNITUDE_BASE_URL=http://127.0.0.1:10100/inference/v1 \
+  --env MAGNITUDE_MAX_CONCURRENT_TASKS=1 \
+  -- uv --directory "$PWD/server" run --no-sync magnitude-subagent
+```
+
+Install the [Codex skill](codex/skills/magnitude-subagent/SKILL.md) under `~/.codex/skills/magnitude-subagent/`.
+
+</details>
+
+## Agent workflow
+
+- **Task execution** supports `coding`, `readonly` and `chat` modes with `lightweight` and `full` profiles. The runner can load skills and selectively mount allowlisted MCP servers.
+- **Progress and continuity** come from `magnitude_task_status` and `magnitude_send_message`. Poll for phases, tool calls and response previews. Resume by conversation ID with model consistency checks.
+- **Magnitude Chat** is an Antigravity MCP App with live progress, session history, follow-ups, cancellation, saved-session deletion and model switching when idle.
+- **Workspace controls** include workspace-scoped file tools, a destructive-command denylist, filtering self-references from mounted MCP servers, and a concurrency limit. Server shutdown cleans up managed tasks.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI["Installer CLI"] -->|registers MCP and skill| Host["Coding client"]
+    CLI --> Profiles["Harness profiles"]
+    Host -->|MCP over stdio| MCP["MCP server"]
+    MCP -->|serves app| Chat["Magnitude Chat"]
+    Chat -->|calls MCP tools| MCP
+    MCP --> Models["Model discovery and loading"]
+    MCP --> Tasks["Task manager"]
+    Tasks --> Runner["Agent runner"]
+    Runner --> Config["Skills and allowlisted MCP loading"]
+    Config --> Profiles
+    Runner --> Sessions["Session store"]
+    Runner --> SDK["Antigravity SDK"]
+    SDK -->|optional bounded delegation| Children["Local child subagents"]
+    SDK -->|inference| Magnitude["Local Magnitude"]
+    Children -->|same model| Magnitude
+    Models -->|HTTP and CLI| Magnitude
+```
+
+| Module | Responsibility |
+|---|---|
+| [CLI installer](server/src/magnitude_subagent/cli_installer.py) | Lists supported profiles and installs or removes client configuration and skills. |
+| [Harness profiles](server/src/magnitude_subagent/harness_profiles.py) and [config loader](server/src/magnitude_subagent/config_loader.py) | Resolve client-specific paths, discover skills and read allowlisted MCP configuration from JSON or TOML. |
+| [MCP server](server/src/magnitude_subagent/main.py) and [task manager](server/src/magnitude_subagent/task_manager.py) | Register tools, reserve capacity, run tasks, report progress and handle cancellation. |
+| [Agent runner](server/src/magnitude_subagent/agent_runner.py) | Configures SDK tools and policies, defines nested roles, and persists conversations. |
+| [Model client](server/src/magnitude_subagent/magnitude_client.py) | Checks Magnitude reachability and discovers or loads models. |
+| [Magnitude Chat](ui-src/src/MagnitudeChatPage.tsx) | React and Astryx MCP App. [Vite](ui-src/vite.config.ts) builds the single HTML file served by the MCP server. |
+
+## Nested delegation
 
 For complex multi-step tasks (e.g. exploring a module, implementing a change, and reviewing it), set `enable_subagents=True` on `magnitude_invoke_subagent`. The parent local Magnitude subagent can then dispatch specialized child subagents running on the **same local Magnitude model**:
 
@@ -138,12 +158,12 @@ Control nesting depth with `max_subagent_depth` (`1..3`, default `2`). Depth `1`
 ## Development & Testing
 
 ```bash
-# Run unit test suite (104 tests)
+# Run the unit test suite
 uv --directory server sync --dev
 uv --directory server run pytest -v
 
 # Rebuild the single-file Magnitude Chat UI
-cd ui-src && npm install && npm run build
+(cd ui-src && npm install && npm run build)
 
 # Run live end-to-end MCP stdio smoke test (requires Magnitude running)
 uv --directory server run python scripts/smoke_mcp_e2e.py
