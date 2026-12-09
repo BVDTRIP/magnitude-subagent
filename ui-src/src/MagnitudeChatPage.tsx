@@ -23,11 +23,9 @@ import {
   ChatMessageList,
   ChatMessageMetadata,
   ChatToolCalls,
-  type ChatToolCallItem,
 } from '@astryxdesign/core/Chat';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
-import { CodeBlock } from '@astryxdesign/core/CodeBlock';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Icon } from '@astryxdesign/core/Icon';
 import { Markdown } from '@astryxdesign/core/Markdown';
@@ -37,39 +35,20 @@ import { ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
 
 import { themes, defaultThemeSlug } from './astryx-themes';
 import { ChatHeader } from './components/ChatHeader';
+import { LiveRunBanner } from './components/LiveRunBanner';
+import { toAstryxToolCalls } from './components/toolCalls';
 import {
   classifyToolPayloadOutcome,
   extractResultPayload,
   mergeCompletedTurn,
   resolveTargetSessionId,
   shortModel,
-  summarizeArgsTarget,
   type InstalledModel,
   type LiveProgress,
   type MismatchRetryState,
   type SessionSummary,
-  type ToolCallItem,
   type Turn,
 } from './chatState';
-
-function toAstryxToolCalls(
-  calls: ToolCallItem[],
-  defaultStatus: 'complete' | 'running' = 'complete',
-): ChatToolCallItem[] {
-  return calls.map((tc): ChatToolCallItem => ({
-    name: tc.name,
-    target: summarizeArgsTarget(tc.args),
-    status: tc.status === 'error' ? 'error' : defaultStatus,
-    resultDetail:
-      tc.args && Object.keys(tc.args).length > 0 ? (
-        <CodeBlock
-          code={JSON.stringify(tc.args, null, 2)}
-          language="json"
-          maxHeight="30vh"
-        />
-      ) : undefined,
-  }));
-}
 
 export default function MagnitudeChatPage() {
   const appRef = useRef<App | null>(null);
@@ -91,6 +70,7 @@ export default function MagnitudeChatPage() {
   const [runningProgress, setRunningProgress] = useState<LiveProgress | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const [sending, setSending] = useState<boolean>(false);
+  const [cancelling, setCancelling] = useState<boolean>(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
   const [draft, setDraft] = useState<string>('');
@@ -491,7 +471,8 @@ export default function MagnitudeChatPage() {
 
   const handleCancelTask = useCallback(async () => {
     const app = appRef.current;
-    if (!app || !runningTaskId) return;
+    if (!app || !runningTaskId || cancelling) return;
+    setCancelling(true);
     setPendingPrompt(null);
     setMismatchRetry(null);
     try {
@@ -505,22 +486,13 @@ export default function MagnitudeChatPage() {
       }
     } catch (err) {
       setErrorText(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCancelling(false);
     }
-  }, [applyPayload, runningTaskId]);
+  }, [applyPayload, cancelling, runningTaskId]);
 
   const metaMode = selectedMeta?.mode ? String(selectedMeta.mode) : '';
   const metaWorkspace = selectedMeta?.workspace ? String(selectedMeta.workspace) : '';
-  const liveTools = Array.isArray(runningProgress?.tool_calls) ? runningProgress!.tool_calls! : [];
-  const livePreview = runningProgress?.text_preview || runningProgress?.thought_preview || '';
-  const liveDescription = [
-    shortModel(runningModel || activeModel),
-    `${runningElapsed.toFixed(1)}s`,
-    typeof runningProgress?.last_activity_seconds_ago === 'number'
-      ? `last event ${runningProgress.last_activity_seconds_ago}s ago`
-      : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
 
   const isBusy = Boolean(runningTaskId) || sending || switchingModel;
 
@@ -552,35 +524,14 @@ export default function MagnitudeChatPage() {
             <LayoutContent padding={0} isScrollable={false}>
               <VStack gap={0} height="100%" width="100%">
                 {runningTaskId && (
-                  <Banner
-                    status="info"
-                    container="section"
-                    title={`Phase: ${runningProgress?.phase || 'working'}`}
-                    description={liveDescription}
-                    icon={<Spinner size="sm" />}
-                    endContent={
-                      <Button
-                        label="Cancel"
-                        variant="destructive"
-                        size="sm"
-                        onClick={() => void handleCancelTask()}
-                      />
-                    }
-                  >
-                    {(liveTools.length > 0 || livePreview) && (
-                      <VStack gap={2}>
-                        {liveTools.length > 0 && (
-                          <ChatToolCalls
-                            calls={toAstryxToolCalls(liveTools, 'running')}
-                            defaultIsExpanded
-                          />
-                        )}
-                        {livePreview && (
-                          <CodeBlock code={livePreview} language="text" maxHeight="16vh" />
-                        )}
-                      </VStack>
-                    )}
-                  </Banner>
+                  <LiveRunBanner
+                    model={runningModel}
+                    activeModel={activeModel}
+                    elapsedSeconds={runningElapsed}
+                    progress={runningProgress}
+                    isCancelling={cancelling}
+                    onCancel={handleCancelTask}
+                  />
                 )}
 
                 {errorText && (

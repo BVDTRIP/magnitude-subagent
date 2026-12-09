@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyToolPayloadOutcome,
   extractResultPayload,
+  formatLiveRunDescription,
   mergeCompletedTurn,
   resolveTargetSessionId,
   shortModel,
@@ -200,5 +201,41 @@ describe('summarizeArgsTarget', () => {
 
   it('falls back to comma-separated keys when no priority key matches', () => {
     expect(summarizeArgsTarget({ foo: 1, bar: true })).toBe('foo, bar');
+  });
+});
+
+describe('formatLiveRunDescription', () => {
+  it('formats model, elapsed time, last event, and plural tool count', () => {
+    expect(
+      formatLiveRunDescription({
+        model: 'org/Qwen2.5-Coder-7B.gguf',
+        activeModel: 'fallback',
+        elapsedSeconds: 12.34,
+        lastActivitySecondsAgo: 3,
+        toolCallCount: 4,
+      }),
+    ).toBe('Qwen2.5-Coder-7B · 12.3s · last event 3s ago · 4 tools');
+  });
+
+  it('uses singular label for one tool call and falls back to activeModel', () => {
+    expect(
+      formatLiveRunDescription({
+        model: null,
+        activeModel: 'org/Llama-3.gguf',
+        elapsedSeconds: 2,
+        toolCallCount: 1,
+      }),
+    ).toBe('Llama-3 · 2.0s · 1 tool');
+  });
+
+  it('omits tool count when zero and omits last event when absent', () => {
+    expect(
+      formatLiveRunDescription({
+        model: '',
+        activeModel: '',
+        elapsedSeconds: 0.5,
+        toolCallCount: 0,
+      }),
+    ).toBe('No model · 0.5s');
   });
 });

@@ -54,6 +54,32 @@ export function shortModel(id: string | undefined | null): string {
   return last.replace(/\.gguf$/i, '').slice(0, 42);
 }
 
+export function formatLiveRunDescription(params: {
+  model?: string | null;
+  activeModel?: string | null;
+  elapsedSeconds: number;
+  lastActivitySecondsAgo?: number;
+  toolCallCount?: number;
+}): string {
+  const {
+    model,
+    activeModel,
+    elapsedSeconds,
+    lastActivitySecondsAgo,
+    toolCallCount = 0,
+  } = params;
+  return [
+    shortModel(model || activeModel),
+    `${elapsedSeconds.toFixed(1)}s`,
+    typeof lastActivitySecondsAgo === 'number'
+      ? `last event ${lastActivitySecondsAgo}s ago`
+      : '',
+    toolCallCount > 0 ? `${toolCallCount} ${toolCallCount === 1 ? 'tool' : 'tools'}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
 export function summarizeArgsTarget(args?: Record<string, unknown>): string {
   if (!args || typeof args !== 'object') return '';
   for (const key of ['file_path', 'directory_path', 'path', 'command_line', 'CommandLine', 'query']) {
