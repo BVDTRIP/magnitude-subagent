@@ -3,6 +3,18 @@
 </p>
 
 <p align="center">
+  <strong>Delegate coding, read-only audits, and multi-turn tasks to local <a href="https://magnitude.dev">Magnitude</a> models over MCP.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/MCP-stdio%20%2B%20Apps-6d56e8?style=flat-square" alt="MCP">
+  <img src="https://img.shields.io/badge/Python-3.11--3.13-3776ab?style=flat-square" alt="Python 3.11-3.13">
+  <img src="https://img.shields.io/badge/Clients-Antigravity%20%C2%B7%20Codex%20%C2%B7%20Claude%20%C2%B7%20Cursor%20%C2%B7%20OpenCode%20%C2%B7%20Cline-222226?style=flat-square" alt="Supported clients">
+  <img src="https://img.shields.io/badge/Inference-100%25%20Local-2ea043?style=flat-square" alt="100% Local Inference">
+</p>
+
+<p align="center">
+  <a href="#see-it-in-action">Demo</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#nested-delegation">Nested delegation</a> ·
@@ -13,7 +25,22 @@
 
 # magnitude-subagent
 
-Delegate tasks from your coding client to a local [Magnitude](https://magnitude.dev) model over MCP. The server runs agent turns with the `google-antigravity` SDK and Magnitude’s OpenAI-compatible endpoint. It supports coding, read-only and chat modes, live task progress, and resumable sessions.
+Delegate tasks from your coding client to a local [Magnitude](https://magnitude.dev) model over MCP. The server runs agent turns with the `google-antigravity` SDK and Magnitude’s OpenAI-compatible endpoint. It supports `coding`, `readonly`, and `chat` modes, live task progress, and resumable sessions.
+
+## See It in Action
+
+<p align="center">
+  <a href="https://github.com/BVDTRIP/magnitude-subagent/releases/download/launch-film/handoff-cinematic-landscape.mp4">
+    <img src="docs/assets/launch-film-preview.gif" width="880" alt="magnitude-subagent launch film — Codex Desktop delegating a read-only code review to a local Qwen3.5 model over MCP">
+  </a>
+</p>
+
+<p align="center">
+  <sub>
+    <strong>The Handoff</strong> — Codex Desktop invoking <code>magnitude_invoke_subagent</code> (<code>readonly</code> · <code>lightweight</code> · <code>Qwen3.5-4B-UD-Q4_K_XL</code>) with live tool calls and verified response.<br/>
+    <a href="https://github.com/BVDTRIP/magnitude-subagent/releases/download/launch-film/handoff-cinematic-landscape.mp4"><strong>▶ Watch full 1080p film with audio (MP4)</strong></a>
+  </sub>
+</p>
 
 ## Quickstart
 
