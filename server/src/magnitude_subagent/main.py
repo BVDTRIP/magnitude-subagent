@@ -27,6 +27,7 @@ from magnitude_subagent.task_manager import TaskManager
 
 
 APP_URI = "ui://magnitude-subagent/chat.html"
+INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
 PANE_UI_META: dict[str, Any] = {
     "ui": {"resourceUri": APP_URI},
     "com.google.antigravity/ui": {
@@ -184,7 +185,7 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
-    @server.tool()
+    @server.tool(meta=INLINE_UI_META)
     async def magnitude_invoke_subagent(
         prompt: str,
         workspace: str | None = None,
@@ -204,7 +205,7 @@ def create_server(
         wait_seconds: int = 30,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude model as an Antigravity SDK subagent."""
-        token, conflict = await tm.try_reserve(label=model or "active-model", exclusive=False)
+        token, conflict = await tm.try_reserve(label=model or "active-model", exclusive=auto_load)
         if conflict is not None:
             return {"status": "busy", **conflict}
 
@@ -244,7 +245,7 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
-    @server.tool()
+    @server.tool(meta=INLINE_UI_META)
     async def magnitude_send_message(
         conversation_id: str,
         message: str,
@@ -252,7 +253,7 @@ def create_server(
         wait_seconds: int = 30,
     ) -> dict[str, Any]:
         """Continue an existing Magnitude subagent conversation by conversation_id."""
-        token, conflict = await tm.try_reserve(label=f"resume:{conversation_id}", exclusive=False)
+        token, conflict = await tm.try_reserve(label=f"resume:{conversation_id}", exclusive=auto_load)
         if conflict is not None:
             return {"status": "busy", **conflict}
 

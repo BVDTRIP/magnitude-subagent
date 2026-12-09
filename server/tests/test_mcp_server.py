@@ -434,5 +434,59 @@ async def test_magnitude_status_exposes_harness_and_skill_roots(tmp_path, monkey
     ]
 
 
+@pytest.mark.asyncio
+async def test_auto_load_requires_exclusive_reservation_when_multi_concurrent(tmp_path):
+    gate = asyncio.Event()
+
+    async def slow_runner(req):
+        await gate.wait()
+        return AgentRunResult(conversation_id="c1", model=req.model, text="done")
+
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    tm = TaskManager(max_concurrent=2)
+    server = create_server(
+        magnitude_client=client,
+        task_manager=tm,
+        session_store=SessionStore(tmp_path),
+        runner=slow_runner,
+    )
+
+    first = _extract_payload(
+        await server.call_tool(
+            "magnitude_invoke_subagent",
+            {"prompt": "first", "mode": "chat", "wait_seconds": 0},
+        )
+    )
+    assert first["status"] == "running"
+
+    second = _extract_payload(
+        await server.call_tool(
+            "magnitude_invoke_subagent",
+            {"prompt": "second", "mode": "chat", "auto_load": True, "wait_seconds": 0},
+        )
+    )
+    assert second["status"] == "busy"
+    gate.set()
+    await tm.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_inline_ui_meta_present_without_duplicate_entrypoints():
+    from magnitude_subagent.main import APP_URI
+
+    server = create_server()
+    tools = {t.name: t for t in await server.list_tools()}
+    assert tools["magnitude_invoke_subagent"].meta == {"ui": {"resourceUri": APP_URI}}
+    assert tools["magnitude_send_message"].meta == {"ui": {"resourceUri": APP_URI}}
+    entrypoint_tools = [
+        name
+        for name, t in tools.items()
+        if isinstance(t.meta, dict) and "com.google.antigravity/ui" in t.meta
+    ]
+    assert entrypoint_tools == ["magnitude_open_chat"]
+
+
+
 
 
