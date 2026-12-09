@@ -33,6 +33,7 @@ import {
   CpuChipIcon,
   ChatBubbleLeftRightIcon,
   FolderIcon,
+  PlusIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
 
@@ -41,6 +42,7 @@ import { themes, defaultThemeSlug } from './astryx-themes';
 interface ToolCallItem {
   name: string;
   args?: Record<string, unknown>;
+  status?: 'complete' | 'running' | 'error';
 }
 
 interface LiveProgress {
@@ -125,11 +127,11 @@ function extractResultPayload(result: any): Record<string, any> | null {
   return null;
 }
 
-function toAstryxToolCalls(calls: ToolCallItem[], status: 'complete' | 'running' = 'complete') {
+function toAstryxToolCalls(calls: ToolCallItem[], defaultStatus: 'complete' | 'running' = 'complete') {
   return calls.map((tc) => ({
     name: tc.name,
     target: summarizeArgsTarget(tc.args),
-    status,
+    status: tc.status === 'error' ? 'error' : defaultStatus,
     resultDetail:
       tc.args && Object.keys(tc.args).length > 0 ? (
         <CodeBlock
@@ -161,6 +163,11 @@ export default function MagnitudeChatPage() {
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const [sending, setSending] = useState<boolean>(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [mismatchRetry, setMismatchRetry] = useState<{
+    conversationId: string;
+    message: string;
+    expectedModel: string;
+  } | null>(null);
   const [draft, setDraft] = useState<string>('');
 
   const selectedIdRef = useRef<string | null>(null);
@@ -332,6 +339,15 @@ export default function MagnitudeChatPage() {
         setRunningProgress(null);
         setSending(false);
         stopPolling();
+        if (data.error === 'model_mismatch' && data.expected_model && selectedIdRef.current && pendingPromptRef.current) {
+          setMismatchRetry({
+            conversationId: selectedIdRef.current,
+            message: pendingPromptRef.current,
+            expectedModel: String(data.expected_model),
+          });
+        } else {
+          setMismatchRetry(null);
+        }
         setErrorText(data.detail || data.error || `Status: ${data.status}`);
       }
     },
@@ -359,7 +375,7 @@ export default function MagnitudeChatPage() {
   };
 
   useEffect(() => {
-    const app = new App({ name: 'Magnitude Chat', version: '0.2.0' }, {});
+    const app = new App({ name: 'Magnitude Chat', version: '0.4.1' }, {});
     appRef.current = app;
 
     app.ontoolinput = ({ arguments: args }: any) => {
@@ -472,26 +488,48 @@ export default function MagnitudeChatPage() {
     }
   }, [refreshSessions, runningTaskId, selectedConversationId]);
 
-  const handleSendFollowUp = useCallback(
-    async (value: string) => {
+  const handleNewChat = useCallback(() => {
+    if (runningTaskId || sending) return;
+    setSelectedConversationId(null);
+    setSelectedMeta(null);
+    setTranscript([]);
+    setErrorText(null);
+    setMismatchRetry(null);
+  }, [runningTaskId, sending]);
+
+  const handleSendMessage = useCallback(
+    async (value: string, opts?: { autoLoad?: boolean; conversationId?: string | null }) => {
       const app = appRef.current;
       const message = value.trim();
-      if (!app || !selectedConversationId || !message || sending) return;
+      if (!app || !message || sending) return;
 
+      const targetConvId = opts?.conversationId !== undefined ? opts.conversationId : selectedConversationId;
       setDraft('');
       setSending(true);
       setPendingPrompt(message);
       setErrorText(null);
+      setMismatchRetry(null);
 
       try {
-        const res = await app.callServerTool({
-          name: 'magnitude_send_message',
-          arguments: {
-            conversation_id: selectedConversationId,
-            message,
-            wait_seconds: 30,
-          },
-        });
+        const res = targetConvId
+          ? await app.callServerTool({
+              name: 'magnitude_send_message',
+              arguments: {
+                conversation_id: targetConvId,
+                message,
+                auto_load: Boolean(opts?.autoLoad),
+                wait_seconds: 30,
+              },
+            })
+          : await app.callServerTool({
+              name: 'magnitude_invoke_subagent',
+              arguments: {
+                prompt: message,
+                mode: 'chat',
+                profile: 'lightweight',
+                wait_seconds: 30,
+              },
+            });
         const data = extractResultPayload(res);
         if (data) {
           await applyPayload(data);
@@ -546,7 +584,7 @@ export default function MagnitudeChatPage() {
     shortModel(runningModel || activeModel),
     `${runningElapsed.toFixed(1)}s`,
     typeof runningProgress?.last_activity_seconds_ago === 'number'
-      ? `ultimo evento ${runningProgress.last_activity_seconds_ago}s fa`
+      ? `last event ${runningProgress.last_activity_seconds_ago}s ago`
       : '',
   ]
     .filter(Boolean)
@@ -586,6 +624,15 @@ export default function MagnitudeChatPage() {
               )}
             </HStack>
             <HStack gap={1} align="center">
+              <Button
+                label="New chat"
+                variant="ghost"
+                size="sm"
+                icon={<Icon icon={PlusIcon} size="sm" />}
+                isIconOnly
+                isDisabled={isBusy}
+                onClick={handleNewChat}
+              />
               {sessionMenuItems.length > 0 && (
                 <DropdownMenu
                   button={{
@@ -640,7 +687,7 @@ export default function MagnitudeChatPage() {
           <Banner
             status="info"
             container="section"
-            title={`Fase: ${runningProgress?.phase || 'working'}`}
+            title={`Phase: ${runningProgress?.phase || 'working'}`}
             description={liveDescription}
             icon={<Spinner size="sm" />}
             endContent={
@@ -675,7 +722,25 @@ export default function MagnitudeChatPage() {
             title="Magnitude Subagent"
             description={errorText}
             isDismissable
-            onDismiss={() => setErrorText(null)}
+            onDismiss={() => {
+              setErrorText(null);
+              setMismatchRetry(null);
+            }}
+            endContent={
+              mismatchRetry ? (
+                <Button
+                  label={`Load ${shortModel(mismatchRetry.expectedModel)} & Retry`}
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    void handleSendMessage(mismatchRetry.message, {
+                      autoLoad: true,
+                      conversationId: mismatchRetry.conversationId,
+                    })
+                  }
+                />
+              ) : undefined
+            }
           />
         )}
 
@@ -687,14 +752,14 @@ export default function MagnitudeChatPage() {
                 density="compact"
                 value={draft}
                 onChange={setDraft}
-                onSubmit={(val) => void handleSendFollowUp(val)}
+                onSubmit={(val) => void handleSendMessage(val)}
                 onStop={() => void handleCancelTask()}
                 isStopShown={Boolean(runningTaskId)}
-                isDisabled={!selectedConversationId || (sending && !runningTaskId)}
+                isDisabled={sending && !runningTaskId}
                 placeholder={
                   selectedConversationId
-                    ? 'Scrivi un follow-up diretto al subagent Magnitude...'
-                    : 'Avvia una delega con /magnitude-subagent per iniziare'
+                    ? 'Send a follow-up to the Magnitude subagent...'
+                    : 'Start a new local Magnitude chat...'
                 }
               />
             }
@@ -706,8 +771,8 @@ export default function MagnitudeChatPage() {
                 <EmptyState
                   isCompact
                   icon={<Icon icon={ChatBubbleLeftRightIcon} size="lg" />}
-                  title="Nessuna sessione Magnitude selezionata"
-                  description="Scrivi /magnitude-subagent nella chat principale: qui vedrai i turni, i tool call espandibili e il progresso live."
+                  title="No Magnitude session selected"
+                  description="Type below to start a new local chat, or invoke /magnitude-subagent from the main chat for coding tasks."
                 />
               }
             >
@@ -756,7 +821,7 @@ export default function MagnitudeChatPage() {
                       <HStack gap={2} align="center">
                         <Spinner size="sm" />
                         <Text size="sm" color="secondary">
-                          Magnitude sta elaborando...
+                          Magnitude is thinking...
                         </Text>
                       </HStack>
                     </ChatMessageBubble>
