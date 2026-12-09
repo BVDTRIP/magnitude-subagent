@@ -617,3 +617,14 @@ def test_list_sessions_uses_meta_summary_without_reading_transcript(tmp_path, mo
 
 
 
+
+def test_list_sessions_skips_malformed_summary_and_preserves_legacy(tmp_path):
+    store = SessionStore(tmp_path)
+    store.save_metadata("legacy", {"model": "m1"})
+    (tmp_path / "bad.meta.json").write_text(
+        '{"model":"m1","turn_count":"broken","updated_at":42}', encoding="utf-8"
+    )
+    (tmp_path / "nonfinite.meta.json").write_text(
+        '{"model":"m1","turn_count":1,"updated_at":"NaN"}', encoding="utf-8"
+    )
+    assert [entry["conversation_id"] for entry in store.list_sessions()] == ["legacy"]

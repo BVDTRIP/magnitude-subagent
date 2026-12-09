@@ -112,6 +112,11 @@ Install the [Codex skill](codex/skills/magnitude-subagent/SKILL.md) under `~/.co
 
 </details>
 
+The installer records ownership of the skill and MCP entry it creates. It reports a
+conflict if an existing file or entry is unmanaged or has changed. For a legacy installation
+without an ownership record, review and back up the existing skill and named MCP entry, then
+move them aside before reinstalling. Uninstall preserves unmanaged and locally edited artifacts.
+
 ## Agent workflow
 
 - **Task execution** supports `coding`, `readonly` and `chat` modes with `lightweight` and `full` profiles. The runner can load skills and selectively mount allowlisted MCP servers.
@@ -169,6 +174,7 @@ Control nesting depth with `max_subagent_depth` (`1..3`, default `2`). Depth `1`
 | `MAGNITUDE_MCP_CONFIG_PATHS` | *(unset)* | Optional `os.pathsep`-delimited list of MCP config files (`json` or `toml`) prepended to the active harness's `mcp_config_paths`. |
 | `MAGNITUDE_BASE_URL` | `http://127.0.0.1:10100/inference/v1` | Magnitude OpenAI-compatible inference base URL. |
 | `MAGNITUDE_MAX_CONCURRENT_TASKS` | `1` | Maximum concurrent Magnitude subagent tasks before returning `status: "busy"`. |
+| `MAGNITUDE_MAX_IDLE_SECONDS` | `300` | Idle watchdog interval in seconds without a progress event. Set to `0` to disable. |
 
 ## MCP Tools
 
@@ -182,6 +188,23 @@ Control nesting depth with `max_subagent_depth` (`1..3`, default `2`). Depth `1`
 | `magnitude_cancel_task` | Cancels an in-flight subagent task cleanly |
 | `magnitude_open_chat` | Opens the interactive **Magnitude Chat** MCP App UI (or returns structured transcript JSON in non-UI hosts) |
 
+The Magnitude CLI confirms that a model is Ready. If the CLI catalog is unavailable,
+`magnitude_status` reports `model_readiness: "unknown"` and shows HTTP catalog entries
+without selecting a default model. For a remote endpoint explicitly enabled with
+`MAGNITUDE_ALLOW_REMOTE=1`, specify a model from its catalog and manage loading on
+the remote host. The offline doctor checks the local installation and
+does not contact inference. Selected external MCP servers run with their configured
+authority. Only select servers you trust.
+
+A saved conversation has a metadata JSON file, a transcript JSON file and optional
+SDK SQLite trajectory files. The session list returns up to 50 entries. The task registry
+keeps up to 100 finished entries by default. A server instance permits only one active
+follow-up per conversation and rejects deletion of that conversation during the follow-up.
+
+## Beta testing
+
+Use the [beta quickstart](docs/beta/QUICKSTART.md) and a disposable fixture to test a client/model combination. The [benchmark protocol](docs/beta/BENCHMARK.md) describes how to compare direct and delegated work.
+
 ## Development & Testing
 
 ```bash
@@ -192,8 +215,11 @@ uv --directory server run pytest -v
 # Rebuild the single-file Magnitude Chat UI
 (cd ui-src && npm install && npm run build)
 
-# Run live end-to-end MCP stdio smoke test (requires Magnitude running)
+# Check the production MCP stdio contract
 uv --directory server run python scripts/smoke_mcp_e2e.py
+
+# Exercise inference and continuation with an already-ready local model
+uv --directory server run python scripts/smoke_mcp_e2e.py --live
 ```
 
 ## License

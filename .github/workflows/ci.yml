@@ -74,3 +74,29 @@ jobs:
           assert skill.startswith("---\n"), "Repo skill must include YAML frontmatter"
           print("All JSON manifests and repo skills valid.")
           '
+
+  ui-and-package:
+    name: UI and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ui-src/package-lock.json
+      - uses: astral-sh/setup-uv@v7
+      - run: npm --prefix ui-src ci --no-audit --no-fund
+      - run: npm --prefix ui-src test
+      - run: npm --prefix ui-src run typecheck
+      - run: npm --prefix ui-src run build
+      - run: git diff --exit-code -- server/src/magnitude_subagent/ui/chat.html
+      - run: uv build --directory server --out-dir "${{ runner.temp }}/magnitude-dist"
+      - name: Verify wheel CLI and bundled UI in an isolated environment
+        shell: bash
+        run: |
+          uv venv --python 3.13 "$RUNNER_TEMP/magnitude-wheel-env"
+          uv pip install --python "$RUNNER_TEMP/magnitude-wheel-env/bin/python" "$RUNNER_TEMP"/magnitude-dist/*.whl
+          "$RUNNER_TEMP/magnitude-wheel-env/bin/magnitude-subagent" doctor --offline --json |
+            "$RUNNER_TEMP/magnitude-wheel-env/bin/python" -c 'import json, sys; data = json.load(sys.stdin); assert data["status"] == "ok" and data["ui_bundled"] and not data["magnitude"]["checked"], data'

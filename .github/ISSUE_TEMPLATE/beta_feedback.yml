@@ -1,0 +1,85 @@
+name: Beta testing feedback
+description: Share a reproducible Magnitude Subagent test result, successful or unsuccessful.
+title: "[Beta] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! Follow the [beta scenarios](https://github.com/BVDTRIP/magnitude-subagent/blob/main/docs/beta/TEST_SCENARIOS.md).
+        Do not include secrets, private code, personal paths or unredacted transcripts.
+        Report vulnerabilities privately as described in [SECURITY.md](https://github.com/BVDTRIP/magnitude-subagent/blob/main/SECURITY.md).
+  - type: input
+    id: revision
+    attributes:
+      label: Repository commit or version
+      placeholder: "Commit SHA from git rev-parse HEAD"
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Coding client
+      options:
+        - Antigravity
+        - Codex
+        - Claude Code
+        - Cursor
+        - OpenCode
+        - Cline
+        - Other / generic
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and model
+      description: OS, host version, Magnitude version, model ID/quantization, GPU/VRAM, CPU/RAM, Python/uv versions where known.
+    validations:
+      required: true
+  - type: dropdown
+    id: scenario
+    attributes:
+      label: Scenario
+      options:
+        - T01 Installation
+        - T02 Read-only
+        - T03 Coding
+        - T04 Multiple tools
+        - T05A Cancellation
+        - T05B Resume
+        - T06 Nested delegation
+        - T07 Benchmark
+        - T08 Error recovery
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Outcome
+      options:
+        - PASS
+        - FAIL
+        - BLOCKED
+        - SKIPPED
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps and expected vs observed behavior
+      description: Include tool mode/profile and sanitized arguments. Describe what you independently checked.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Optional evidence and metrics
+      description: Sanitized output, errors, wall time, token telemetry and resource use if available. Missing measurements are N/A.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy and security
+      options:
+        - label: I removed credentials, private paths, private code and sensitive transcripts; security vulnerabilities are reported privately.
+          required: true

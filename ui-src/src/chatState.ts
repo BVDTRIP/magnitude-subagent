@@ -216,6 +216,11 @@ export function classifyToolPayloadOutcome(
   return 'unknown';
 }
 
+export function isTerminalCancellationResult(data: { status?: unknown } | null): boolean {
+  const status = data?.status;
+  return status === 'cancelled' || status === 'completed' || status === 'failed';
+}
+
 export function restoreDraftOnFailure(
   currentDraft: string,
   failedMessage: string | null | undefined,

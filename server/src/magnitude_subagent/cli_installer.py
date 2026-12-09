@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
-import shutil
+import stat
 import sys
 import tomllib
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any
 from magnitude_subagent.harness_profiles import SUPPORTED_HARNESSES, get_harness_profile
 
 DEFAULT_BASE_URL = "http://127.0.0.1:10100/inference/v1"
-_JSON_MCP_HARNESSES = frozenset({"antigravity", "claude-code", "cursor", "cline"})
+_OWNERSHIP_FILE = ".magnitude-subagent-install.json"
 _BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -83,76 +84,152 @@ def _render_skill_md(harness: str, server_name: str, base_url: str) -> str:
     )
 
 
-def _backup_file(path: Path) -> Path:
-    backup = path.with_name(f"{path.name}.bak")
-    if not backup.exists():
-        shutil.copy2(path, backup)
-    return backup
+def _plain_file_path(path: Path, home: Path) -> bool:
+    """Check that the leaf and its parents inside home are ordinary paths."""
+    for candidate in (path, *path.parents):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            pass
+        except NotADirectoryError:
+            return False
+        else:
+            reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            if reparse or stat.S_ISLNK(info.st_mode):
+                return False
+            if candidate == path:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                    return False
+            elif not stat.S_ISDIR(info.st_mode):
+                return False
+        if candidate == home:
+            break
+    return True
 
 
-def _load_json_dict(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    text = path.read_text(encoding="utf-8-sig")
+def _read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _apply_install_changes(changes: list[tuple[Path, bytes | None, bytes | None]]) -> None:
+    attempted: list[tuple[Path, bytes | None]] = []
+    try:
+        for path, previous, updated in changes:
+            if _read_bytes(path) != previous:
+                raise ValueError(f"Installation target '{path}' changed during the operation.")
+            attempted.append((path, previous))
+            if updated is None:
+                path.unlink()
+            else:
+                path.write_bytes(updated)
+    except (OSError, ValueError) as exc:
+        for path, previous in reversed(attempted):
+            try:
+                if _read_bytes(path) == previous:
+                    continue
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(previous)
+            except OSError as rollback_error:
+                exc.add_note(f"Could not restore '{path}': {rollback_error}")
+        raise
+
+
+def _backup_config(path: Path, content: bytes | None) -> None:
+    if content is None:
+        return
+    try:
+        with path.with_name(path.name + ".bak").open("xb") as backup:
+            backup.write(content)
+    except FileExistsError:
+        pass
+
+
+def _hash(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _json_bytes(data: dict[str, Any]) -> bytes:
+    return (json.dumps(data, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _hash_entry(entry: Any) -> str:
+    return _hash(json.dumps(entry, sort_keys=True, allow_nan=False).encode("utf-8"))
+
+
+def _entry_matches(entry: Any, expected_hash: str | None) -> bool:
+    if expected_hash is None:
+        return False
+    try:
+        return _hash_entry(entry) == expected_hash
+    except (TypeError, ValueError):
+        return False
+
+
+def _unique_json_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"Duplicate config key {key!r}.")
+        result[key] = value
+    return result
+
+
+def _load_object(content: bytes | None, path: Path, *, toml: bool = False) -> dict[str, Any]:
+    text = content.decode("utf-8-sig") if content is not None else ""
     if not text.strip():
         return {}
-    data = json.loads(text)
+    data = (
+        tomllib.loads(text)
+        if toml
+        else json.loads(text, object_pairs_hook=_unique_json_object)
+    )
     if not isinstance(data, dict):
-        raise ValueError(f"Expected top-level JSON object in '{path}'.")
+        raise ValueError(f"Expected top-level object in '{path}'.")
     return data
 
 
-def _write_json_dict(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+def _load_ownership(path: Path) -> dict[str, Any]:
+    content = _read_bytes(path)
+    if content is None:
+        return {"version": 1, "skill": {}, "mcp": {}}
+    ownership = _load_object(content, path)
+    if (
+        ownership.get("version") != 1
+        or not isinstance(ownership.get("skill"), dict)
+        or not isinstance(ownership.get("mcp"), dict)
+        or any(not isinstance(value, str) for value in ownership["mcp"].values())
+    ):
+        raise ValueError(f"Invalid installer ownership record '{path}'.")
+    return ownership
+
+
+def _mcp_key(harness: str) -> str:
+    if harness == "codex":
+        return "mcp_servers"
+    if harness == "opencode":
+        return "mcp"
+    return "mcpServers"
+
+
+def _mcp_config(
+    path: Path, harness: str,
+) -> tuple[bytes | None, dict[str, Any], dict[str, Any]]:
+    content = _read_bytes(path)
+    data = _load_object(content, path, toml=harness == "codex")
+    key = _mcp_key(harness)
+    servers = data.get(key, {})
+    if not isinstance(servers, dict):
+        raise ValueError(f"Expected an object for '{key}' in '{path}'.")
+    return content, data, servers
 
 
 def _toml_key(key: str) -> str:
     return key if _BARE_TOML_KEY_RE.fullmatch(key) else json.dumps(key, ensure_ascii=False)
-
-
-def _parse_toml_table_header(line: str) -> dict[str, Any] | None:
-    stripped = line.lstrip()
-    if not stripped.startswith("["):
-        return None
-    try:
-        parsed = tomllib.loads(stripped)
-    except tomllib.TOMLDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _remove_codex_server_section(text: str, server_name: str) -> tuple[str, bool]:
-    kept_lines: list[str] = []
-    in_target_section = False
-    removed = False
-
-    for line in text.splitlines(keepends=True):
-        header = _parse_toml_table_header(line)
-        if header is not None:
-            mcp_servers = header.get("mcp_servers")
-            if (
-                set(header.keys()) == {"mcp_servers"}
-                and isinstance(mcp_servers, dict)
-                and server_name in mcp_servers
-            ):
-                in_target_section = True
-                removed = True
-                continue
-            in_target_section = False
-        if in_target_section:
-            continue
-        kept_lines.append(line)
-
-    cleaned = "".join(kept_lines)
-    # Collapse runs of 3+ newlines caused by removing a middle section.
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    if cleaned.strip():
-        cleaned = cleaned.rstrip() + "\n"
-        tomllib.loads(cleaned)
-    else:
-        cleaned = ""
-    return cleaned, removed
 
 
 def _render_codex_server_block(server_name: str, args: list[str], env: dict[str, str]) -> str:
@@ -168,6 +245,36 @@ def _render_codex_server_block(server_name: str, args: list[str], env: dict[str,
     for env_key, env_val in env.items():
         lines.append(f"{_toml_key(env_key)} = {json.dumps(env_val, ensure_ascii=False)}")
     return "\n".join(lines) + "\n"
+
+
+def _edit_codex_config(
+    content: bytes | None,
+    data: dict[str, Any],
+    server_name: str,
+    previous_entry: dict[str, Any] | None,
+    new_block: str = "",
+) -> bytes:
+    """Replace the exact generated TOML block while preserving adjacent config bytes."""
+    original = content if content is not None else b""
+    if previous_entry is not None:
+        old_block = _render_codex_server_block(server_name, previous_entry["args"], previous_entry["env"])
+        old_bytes = old_block.encode("utf-8")
+        if original.count(old_bytes) != 1:
+            raise ValueError(f"Cannot locate the exact managed TOML block for '{server_name}'.")
+        updated = original.replace(old_bytes, new_block.encode("utf-8"), 1)
+    else:
+        separator = b"" if not original or original.endswith(b"\n") else b"\n"
+        updated = original + separator + new_block.encode("utf-8")
+
+    actual = tomllib.loads(updated.decode("utf-8-sig"))
+    expected = dict(data)
+    if not expected.get("mcp_servers"):
+        expected.pop("mcp_servers", None)
+        if not actual.get("mcp_servers"):
+            actual.pop("mcp_servers", None)
+    if actual != expected:
+        raise ValueError(f"Editing '{server_name}' would change adjacent TOML settings.")
+    return updated
 
 
 def install_harness(
@@ -218,45 +325,50 @@ def install_harness(
         }
         mcp_snippet = {"mcpServers": {server_name: std_entry}}
 
+    ownership_path = skill_path.with_name(_OWNERSHIP_FILE)
+    for path in (skill_path, ownership_path, mcp_config_path):
+        if path is not None and not _plain_file_path(path, base_home):
+            raise ValueError(f"Unsafe installation path '{path}'.")
+
+    previous_ownership = _read_bytes(ownership_path)
+    ownership = _load_ownership(ownership_path)
+    current_skill = _read_bytes(skill_path)
+    if current_skill is not None and _hash(current_skill) != ownership["skill"].get("sha256"):
+        raise ValueError(f"Existing '{skill_path}' is unmanaged or has changed.")
+
+    skill = _render_skill_md(normalized, server_name, base_url).encode("utf-8")
+    ownership["skill"] = {"server_name": server_name, "sha256": _hash(skill)}
+    if mcp_config_path is not None:
+        config_content, data, servers = _mcp_config(mcp_config_path, normalized)
+        current_entry = servers.get(server_name)
+        if (
+            server_name in servers
+            and not _entry_matches(current_entry, ownership["mcp"].get(server_name))
+        ):
+            raise ValueError(f"MCP server '{server_name}' is unmanaged or has changed.")
+        key = _mcp_key(normalized)
+        entry = mcp_snippet[key][server_name]
+        servers[server_name] = entry
+        data[key] = servers
+        if normalized == "codex":
+            config = _edit_codex_config(
+                config_content, data, server_name, current_entry,
+                _render_codex_server_block(server_name, args, env),
+            )
+        else:
+            config = _json_bytes(data)
+        ownership["mcp"][server_name] = _hash_entry(entry)
+
     if not dry_run:
-        skill_path.parent.mkdir(parents=True, exist_ok=True)
-        skill_path.write_text(
-            _render_skill_md(normalized, server_name, base_url),
-            encoding="utf-8",
-        )
-
         if mcp_config_path is not None:
-            if mcp_config_path.exists():
-                _backup_file(mcp_config_path)
-
-            if normalized in _JSON_MCP_HARNESSES:
-                data = _load_json_dict(mcp_config_path)
-                servers = data.get("mcpServers")
-                if not isinstance(servers, dict):
-                    servers = {}
-                    data["mcpServers"] = servers
-                servers[server_name] = mcp_snippet["mcpServers"][server_name]
-                _write_json_dict(mcp_config_path, data)
-            elif normalized == "opencode":
-                data = _load_json_dict(mcp_config_path)
-                servers = data.get("mcp")
-                if not isinstance(servers, dict):
-                    servers = {}
-                    data["mcp"] = servers
-                servers[server_name] = mcp_snippet["mcp"][server_name]
-                _write_json_dict(mcp_config_path, data)
-            elif normalized == "codex":
-                existing = (
-                    mcp_config_path.read_text(encoding="utf-8-sig")
-                    if mcp_config_path.is_file()
-                    else ""
-                )
-                cleaned, _ = _remove_codex_server_section(existing, server_name)
-                block = _render_codex_server_block(server_name, args, env)
-                updated = f"{cleaned.rstrip()}\n\n{block}" if cleaned.strip() else block
-                tomllib.loads(updated)
-                mcp_config_path.parent.mkdir(parents=True, exist_ok=True)
-                mcp_config_path.write_text(updated, encoding="utf-8")
+            _backup_config(mcp_config_path, config_content)
+        skill_path.parent.mkdir(parents=True, exist_ok=True)
+        changes = [(skill_path, current_skill, skill)]
+        if mcp_config_path is not None:
+            mcp_config_path.parent.mkdir(parents=True, exist_ok=True)
+            changes.append((mcp_config_path, config_content, config))
+        changes.append((ownership_path, previous_ownership, _json_bytes(ownership)))
+        _apply_install_changes(changes)
 
     return {
         "status": "dry_run" if dry_run else "installed",
@@ -281,38 +393,54 @@ def uninstall_harness(
     normalized = profile.name
 
     skill_dir = profile.skill_roots[0] / "magnitude-subagent"
-    skill_removed = skill_dir.exists()
-    if skill_removed and not dry_run:
-        shutil.rmtree(skill_dir)
-
+    skill_path = skill_dir / "SKILL.md"
+    ownership_path = skill_dir / _OWNERSHIP_FILE
     mcp_config_path = profile.mcp_config_paths[0] if profile.mcp_config_paths else None
+    skill_removed = False
     mcp_removed = False
 
-    if mcp_config_path is not None and mcp_config_path.is_file():
-        if normalized in _JSON_MCP_HARNESSES:
-            data = _load_json_dict(mcp_config_path)
-            servers = data.get("mcpServers")
-            if isinstance(servers, dict) and server_name in servers:
-                mcp_removed = True
-                if not dry_run:
-                    _backup_file(mcp_config_path)
-                    del servers[server_name]
-                    _write_json_dict(mcp_config_path, data)
-        elif normalized == "opencode":
-            data = _load_json_dict(mcp_config_path)
-            servers = data.get("mcp")
-            if isinstance(servers, dict) and server_name in servers:
-                mcp_removed = True
-                if not dry_run:
-                    _backup_file(mcp_config_path)
-                    del servers[server_name]
-                    _write_json_dict(mcp_config_path, data)
-        elif normalized == "codex":
-            existing = mcp_config_path.read_text(encoding="utf-8-sig")
-            cleaned, mcp_removed = _remove_codex_server_section(existing, server_name)
-            if mcp_removed and not dry_run:
-                _backup_file(mcp_config_path)
-                mcp_config_path.write_text(cleaned, encoding="utf-8")
+    if _plain_file_path(ownership_path, base_home):
+        previous_ownership = _read_bytes(ownership_path)
+        ownership = _load_ownership(ownership_path)
+        skill_owner = ownership["skill"]
+        if skill_owner.get("server_name") == server_name and _plain_file_path(skill_path, base_home):
+            current_skill = _read_bytes(skill_path)
+            skill_removed = current_skill is not None and _hash(current_skill) == skill_owner.get("sha256")
+
+        expected_hash = ownership["mcp"].get(server_name)
+        if (
+            expected_hash is not None
+            and mcp_config_path is not None
+            and _plain_file_path(mcp_config_path, base_home)
+        ):
+            try:
+                config_content, data, servers = _mcp_config(mcp_config_path, normalized)
+                if server_name in servers and _entry_matches(servers[server_name], expected_hash):
+                    current_entry = servers.pop(server_name)
+                    if normalized == "codex":
+                        config = _edit_codex_config(config_content, data, server_name, current_entry)
+                    else:
+                        config = _json_bytes(data)
+                    mcp_removed = True
+            except ValueError:
+                # The edited config cannot be safely rewritten. Handle the skill independently.
+                pass
+
+        if not dry_run and (mcp_removed or skill_removed):
+            changes = []
+            if mcp_removed and mcp_config_path is not None:
+                _backup_config(mcp_config_path, config_content)
+                changes.append((mcp_config_path, config_content, config))
+                del ownership["mcp"][server_name]
+            if skill_removed:
+                changes.append((skill_path, current_skill, None))
+                ownership["skill"] = {}
+            has_managed_files = bool(ownership["skill"] or ownership["mcp"])
+            next_ownership = _json_bytes(ownership) if has_managed_files else None
+            changes.append((ownership_path, previous_ownership, next_ownership))
+            _apply_install_changes(changes)
+            if not has_managed_files and not any(skill_dir.iterdir()):
+                skill_dir.rmdir()
 
     return {
         "status": "dry_run" if dry_run else "uninstalled",

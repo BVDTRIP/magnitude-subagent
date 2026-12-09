@@ -149,6 +149,9 @@ def create_server(
     @server.tool(meta=APP_ONLY_META)
     async def magnitude_ui_delete_session(conversation_id: str) -> dict[str, Any]:
         """App-only tool: delete a saved session's metadata and transcript."""
+        conflict = tm.conversation_busy(conversation_id)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
         deleted = store.delete_session(conversation_id)
         if not deleted:
             return _error_payload("unknown_conversation", f"Unknown conversation_id '{conversation_id}'.")
@@ -237,10 +240,8 @@ def create_server(
             except ValueError as exc:
                 return _error_payload("invalid_request", str(exc))
 
-            reserved = token
-            token = None  # Ownership transferred to start_task
             return await tm.start_task(
-                req, active_runner, wait_seconds=wait_seconds, reservation_token=reserved
+                req, active_runner, wait_seconds=wait_seconds, reservation_token=token
             )
         finally:
             await tm.release_reservation(token)
@@ -253,7 +254,10 @@ def create_server(
         wait_seconds: int = 30,
     ) -> dict[str, Any]:
         """Continue an existing Magnitude subagent conversation by conversation_id."""
-        token, conflict = await tm.try_reserve(label=f"resume:{conversation_id}", exclusive=auto_load)
+        token, conflict = await tm.try_reserve(
+            label=f"resume:{conversation_id}", exclusive=auto_load,
+            conversation_id=conversation_id,
+        )
         if conflict is not None:
             return {"status": "busy", **conflict}
 
@@ -273,7 +277,10 @@ def create_server(
 
             expected_model = str(meta["model"])
             try:
-                active_models = await client.get_active_models()
+                if client.uses_local_cli:
+                    active_models = await client.get_active_models()
+                else:
+                    active_models = [await client.resolve_model(expected_model, auto_load=False)]
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
 
@@ -328,10 +335,8 @@ def create_server(
             except ValueError as exc:
                 return _error_payload("invalid_request", str(exc))
 
-            reserved = token
-            token = None
             return await tm.start_task(
-                req, active_runner, wait_seconds=wait_seconds, reservation_token=reserved
+                req, active_runner, wait_seconds=wait_seconds, reservation_token=token
             )
         finally:
             await tm.release_reservation(token)
