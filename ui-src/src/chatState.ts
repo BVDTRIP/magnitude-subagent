@@ -53,6 +53,45 @@ export interface ComposerStatus {
 
 export type ToolPayloadOutcome = 'view' | 'running' | 'completed' | 'error' | 'unknown';
 
+export type ColorMode = 'light' | 'dark' | 'system';
+
+export interface DocumentThemeTarget {
+  documentElement?: {
+    dataset?: { theme?: string };
+    style?: { colorScheme?: string };
+  } | null;
+}
+
+export function resolveInitialColorMode(
+  doc: DocumentThemeTarget | null = typeof document !== 'undefined' ? document : null,
+): ColorMode {
+  const root = doc?.documentElement;
+  if (!root) return 'system';
+  const dataTheme = root.dataset?.theme?.trim().toLowerCase();
+  if (dataTheme === 'light' || dataTheme === 'dark') {
+    return dataTheme;
+  }
+  const colorScheme = root.style?.colorScheme?.trim().toLowerCase();
+  if (colorScheme === 'light' || colorScheme === 'dark') {
+    return colorScheme;
+  }
+  return 'system';
+}
+
+export function formatConnectError(error: unknown): string {
+  const detail =
+    error instanceof Error
+      ? error.message.trim()
+      : typeof error === 'string'
+        ? error.trim()
+        : error != null
+          ? String(error).trim()
+          : '';
+  return detail
+    ? `Failed to connect to Magnitude host: ${detail}`
+    : 'Failed to connect to Magnitude host. Reload the panel to retry.';
+}
+
 export function shortModel(id: string | undefined | null): string {
   if (!id) return 'No model';
   const last = id.split('/').pop() || id;

@@ -4,8 +4,10 @@ import {
   computeNextPollDelayMs,
   deriveComposerStatus,
   extractResultPayload,
+  formatConnectError,
   formatLiveRunDescription,
   mergeCompletedTurn,
+  resolveInitialColorMode,
   resolveTargetSessionId,
   restoreDraftOnFailure,
   shortModel,
@@ -371,5 +373,81 @@ describe('computeNextPollDelayMs', () => {
   it('clamps negative error counts to 0 and floors fractional values', () => {
     expect(computeNextPollDelayMs(-2)).toBe(2000);
     expect(computeNextPollDelayMs(1.9)).toBe(4000);
+  });
+});
+
+describe('resolveInitialColorMode', () => {
+  it('prefers documentElement.dataset.theme when light or dark', () => {
+    expect(
+      resolveInitialColorMode({
+        documentElement: {
+          dataset: { theme: 'dark' },
+          style: { colorScheme: 'light' },
+        },
+      }),
+    ).toBe('dark');
+
+    expect(
+      resolveInitialColorMode({
+        documentElement: {
+          dataset: { theme: ' LIGHT ' },
+        },
+      }),
+    ).toBe('light');
+  });
+
+  it('falls back to documentElement.style.colorScheme when dataset.theme is absent or unknown', () => {
+    expect(
+      resolveInitialColorMode({
+        documentElement: {
+          dataset: { theme: 'auto' },
+          style: { colorScheme: 'dark' },
+        },
+      }),
+    ).toBe('dark');
+
+    expect(
+      resolveInitialColorMode({
+        documentElement: {
+          style: { colorScheme: 'light' },
+        },
+      }),
+    ).toBe('light');
+  });
+
+  it('defaults to system when document or theme values are absent or unrecognized', () => {
+    expect(resolveInitialColorMode(null)).toBe('system');
+    expect(resolveInitialColorMode({ documentElement: null })).toBe('system');
+    expect(
+      resolveInitialColorMode({
+        documentElement: {
+          dataset: { theme: 'high-contrast' },
+          style: { colorScheme: 'light dark' },
+        },
+      }),
+    ).toBe('system');
+  });
+});
+
+describe('formatConnectError', () => {
+  it('formats Error instances with their trimmed message', () => {
+    expect(formatConnectError(new Error('  Transport closed  '))).toBe(
+      'Failed to connect to Magnitude host: Transport closed',
+    );
+  });
+
+  it('formats non-empty strings and other values', () => {
+    expect(formatConnectError('Handshake timeout')).toBe(
+      'Failed to connect to Magnitude host: Handshake timeout',
+    );
+    expect(formatConnectError(503)).toBe('Failed to connect to Magnitude host: 503');
+  });
+
+  it('returns actionable fallback message for empty or nullish errors', () => {
+    const fallback = 'Failed to connect to Magnitude host. Reload the panel to retry.';
+    expect(formatConnectError(new Error('   '))).toBe(fallback);
+    expect(formatConnectError('')).toBe(fallback);
+    expect(formatConnectError(null)).toBe(fallback);
+    expect(formatConnectError(undefined)).toBe(fallback);
   });
 });

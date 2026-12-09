@@ -31,10 +31,13 @@ import {
   computeNextPollDelayMs,
   deriveComposerStatus,
   extractResultPayload,
+  formatConnectError,
   mergeCompletedTurn,
+  resolveInitialColorMode,
   resolveTargetSessionId,
   restoreDraftOnFailure,
   shortModel,
+  type ColorMode,
   type InstalledModel,
   type LiveProgress,
   type MismatchRetryState,
@@ -42,10 +45,8 @@ import {
   type Turn,
 } from './chatState';
 
-type ColorMode = 'light' | 'dark' | 'system';
-
 export default function MagnitudeChatPage() {
-  const [colorMode, setColorMode] = useState<ColorMode>('system');
+  const [colorMode, setColorMode] = useState<ColorMode>(() => resolveInitialColorMode());
 
   return (
     <Theme theme={themes[defaultThemeSlug]} mode={colorMode}>
@@ -377,20 +378,29 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
       }
     };
 
+    let isDisposed = false;
     void (async () => {
-      await app.connect();
-      const ctx = app.getHostContext();
-      if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
-        onColorModeChange(ctx.theme);
-        applyDocumentTheme(ctx.theme);
+      try {
+        await app.connect();
+        if (isDisposed) return;
+        const ctx = app.getHostContext();
+        if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
+          onColorModeChange(ctx.theme);
+          applyDocumentTheme(ctx.theme);
+        }
+        if (ctx?.styles?.variables) {
+          applyHostStyleVariables(ctx.styles.variables);
+        }
+        await refreshSessions(false);
+      } catch (err) {
+        if (isDisposed) return;
+        setMagnitudeStatus('error');
+        setErrorText(formatConnectError(err));
       }
-      if (ctx?.styles?.variables) {
-        applyHostStyleVariables(ctx.styles.variables);
-      }
-      await refreshSessions(false);
     })();
 
     return () => {
+      isDisposed = true;
       stopPolling();
     };
   }, [applyPayload, onColorModeChange, refreshSessions, showToast, stopPolling]);
@@ -625,6 +635,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                     title="Magnitude Subagent"
                     description={errorText}
                     isDismissable
+                    dismissLabel="Dismiss error"
                     onDismiss={() => {
                       setErrorText(null);
                       setMismatchRetry(null);

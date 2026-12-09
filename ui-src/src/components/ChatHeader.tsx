@@ -125,6 +125,7 @@ export function ChatHeader({
               <DropdownMenu
                 button={{
                   label: switchingModel ? 'Loading...' : shortModel(activeModel),
+                  tooltip: 'Switch local model',
                   variant: 'ghost',
                   size: 'sm',
                 }}
@@ -145,6 +146,7 @@ export function ChatHeader({
               <DropdownMenu
                 button={{
                   label: sessionMenuLabel,
+                  tooltip: 'Switch session',
                   variant: 'secondary',
                   size: 'sm',
                 }}
@@ -162,6 +164,7 @@ export function ChatHeader({
           <HStack gap={1} align="center">
             <Button
               label="New chat"
+              tooltip="New chat"
               variant="ghost"
               size="sm"
               icon={<Icon icon={PlusIcon} size="sm" />}
@@ -172,6 +175,7 @@ export function ChatHeader({
             {selectedConversationId && (
               <Button
                 label="Delete session"
+                tooltip="Delete session"
                 variant="ghost"
                 size="sm"
                 icon={<Icon icon={TrashIcon} size="sm" />}
@@ -182,6 +186,7 @@ export function ChatHeader({
             )}
             <Button
               label="Refresh sessions"
+              tooltip="Refresh sessions"
               variant="ghost"
               size="sm"
               icon={<Icon icon={ArrowPathIcon} size="sm" />}

@@ -147,7 +147,7 @@ export function ChatTranscript({
                         <HStack gap={1} align="center">
                           {copyText && (
                             <Button
-                              label={isCopied ? 'Copied' : 'Copy'}
+                              label={isCopied ? 'Copied response' : 'Copy response'}
                               tooltip={isCopied ? 'Copied to clipboard' : 'Copy response'}
                               variant="ghost"
                               size="sm"

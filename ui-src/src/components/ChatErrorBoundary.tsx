@@ -7,6 +7,7 @@ import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Theme } from '@astryxdesign/core/theme';
 
 import { defaultThemeSlug, themes } from '../astryx-themes';
+import { resolveInitialColorMode } from '../chatState';
 
 interface ChatErrorBoundaryProps {
   children: ReactNode;
@@ -52,8 +53,10 @@ export class ChatErrorBoundary extends Component<
       return this.props.children;
     }
 
+    const colorMode = resolveInitialColorMode();
+
     return (
-      <Theme theme={themes[defaultThemeSlug]} mode="system">
+      <Theme theme={themes[defaultThemeSlug]} mode={colorMode}>
         <AppShell height="fill" contentPadding={4}>
           <Center width="100%" height="100%" padding={4}>
             <EmptyState
