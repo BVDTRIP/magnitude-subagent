@@ -120,7 +120,7 @@ Import `type ChatToolCallItem` (or narrow `status` to `'complete' | 'running' | 
 
 Run:
 ```powershell
-Push-Location "C:\Users\BVD\.gemini\config\plugins\magnitude-subagent\ui-src"
+Push-Location "ui-src"
 npm run typecheck
 npm run doctor
 npm run build
@@ -190,7 +190,7 @@ Fix all four lifecycle bugs in `MagnitudeChatPage.tsx`:
 
 Run:
 ```powershell
-Push-Location "C:\Users\BVD\.gemini\config\plugins\magnitude-subagent\ui-src"
+Push-Location "ui-src"
 npm test
 npm run typecheck
 npm run doctor
@@ -255,7 +255,7 @@ Refactor the root shell in `MagnitudeChatPage.tsx` to use Astryx `Layout` (`head
 
 Run:
 ```powershell
-Push-Location "C:\Users\BVD\.gemini\config\plugins\magnitude-subagent\ui-src"
+Push-Location "ui-src"
 npm test
 npm run typecheck
 npm run doctor
@@ -303,7 +303,7 @@ In `ui-src/src/MagnitudeChatPage.tsx`:
 
 Run:
 ```powershell
-Push-Location "C:\Users\BVD\.gemini\config\plugins\magnitude-subagent\ui-src"
+Push-Location "ui-src"
 npm test
 npm run typecheck
 npm run doctor
@@ -328,9 +328,9 @@ git commit -m "fix(ui): flatten ChatMessageList children and polish empty/loadin
 
 - [ ] **Step 1: Run full repository verification suite (`AGENTS.md` §2)**
 
-Run from `C:\Users\BVD\.gemini\config\plugins\magnitude-subagent`:
+Run from the repository root:
+
 ```powershell
-Push-Location "C:\Users\BVD\.gemini\config\plugins\magnitude-subagent"
 npm --prefix ui-src test
 npm --prefix ui-src run typecheck
 npm --prefix ui-src run doctor
@@ -338,7 +338,6 @@ npm --prefix ui-src run build
 uv --directory server run pytest -v -W error
 uv --directory server run --no-sync magnitude-subagent doctor --offline --json
 git status --short
-Pop-Location
 ```
 Expected:
 - `ui-src` tests, `typecheck`, `doctor` (0 fails, 0 purity/alignment warnings), and `build` all pass.
