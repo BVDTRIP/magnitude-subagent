@@ -154,6 +154,18 @@ class SessionStore:
         self._transcript_path(conversation_id).write_text(
             json.dumps(turns, indent=2), encoding="utf-8"
         )
+        meta_path = self._meta_path(conversation_id)
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    meta["turn_count"] = len(turns)
+                    meta["last_prompt"] = str(entry.get("prompt", ""))[:140]
+                    meta["last_reply"] = str(entry.get("text", ""))[:140]
+                    meta["updated_at"] = time.time()
+                    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            except (OSError, ValueError):
+                pass
 
     def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
         """List saved Magnitude subagent sessions ordered by most recent update."""
@@ -168,8 +180,16 @@ class SessionStore:
             if not isinstance(meta, dict):
                 continue
             conv_id = str(meta.get("conversation_id") or meta_file.name.removesuffix(".meta.json"))
-            turns = self.load_transcript(conv_id)
-            last_turn = turns[-1] if turns else None
+            if "turn_count" in meta:
+                turn_count = int(meta.get("turn_count") or 0)
+                last_prompt = str(meta.get("last_prompt") or "")[:140]
+                last_reply = str(meta.get("last_reply") or "")[:140]
+            else:
+                turns = self.load_transcript(conv_id)
+                last_turn = turns[-1] if turns else None
+                turn_count = len(turns)
+                last_prompt = last_turn.get("prompt", "")[:140] if last_turn else ""
+                last_reply = last_turn.get("text", "")[:140] if last_turn else ""
             updated_at = float(meta.get("updated_at") or meta_file.stat().st_mtime)
             sessions.append(
                 {
@@ -179,18 +199,20 @@ class SessionStore:
                     "profile": meta.get("profile", "lightweight"),
                     "workspace": meta.get("workspace"),
                     "updated_at": updated_at,
-                    "turn_count": len(turns),
-                    "last_prompt": (last_turn.get("prompt", "")[:140] if last_turn else ""),
-                    "last_reply": (last_turn.get("text", "")[:140] if last_turn else ""),
+                    "turn_count": turn_count,
+                    "last_prompt": last_prompt,
+                    "last_reply": last_reply,
                 }
             )
         sessions.sort(key=lambda s: s["updated_at"], reverse=True)
         return sessions[:limit]
 
     def delete_session(self, conversation_id: str) -> bool:
-        """Delete stored metadata and transcript files for a conversation."""
+        """Delete stored metadata, transcript, and SDK SQLite trajectory files for a conversation."""
+        safe_id = self._validate_conversation_id(conversation_id)
         removed = False
-        for path in (self._meta_path(conversation_id), self._transcript_path(conversation_id)):
+        for suffix in (".meta.json", ".transcript.json", ".db", ".db-wal", ".db-shm"):
+            path = self.save_dir / f"{safe_id}{suffix}"
             if path.is_file():
                 path.unlink()
                 removed = True
