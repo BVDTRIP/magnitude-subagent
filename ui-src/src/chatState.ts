@@ -1,0 +1,266 @@
+export interface ToolCallItem {
+  name: string;
+  args?: Record<string, unknown>;
+  status?: 'complete' | 'running' | 'error';
+}
+
+export interface LiveProgress {
+  phase?: string;
+  tool_calls?: ToolCallItem[];
+  thought_chars?: number;
+  thought_preview?: string;
+  text_chars?: number;
+  text_preview?: string;
+  last_activity_seconds_ago?: number;
+}
+
+export interface Turn {
+  prompt: string;
+  text: string;
+  tool_calls?: ToolCallItem[];
+  model?: string;
+  mode?: string;
+  sandbox_active?: boolean;
+  elapsed_seconds?: number;
+  timestamp?: number;
+}
+
+export interface InstalledModel {
+  id: string;
+  name?: string;
+  status?: string;
+}
+
+export interface SessionSummary {
+  conversation_id: string;
+  model?: string;
+  mode?: string;
+  workspace?: string;
+  turn_count?: number;
+  last_prompt?: string;
+}
+
+export interface MismatchRetryState {
+  conversationId: string;
+  message: string;
+  expectedModel: string;
+}
+
+export interface ComposerStatus {
+  type: 'error' | 'warning';
+  message?: string;
+}
+
+export type ToolPayloadOutcome = 'view' | 'running' | 'completed' | 'error' | 'unknown';
+
+export type ColorMode = 'light' | 'dark' | 'system';
+
+export interface DocumentThemeTarget {
+  documentElement?: {
+    dataset?: { theme?: string };
+    style?: { colorScheme?: string };
+  } | null;
+}
+
+export function resolveInitialColorMode(
+  doc: DocumentThemeTarget | null = typeof document !== 'undefined' ? document : null,
+): ColorMode {
+  const root = doc?.documentElement;
+  if (!root) return 'system';
+  const dataTheme = root.dataset?.theme?.trim().toLowerCase();
+  if (dataTheme === 'light' || dataTheme === 'dark') {
+    return dataTheme;
+  }
+  const colorScheme = root.style?.colorScheme?.trim().toLowerCase();
+  if (colorScheme === 'light' || colorScheme === 'dark') {
+    return colorScheme;
+  }
+  return 'system';
+}
+
+export function formatConnectError(error: unknown): string {
+  const detail =
+    error instanceof Error
+      ? error.message.trim()
+      : typeof error === 'string'
+        ? error.trim()
+        : error != null
+          ? String(error).trim()
+          : '';
+  return detail
+    ? `Failed to connect to Magnitude host: ${detail}`
+    : 'Failed to connect to Magnitude host. Reload the panel to retry.';
+}
+
+export function shortModel(id: string | undefined | null): string {
+  if (!id) return 'No model';
+  const last = id.split('/').pop() || id;
+  return last.replace(/\.gguf$/i, '').slice(0, 42);
+}
+
+export function formatLiveRunDescription(params: {
+  model?: string | null;
+  activeModel?: string | null;
+  elapsedSeconds: number;
+  lastActivitySecondsAgo?: number;
+  toolCallCount?: number;
+}): string {
+  const {
+    model,
+    activeModel,
+    elapsedSeconds,
+    lastActivitySecondsAgo,
+    toolCallCount = 0,
+  } = params;
+  return [
+    shortModel(model || activeModel),
+    `${elapsedSeconds.toFixed(1)}s`,
+    typeof lastActivitySecondsAgo === 'number'
+      ? `last event ${lastActivitySecondsAgo}s ago`
+      : '',
+    toolCallCount > 0 ? `${toolCallCount} ${toolCallCount === 1 ? 'tool' : 'tools'}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+export function summarizeArgsTarget(args?: Record<string, unknown>): string {
+  if (!args || typeof args !== 'object') return '';
+  for (const key of ['file_path', 'directory_path', 'path', 'command_line', 'CommandLine', 'query']) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.length > 64 ? `...${val.slice(-61)}` : val;
+    }
+  }
+  const keys = Object.keys(args);
+  return keys.length ? keys.join(', ') : '';
+}
+
+export function extractResultPayload(result: unknown): Record<string, any> | null {
+  if (!result || typeof result !== 'object') return null;
+  const record = result as Record<string, any>;
+  if (
+    record.structuredContent &&
+    typeof record.structuredContent === 'object' &&
+    !Array.isArray(record.structuredContent)
+  ) {
+    return record.structuredContent as Record<string, any>;
+  }
+  const firstText = Array.isArray(record.content)
+    ? record.content.find((c: any) => c?.type === 'text')?.text
+    : undefined;
+  if (typeof firstText === 'string') {
+    try {
+      const parsed = JSON.parse(firstText);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, any>;
+      }
+      return { text: firstText };
+    } catch {
+      return { text: firstText };
+    }
+  }
+  return null;
+}
+
+export function resolveTargetSessionId(params: {
+  keepSelected: boolean;
+  isNewChatDraft: boolean;
+  currentSelectedId: string | null;
+  sessions: SessionSummary[];
+}): string | null {
+  const { keepSelected, isNewChatDraft, currentSelectedId, sessions } = params;
+  if (keepSelected && isNewChatDraft) {
+    return null;
+  }
+  if (keepSelected && currentSelectedId) {
+    const exists = sessions.some((s) => s.conversation_id === currentSelectedId);
+    if (exists) {
+      return currentSelectedId;
+    }
+  }
+  return sessions[0]?.conversation_id || null;
+}
+
+export function mergeCompletedTurn(prev: Turn[], turn: Turn): Turn[] {
+  const last = prev[prev.length - 1];
+  if (last && last.prompt === turn.prompt && last.text === turn.text) {
+    return prev;
+  }
+  return [...prev, turn];
+}
+
+export function classifyToolPayloadOutcome(
+  data: Record<string, any> | null,
+): ToolPayloadOutcome {
+  if (!data || typeof data !== 'object') {
+    return 'unknown';
+  }
+  if (data.view === 'magnitude_chat') {
+    return 'view';
+  }
+  if (data.status === 'running') {
+    return 'running';
+  }
+  if (data.status === 'completed') {
+    return 'completed';
+  }
+  if (
+    data.status === 'failed' ||
+    data.status === 'error' ||
+    data.status === 'busy' ||
+    data.status === 'cancelled'
+  ) {
+    return 'error';
+  }
+  return 'unknown';
+}
+
+export function restoreDraftOnFailure(
+  currentDraft: string,
+  failedMessage: string | null | undefined,
+): string {
+  if (!failedMessage || !failedMessage.trim()) {
+    return currentDraft;
+  }
+  return currentDraft.trim() === '' ? failedMessage : currentDraft;
+}
+
+export function deriveComposerStatus(params: {
+  magnitudeStatus: 'loading' | 'ok' | 'error';
+  switchingModel: boolean;
+  errorText: string | null;
+}): ComposerStatus | undefined {
+  const { magnitudeStatus, switchingModel, errorText } = params;
+  if (magnitudeStatus === 'error') {
+    return {
+      type: 'error',
+      message:
+        errorText && errorText.trim()
+          ? errorText.trim()
+          : 'Magnitude service is offline. Start Magnitude and refresh.',
+    };
+  }
+  if (switchingModel) {
+    return {
+      type: 'warning',
+      message: 'Switching local model... composer will resume once loaded.',
+    };
+  }
+  return undefined;
+}
+
+export const BASE_POLL_DELAY_MS = 2000;
+export const DEFAULT_MAX_POLL_RETRIES = 3;
+
+export function computeNextPollDelayMs(
+  consecutiveErrors: number,
+  maxRetries = DEFAULT_MAX_POLL_RETRIES,
+): number | null {
+  const safeMaxRetries = Math.max(0, Math.floor(maxRetries));
+  const safeErrors = Math.max(0, Math.floor(consecutiveErrors));
+  if (safeErrors >= safeMaxRetries) {
+    return null;
+  }
+  return BASE_POLL_DELAY_MS * 2 ** safeErrors;
+}

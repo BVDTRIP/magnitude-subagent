@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   App,
   applyDocumentTheme,
@@ -6,148 +6,68 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 
 import { Theme } from '@astryxdesign/core/theme';
-import { HStack, VStack, StackItem } from '@astryxdesign/core/Layout';
-import { Heading, Text } from '@astryxdesign/core/Text';
+import { AppShell } from '@astryxdesign/core/AppShell';
+import { LayerProvider } from '@astryxdesign/core/Layer';
+import {
+  Layout,
+  LayoutContent,
+  StackItem,
+  VStack,
+} from '@astryxdesign/core/Layout';
 import {
   ChatComposer,
   ChatLayout,
-  ChatMessage,
-  ChatMessageBubble,
-  ChatMessageList,
-  ChatMessageMetadata,
-  ChatToolCalls,
 } from '@astryxdesign/core/Chat';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
-import { CodeBlock } from '@astryxdesign/core/CodeBlock';
-import { Divider } from '@astryxdesign/core/Divider';
-import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
-import { EmptyState } from '@astryxdesign/core/EmptyState';
-import { Icon } from '@astryxdesign/core/Icon';
-import { Markdown } from '@astryxdesign/core/Markdown';
-import { Spinner } from '@astryxdesign/core/Spinner';
-
-import {
-  ArrowPathIcon,
-  CpuChipIcon,
-  ChatBubbleLeftRightIcon,
-  FolderIcon,
-  PlusIcon,
-  TrashIcon,
-} from '@heroicons/react/24/outline';
+import { useToast } from '@astryxdesign/core/Toast';
 
 import { themes, defaultThemeSlug } from './astryx-themes';
-
-interface ToolCallItem {
-  name: string;
-  args?: Record<string, unknown>;
-  status?: 'complete' | 'running' | 'error';
-}
-
-interface LiveProgress {
-  phase?: string;
-  tool_calls?: ToolCallItem[];
-  thought_chars?: number;
-  thought_preview?: string;
-  text_chars?: number;
-  text_preview?: string;
-  last_activity_seconds_ago?: number;
-}
-
-interface Turn {
-  prompt: string;
-  text: string;
-  tool_calls?: ToolCallItem[];
-  model?: string;
-  mode?: string;
-  sandbox_active?: boolean;
-  elapsed_seconds?: number;
-  timestamp?: number;
-}
-
-interface InstalledModel {
-  id: string;
-  name?: string;
-  status?: string;
-}
-
-interface SessionSummary {
-  conversation_id: string;
-  model?: string;
-  mode?: string;
-  workspace?: string;
-  turn_count?: number;
-  last_prompt?: string;
-}
-
-const shellStyle: CSSProperties = {
-  height: '100dvh',
-  width: '100%',
-  overflow: 'hidden',
-};
-
-const chatAreaStyle: CSSProperties = {
-  flex: 1,
-  minHeight: 0,
-  width: '100%',
-};
-
-function shortModel(id: string | undefined | null): string {
-  if (!id) return 'No model';
-  const last = id.split('/').pop() || id;
-  return last.replace(/\.gguf$/i, '').slice(0, 42);
-}
-
-function summarizeArgsTarget(args?: Record<string, unknown>): string {
-  if (!args || typeof args !== 'object') return '';
-  for (const key of ['file_path', 'directory_path', 'path', 'command_line', 'CommandLine', 'query']) {
-    const val = args[key];
-    if (typeof val === 'string' && val.trim()) {
-      return val.length > 64 ? `...${val.slice(-61)}` : val;
-    }
-  }
-  const keys = Object.keys(args);
-  return keys.length ? keys.join(', ') : '';
-}
-
-function extractResultPayload(result: any): Record<string, any> | null {
-  if (!result) return null;
-  if (result.structuredContent && typeof result.structuredContent === 'object') {
-    return result.structuredContent;
-  }
-  const firstText = result.content?.find?.((c: any) => c?.type === 'text')?.text;
-  if (typeof firstText === 'string') {
-    try {
-      return JSON.parse(firstText);
-    } catch {
-      return { text: firstText };
-    }
-  }
-  return null;
-}
-
-function toAstryxToolCalls(calls: ToolCallItem[], defaultStatus: 'complete' | 'running' = 'complete') {
-  return calls.map((tc) => ({
-    name: tc.name,
-    target: summarizeArgsTarget(tc.args),
-    status: tc.status === 'error' ? 'error' : defaultStatus,
-    resultDetail:
-      tc.args && Object.keys(tc.args).length > 0 ? (
-        <CodeBlock
-          code={JSON.stringify(tc.args, null, 2)}
-          language="json"
-          maxHeight="30vh"
-        />
-      ) : undefined,
-  }));
-}
+import { ChatHeader } from './components/ChatHeader';
+import { ChatTranscript } from './components/ChatTranscript';
+import { LiveRunBanner } from './components/LiveRunBanner';
+import {
+  classifyToolPayloadOutcome,
+  computeNextPollDelayMs,
+  deriveComposerStatus,
+  extractResultPayload,
+  formatConnectError,
+  mergeCompletedTurn,
+  resolveInitialColorMode,
+  resolveTargetSessionId,
+  restoreDraftOnFailure,
+  shortModel,
+  type ColorMode,
+  type InstalledModel,
+  type LiveProgress,
+  type MismatchRetryState,
+  type SessionSummary,
+  type Turn,
+} from './chatState';
 
 export default function MagnitudeChatPage() {
+  const [colorMode, setColorMode] = useState<ColorMode>(() => resolveInitialColorMode());
+
+  return (
+    <Theme theme={themes[defaultThemeSlug]} mode={colorMode}>
+      <LayerProvider toast={{ position: 'bottomEnd', maxVisible: 3 }}>
+        <MagnitudeChatWorkspace onColorModeChange={setColorMode} />
+      </LayerProvider>
+    </Theme>
+  );
+}
+
+interface MagnitudeChatWorkspaceProps {
+  onColorModeChange: (mode: ColorMode) => void;
+}
+
+function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspaceProps) {
+  const showToast = useToast();
   const appRef = useRef<App | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const pollErrorsRef = useRef<number>(0);
+  const chatScrollRef = useRef<HTMLElement | null>(null);
 
-  const [colorMode, setColorMode] = useState<'light' | 'dark' | 'system'>('system');
   const [magnitudeStatus, setMagnitudeStatus] = useState<'loading' | 'ok' | 'error'>('loading');
   const [activeModel, setActiveModel] = useState<string>('');
   const [installedModels, setInstalledModels] = useState<InstalledModel[]>([]);
@@ -162,16 +82,15 @@ export default function MagnitudeChatPage() {
   const [runningProgress, setRunningProgress] = useState<LiveProgress | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const [sending, setSending] = useState<boolean>(false);
+  const [cancelling, setCancelling] = useState<boolean>(false);
   const [errorText, setErrorText] = useState<string | null>(null);
-  const [mismatchRetry, setMismatchRetry] = useState<{
-    conversationId: string;
-    message: string;
-    expectedModel: string;
-  } | null>(null);
+  const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
+  const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
 
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedConversationId;
+  const isNewChatDraftRef = useRef<boolean>(false);
   const pendingPromptRef = useRef<string | null>(null);
   pendingPromptRef.current = pendingPrompt;
   const sendingRef = useRef<boolean>(false);
@@ -194,6 +113,7 @@ export default function MagnitudeChatPage() {
       });
       const data = extractResultPayload(res);
       if (data?.status === 'ok') {
+        isNewChatDraftRef.current = false;
         setSelectedConversationId(conversationId);
         setSelectedMeta(data.meta || null);
         setTranscript(Array.isArray(data.transcript) ? data.transcript : []);
@@ -204,7 +124,7 @@ export default function MagnitudeChatPage() {
     }
   }, []);
 
-  const schedulePollRef = useRef<(taskId: string) => void>(() => {});
+  const schedulePollRef = useRef<(taskId: string, delayMs?: number) => void>(() => {});
 
   const refreshSessions = useCallback(
     async (keepSelected = true) => {
@@ -242,10 +162,12 @@ export default function MagnitudeChatPage() {
           stopPolling();
         }
 
-        const targetId =
-          keepSelected && selectedIdRef.current
-            ? selectedIdRef.current
-            : nextSessions[0]?.conversation_id || null;
+        const targetId = resolveTargetSessionId({
+          keepSelected,
+          isNewChatDraft: isNewChatDraftRef.current,
+          currentSelectedId: selectedIdRef.current,
+          sessions: nextSessions,
+        });
         setSelectedConversationId(targetId);
         if (targetId) {
           await loadSession(targetId);
@@ -260,8 +182,13 @@ export default function MagnitudeChatPage() {
   const applyPayload = useCallback(
     async (data: Record<string, any>) => {
       setErrorText(null);
+      const outcome = classifyToolPayloadOutcome(data);
 
-      if (data.view === 'magnitude_chat') {
+      if (data.conversation_id) {
+        isNewChatDraftRef.current = false;
+      }
+
+      if (outcome === 'view') {
         if (data.magnitude?.status === 'ok') {
           setMagnitudeStatus('ok');
           setActiveModel(data.magnitude.default_model || '');
@@ -273,6 +200,9 @@ export default function MagnitudeChatPage() {
           setErrorText(data.magnitude.detail || data.magnitude.error);
         }
         setSessions(Array.isArray(data.sessions) ? data.sessions : []);
+        if (data.selected_conversation_id) {
+          isNewChatDraftRef.current = false;
+        }
         setSelectedConversationId(data.selected_conversation_id || null);
         setSelectedMeta(data.selected_meta || null);
         setTranscript(Array.isArray(data.transcript) ? data.transcript : []);
@@ -284,8 +214,9 @@ export default function MagnitudeChatPage() {
         return;
       }
 
-      if (data.status === 'running') {
+      if (outcome === 'running') {
         const tid = data.task_id || null;
+        setMismatchRetry(null);
         setRunningTaskId(tid);
         setRunningModel(data.model || null);
         setRunningElapsed(Number(data.elapsed_seconds || 0));
@@ -302,10 +233,12 @@ export default function MagnitudeChatPage() {
         return;
       }
 
-      if (data.status === 'completed') {
+      if (outcome === 'completed') {
+        pollErrorsRef.current = 0;
         setRunningTaskId(null);
         setRunningProgress(null);
         setSending(false);
+        setMismatchRetry(null);
         stopPolling();
         if (data.model) {
           setMagnitudeStatus('ok');
@@ -313,6 +246,7 @@ export default function MagnitudeChatPage() {
         }
         const convId = data.conversation_id;
         if (convId) {
+          isNewChatDraftRef.current = false;
           setSelectedConversationId(convId);
           const syntheticTurn: Turn = {
             prompt: pendingPromptRef.current || '(delegated prompt)',
@@ -322,27 +256,35 @@ export default function MagnitudeChatPage() {
             sandbox_active: data.sandbox_active,
             elapsed_seconds: data.elapsed_seconds,
           };
-          setTranscript((prev) => (prev.length === 0 ? [syntheticTurn] : prev));
+          setTranscript((prev) => mergeCompletedTurn(prev, syntheticTurn));
           setPendingPrompt(null);
           await refreshSessions(true);
         }
         return;
       }
 
-      if (
-        data.status === 'failed' ||
-        data.status === 'error' ||
-        data.status === 'busy' ||
-        data.status === 'cancelled'
-      ) {
+      if (outcome === 'error') {
+        const failedPrompt = pendingPromptRef.current;
+        pollErrorsRef.current = 0;
         setRunningTaskId(null);
         setRunningProgress(null);
         setSending(false);
+        setPendingPrompt(null);
+        pendingPromptRef.current = null;
         stopPolling();
-        if (data.error === 'model_mismatch' && data.expected_model && selectedIdRef.current && pendingPromptRef.current) {
+        if (data.status === 'cancelled') {
+          showToast({
+            body: 'Task cancelled',
+            uniqueID: 'magnitude-task-cancelled',
+          });
+        }
+        if (failedPrompt) {
+          setDraft((prev) => restoreDraftOnFailure(prev, failedPrompt));
+        }
+        if (data.error === 'model_mismatch' && data.expected_model && selectedIdRef.current && failedPrompt) {
           setMismatchRetry({
             conversationId: selectedIdRef.current,
-            message: pendingPromptRef.current,
+            message: failedPrompt,
             expectedModel: String(data.expected_model),
           });
         } else {
@@ -351,11 +293,12 @@ export default function MagnitudeChatPage() {
         setErrorText(data.detail || data.error || `Status: ${data.status}`);
       }
     },
-    [refreshSessions, stopPolling],
+    [refreshSessions, showToast, stopPolling],
   );
 
-  schedulePollRef.current = (taskId: string) => {
+  schedulePollRef.current = (taskId: string, delayMs?: number) => {
     stopPolling();
+    const waitMs = delayMs ?? computeNextPollDelayMs(0) ?? 2000;
     pollTimerRef.current = window.setTimeout(async () => {
       const app = appRef.current;
       if (!app) return;
@@ -364,14 +307,32 @@ export default function MagnitudeChatPage() {
           name: 'magnitude_task_status',
           arguments: { task_id: taskId, wait_seconds: 0 },
         });
+        pollErrorsRef.current = 0;
         const data = extractResultPayload(res);
         if (data) {
           await applyPayload(data);
+        } else {
+          schedulePollRef.current(taskId);
         }
       } catch (err) {
-        setErrorText(`Poll error: ${err instanceof Error ? err.message : String(err)}`);
+        const nextErrors = pollErrorsRef.current + 1;
+        pollErrorsRef.current = nextErrors;
+        const nextDelay = computeNextPollDelayMs(nextErrors);
+        const message = err instanceof Error ? err.message : String(err);
+        if (nextDelay !== null) {
+          schedulePollRef.current(taskId, nextDelay);
+        } else {
+          pollErrorsRef.current = 0;
+          stopPolling();
+          setRunningTaskId(null);
+          setRunningProgress(null);
+          setSending(false);
+          setErrorText(
+            `Polling stopped after ${nextErrors} consecutive errors: ${message}`,
+          );
+        }
       }
-    }, 2000);
+    }, waitMs);
   };
 
   useEffect(() => {
@@ -396,15 +357,20 @@ export default function MagnitudeChatPage() {
     };
 
     app.ontoolcancelled = () => {
+      pollErrorsRef.current = 0;
       setSending(false);
       setRunningTaskId(null);
       setRunningProgress(null);
       stopPolling();
+      showToast({
+        body: 'Task cancelled',
+        uniqueID: 'magnitude-task-cancelled',
+      });
     };
 
     app.onhostcontextchanged = (ctx: any) => {
       if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
-        setColorMode(ctx.theme);
+        onColorModeChange(ctx.theme);
         applyDocumentTheme(ctx.theme);
       }
       if (ctx?.styles?.variables) {
@@ -412,23 +378,32 @@ export default function MagnitudeChatPage() {
       }
     };
 
+    let isDisposed = false;
     void (async () => {
-      await app.connect();
-      const ctx = app.getHostContext();
-      if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
-        setColorMode(ctx.theme);
-        applyDocumentTheme(ctx.theme);
+      try {
+        await app.connect();
+        if (isDisposed) return;
+        const ctx = app.getHostContext();
+        if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
+          onColorModeChange(ctx.theme);
+          applyDocumentTheme(ctx.theme);
+        }
+        if (ctx?.styles?.variables) {
+          applyHostStyleVariables(ctx.styles.variables);
+        }
+        await refreshSessions(false);
+      } catch (err) {
+        if (isDisposed) return;
+        setMagnitudeStatus('error');
+        setErrorText(formatConnectError(err));
       }
-      if (ctx?.styles?.variables) {
-        applyHostStyleVariables(ctx.styles.variables);
-      }
-      await refreshSessions(false);
     })();
 
     return () => {
+      isDisposed = true;
       stopPolling();
     };
-  }, [applyPayload, refreshSessions, stopPolling]);
+  }, [applyPayload, onColorModeChange, refreshSessions, showToast, stopPolling]);
 
   // Visibility-aware 4s idle auto-sync so runs triggered from the main chat appear automatically.
   useEffect(() => {
@@ -453,6 +428,10 @@ export default function MagnitudeChatPage() {
         });
         const data = extractResultPayload(res);
         if (data?.status === 'loaded') {
+          showToast({
+            body: `Loaded ${shortModel(data.model || modelId)}`,
+            uniqueID: 'magnitude-model-loaded',
+          });
           await refreshSessions(true);
         } else if (data) {
           setErrorText(data.detail || data.error || `Status: ${data.status}`);
@@ -463,12 +442,14 @@ export default function MagnitudeChatPage() {
         setSwitchingModel(false);
       }
     },
-    [refreshSessions, runningTaskId, switchingModel],
+    [refreshSessions, runningTaskId, showToast, switchingModel],
   );
 
   const handleDeleteSession = useCallback(async () => {
     const app = appRef.current;
     if (!app || !selectedConversationId || runningTaskId) return;
+    isNewChatDraftRef.current = false;
+    setMismatchRetry(null);
     try {
       const res = await app.callServerTool({
         name: 'magnitude_ui_delete_session',
@@ -479,6 +460,10 @@ export default function MagnitudeChatPage() {
         setSelectedConversationId(null);
         setSelectedMeta(null);
         setTranscript([]);
+        showToast({
+          body: 'Session deleted',
+          uniqueID: 'magnitude-session-deleted',
+        });
         await refreshSessions(false);
       } else if (data) {
         setErrorText(data.detail || data.error || 'Delete failed');
@@ -486,10 +471,11 @@ export default function MagnitudeChatPage() {
     } catch (err) {
       setErrorText(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [refreshSessions, runningTaskId, selectedConversationId]);
+  }, [refreshSessions, runningTaskId, selectedConversationId, showToast]);
 
   const handleNewChat = useCallback(() => {
     if (runningTaskId || sending) return;
+    isNewChatDraftRef.current = true;
     setSelectedConversationId(null);
     setSelectedMeta(null);
     setTranscript([]);
@@ -501,12 +487,13 @@ export default function MagnitudeChatPage() {
     async (value: string, opts?: { autoLoad?: boolean; conversationId?: string | null }) => {
       const app = appRef.current;
       const message = value.trim();
-      if (!app || !message || sending) return;
+      if (!app || !message || sending || switchingModel) return;
 
       const targetConvId = opts?.conversationId !== undefined ? opts.conversationId : selectedConversationId;
       setDraft('');
       setSending(true);
       setPendingPrompt(message);
+      pendingPromptRef.current = message;
       setErrorText(null);
       setMismatchRetry(null);
 
@@ -531,20 +518,53 @@ export default function MagnitudeChatPage() {
               },
             });
         const data = extractResultPayload(res);
-        if (data) {
+        if (classifyToolPayloadOutcome(data) === 'unknown') {
+          setSending(false);
+          setPendingPrompt(null);
+          pendingPromptRef.current = null;
+          setDraft((prev) => restoreDraftOnFailure(prev, message));
+          setErrorText(
+            data?.detail ||
+              data?.error ||
+              (typeof data?.text === 'string' && data.text.trim()
+                ? data.text
+                : 'Unexpected response from Magnitude subagent.'),
+          );
+        } else if (data) {
           await applyPayload(data);
         }
       } catch (err) {
         setSending(false);
+        setPendingPrompt(null);
+        pendingPromptRef.current = null;
+        setDraft((prev) => restoreDraftOnFailure(prev, message));
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [applyPayload, selectedConversationId, sending],
+    [applyPayload, selectedConversationId, sending, switchingModel],
   );
+
+  const handleRetryMismatch = useCallback(async () => {
+    if (!mismatchRetry || retryingMismatch || sending || switchingModel) return;
+    const retryTarget = mismatchRetry;
+    setRetryingMismatch(true);
+    try {
+      await handleSendMessage(retryTarget.message, {
+        autoLoad: true,
+        conversationId: retryTarget.conversationId,
+      });
+    } finally {
+      setRetryingMismatch(false);
+    }
+  }, [handleSendMessage, mismatchRetry, retryingMismatch, sending, switchingModel]);
 
   const handleCancelTask = useCallback(async () => {
     const app = appRef.current;
-    if (!app || !runningTaskId) return;
+    if (!app || !runningTaskId || cancelling) return;
+    setCancelling(true);
+    setPendingPrompt(null);
+    pendingPromptRef.current = null;
+    setMismatchRetry(null);
     try {
       const res = await app.callServerTool({
         name: 'magnitude_cancel_task',
@@ -556,282 +576,121 @@ export default function MagnitudeChatPage() {
       }
     } catch (err) {
       setErrorText(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCancelling(false);
     }
-  }, [applyPayload, runningTaskId]);
-
-  const statusBadgeVariant =
-    magnitudeStatus === 'ok' ? 'success' : magnitudeStatus === 'error' ? 'error' : 'neutral';
-
-  const currentSession = sessions.find((s) => s.conversation_id === selectedConversationId);
-  const sessionMenuLabel = currentSession
-    ? `${currentSession.mode || 'chat'} · ${currentSession.turn_count ?? 0}t · ${(currentSession.last_prompt || currentSession.conversation_id).slice(0, 28)}`
-    : sessions.length
-      ? 'Select session'
-      : 'No sessions';
-
-  const sessionMenuItems = sessions.map((s) => ({
-    label: `${s.mode || 'chat'} · ${s.turn_count ?? 0}t · ${(s.last_prompt || s.conversation_id).slice(0, 42)}`,
-    onClick: () => {
-      void loadSession(s.conversation_id);
-    },
-  }));
+  }, [applyPayload, cancelling, runningTaskId]);
 
   const metaMode = selectedMeta?.mode ? String(selectedMeta.mode) : '';
   const metaWorkspace = selectedMeta?.workspace ? String(selectedMeta.workspace) : '';
-  const liveTools = Array.isArray(runningProgress?.tool_calls) ? runningProgress!.tool_calls! : [];
-  const livePreview = runningProgress?.text_preview || runningProgress?.thought_preview || '';
-  const liveDescription = [
-    shortModel(runningModel || activeModel),
-    `${runningElapsed.toFixed(1)}s`,
-    typeof runningProgress?.last_activity_seconds_ago === 'number'
-      ? `last event ${runningProgress.last_activity_seconds_ago}s ago`
-      : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
-
-  const modelMenuItems = installedModels
-    .filter((m) => m.id && m.status !== 'Unknown')
-    .map((m) => ({
-      label: `${m.name || shortModel(m.id)} (${m.status || 'Installed'})`,
-      onClick: () => {
-        void handleLoadModel(m.id);
-      },
-    }));
 
   const isBusy = Boolean(runningTaskId) || sending || switchingModel;
+  const composerStatus = deriveComposerStatus({
+    magnitudeStatus,
+    switchingModel,
+    errorText,
+  });
 
   return (
-    <Theme theme={themes[defaultThemeSlug]} mode={colorMode}>
-      <VStack gap={0} style={shellStyle}>
-        <VStack gap={2} padding={3}>
-          <HStack gap={2} align="center" justify="between">
-            <HStack gap={2} align="center">
-              <Icon icon={CpuChipIcon} size="sm" />
-              <Heading level={4}>Magnitude Chat</Heading>
-              {modelMenuItems.length > 0 && !isBusy ? (
-                <DropdownMenu
-                  button={{
-                    label: switchingModel ? 'Loading...' : shortModel(activeModel),
-                    variant: 'ghost',
-                    size: 'sm',
-                  }}
-                  items={modelMenuItems}
-                  menuMaxHeight={260}
-                />
-              ) : (
-                <Badge variant={statusBadgeVariant} label={shortModel(activeModel)} />
-              )}
-            </HStack>
-            <HStack gap={1} align="center">
-              <Button
-                label="New chat"
-                variant="ghost"
-                size="sm"
-                icon={<Icon icon={PlusIcon} size="sm" />}
-                isIconOnly
-                isDisabled={isBusy}
-                onClick={handleNewChat}
-              />
-              {sessionMenuItems.length > 0 && (
-                <DropdownMenu
-                  button={{
-                    label: sessionMenuLabel,
-                    variant: 'secondary',
-                    size: 'sm',
-                  }}
-                  items={sessionMenuItems}
-                  menuMaxHeight={280}
-                />
-              )}
-              {selectedConversationId && (
-                <Button
-                  label="Delete session"
-                  variant="ghost"
-                  size="sm"
-                  icon={<Icon icon={TrashIcon} size="sm" />}
-                  isIconOnly
-                  isDisabled={isBusy}
-                  onClick={() => void handleDeleteSession()}
-                />
-              )}
-              <Button
-                label="Refresh sessions"
-                variant="ghost"
-                size="sm"
-                icon={<Icon icon={ArrowPathIcon} size="sm" />}
-                isIconOnly
-                onClick={() => void refreshSessions(true)}
-              />
-            </HStack>
-          </HStack>
-
-          {(metaMode || metaWorkspace) && (
-            <HStack gap={2} align="center">
-              {metaMode && <Badge variant="info" label={metaMode} />}
-              {metaWorkspace && (
-                <HStack gap={1} align="center">
-                  <Icon icon={FolderIcon} size="sm" />
-                  <Text size="sm" color="secondary">
-                    {metaWorkspace}
-                  </Text>
-                </HStack>
-              )}
-            </HStack>
-          )}
-        </VStack>
-
-        <Divider isFullBleed />
-
-        {runningTaskId && (
-          <Banner
-            status="info"
-            container="section"
-            title={`Phase: ${runningProgress?.phase || 'working'}`}
-            description={liveDescription}
-            icon={<Spinner size="sm" />}
-            endContent={
-              <Button
-                label="Cancel"
-                variant="destructive"
-                size="sm"
-                onClick={() => void handleCancelTask()}
-              />
-            }
-          >
-            {(liveTools.length > 0 || livePreview) && (
-              <VStack gap={2}>
-                {liveTools.length > 0 && (
-                  <ChatToolCalls
-                    calls={toAstryxToolCalls(liveTools, 'running')}
-                    defaultIsExpanded
+    <AppShell height="fill" contentPadding={0}>
+      <Layout
+          height="fill"
+          defaultHasDividers
+          header={
+            <ChatHeader
+              magnitudeStatus={magnitudeStatus}
+              activeModel={activeModel}
+              installedModels={installedModels}
+              switchingModel={switchingModel}
+              isBusy={isBusy}
+              sessions={sessions}
+              selectedConversationId={selectedConversationId}
+              metaMode={metaMode}
+              metaWorkspace={metaWorkspace}
+              onSelectModel={handleLoadModel}
+              onSelectSession={loadSession}
+              onNewChat={handleNewChat}
+              onDeleteSession={handleDeleteSession}
+              onRefreshSessions={() => refreshSessions(true)}
+            />
+          }
+          content={
+            <LayoutContent padding={0} isScrollable={false}>
+              <VStack gap={0} height="100%" width="100%">
+                {runningTaskId && (
+                  <LiveRunBanner
+                    model={runningModel}
+                    activeModel={activeModel}
+                    elapsedSeconds={runningElapsed}
+                    progress={runningProgress}
+                    isCancelling={cancelling}
+                    onCancel={handleCancelTask}
                   />
                 )}
-                {livePreview && (
-                  <CodeBlock code={livePreview} language="text" maxHeight="16vh" />
+
+                {errorText && (
+                  <Banner
+                    status="error"
+                    container="section"
+                    title="Magnitude Subagent"
+                    description={errorText}
+                    isDismissable
+                    dismissLabel="Dismiss error"
+                    onDismiss={() => {
+                      setErrorText(null);
+                      setMismatchRetry(null);
+                    }}
+                    endContent={
+                      mismatchRetry ? (
+                        <Button
+                          label={`Load ${shortModel(mismatchRetry.expectedModel)} & Retry`}
+                          variant="secondary"
+                          size="sm"
+                          isLoading={retryingMismatch || sending}
+                          isDisabled={retryingMismatch || sending || switchingModel}
+                          onClick={() => void handleRetryMismatch()}
+                        />
+                      ) : undefined
+                    }
+                  />
                 )}
-              </VStack>
-            )}
-          </Banner>
-        )}
 
-        {errorText && (
-          <Banner
-            status="error"
-            container="section"
-            title="Magnitude Subagent"
-            description={errorText}
-            isDismissable
-            onDismiss={() => {
-              setErrorText(null);
-              setMismatchRetry(null);
-            }}
-            endContent={
-              mismatchRetry ? (
-                <Button
-                  label={`Load ${shortModel(mismatchRetry.expectedModel)} & Retry`}
-                  variant="secondary"
-                  size="sm"
-                  onClick={() =>
-                    void handleSendMessage(mismatchRetry.message, {
-                      autoLoad: true,
-                      conversationId: mismatchRetry.conversationId,
-                    })
-                  }
-                />
-              ) : undefined
-            }
-          />
-        )}
-
-        <StackItem style={chatAreaStyle}>
-          <ChatLayout
-            density="compact"
-            composer={
-              <ChatComposer
-                density="compact"
-                value={draft}
-                onChange={setDraft}
-                onSubmit={(val) => void handleSendMessage(val)}
-                onStop={() => void handleCancelTask()}
-                isStopShown={Boolean(runningTaskId)}
-                isDisabled={sending && !runningTaskId}
-                placeholder={
-                  selectedConversationId
-                    ? 'Send a follow-up to the Magnitude subagent...'
-                    : 'Start a new local Magnitude chat...'
-                }
-              />
-            }
-          >
-            <ChatMessageList
-              density="compact"
-              isStreaming={isBusy}
-              emptyState={
-                <EmptyState
-                  isCompact
-                  icon={<Icon icon={ChatBubbleLeftRightIcon} size="lg" />}
-                  title="No Magnitude session selected"
-                  description="Type below to start a new local chat, or invoke /magnitude-subagent from the main chat for coding tasks."
-                />
-              }
-            >
-              {transcript.map((turn, idx) => {
-                const tools = Array.isArray(turn.tool_calls) ? turn.tool_calls : [];
-                const footerText = [
-                  turn.model ? shortModel(turn.model) : '',
-                  typeof turn.elapsed_seconds === 'number' ? `${turn.elapsed_seconds}s` : '',
-                ]
-                  .filter(Boolean)
-                  .join(' · ');
-
-                return (
-                  <VStack key={`${selectedConversationId || 's'}-${idx}`} gap={2}>
-                    <ChatMessage sender="user" name="Prompt" density="compact">
-                      <ChatMessageBubble>
-                        <Markdown density="compact">{turn.prompt || ''}</Markdown>
-                      </ChatMessageBubble>
-                    </ChatMessage>
-
-                    <ChatMessage sender="assistant" name="Magnitude" density="compact">
-                      {tools.length > 0 && (
-                        <ChatToolCalls calls={toAstryxToolCalls(tools, 'complete')} />
-                      )}
-                      <ChatMessageBubble
-                        metadata={
-                          footerText ? <ChatMessageMetadata footer={footerText} /> : undefined
+                <StackItem size="fill" isScrollable ref={chatScrollRef}>
+                  <ChatLayout
+                    density="compact"
+                    scrollRef={chatScrollRef}
+                    composer={
+                      <ChatComposer
+                        density="compact"
+                        value={draft}
+                        onChange={setDraft}
+                        onSubmit={(val) => void handleSendMessage(val)}
+                        onStop={() => void handleCancelTask()}
+                        isStopShown={Boolean(runningTaskId)}
+                        isDisabled={(sending && !runningTaskId) || switchingModel}
+                        status={composerStatus}
+                        statusPosition="top"
+                        placeholder={
+                          selectedConversationId
+                            ? 'Send a follow-up to the Magnitude subagent...'
+                            : 'Start a new local Magnitude chat...'
                         }
-                      >
-                        <Markdown density="compact">{turn.text || ''}</Markdown>
-                      </ChatMessageBubble>
-                    </ChatMessage>
-                  </VStack>
-                );
-              })}
-
-              {sending && pendingPrompt && (
-                <VStack gap={2}>
-                  <ChatMessage sender="user" name="Prompt" density="compact">
-                    <ChatMessageBubble>
-                      <Markdown density="compact">{pendingPrompt}</Markdown>
-                    </ChatMessageBubble>
-                  </ChatMessage>
-                  <ChatMessage sender="assistant" name="Magnitude" density="compact">
-                    <ChatMessageBubble variant="ghost">
-                      <HStack gap={2} align="center">
-                        <Spinner size="sm" />
-                        <Text size="sm" color="secondary">
-                          Magnitude is thinking...
-                        </Text>
-                      </HStack>
-                    </ChatMessageBubble>
-                  </ChatMessage>
-                </VStack>
-              )}
-            </ChatMessageList>
-          </ChatLayout>
-        </StackItem>
-      </VStack>
-    </Theme>
+                      />
+                    }
+                  >
+                    <ChatTranscript
+                      selectedConversationId={selectedConversationId}
+                      transcript={transcript}
+                      sending={sending}
+                      pendingPrompt={pendingPrompt}
+                      isBusy={isBusy}
+                    />
+                  </ChatLayout>
+                </StackItem>
+              </VStack>
+            </LayoutContent>
+          }
+      />
+    </AppShell>
   );
 }
