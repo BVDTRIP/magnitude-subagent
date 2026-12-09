@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,12 +18,14 @@ from magnitude_subagent.agent_runner import (
     AgentProfile,
     AgentRunRequest,
     AgentRunResult,
+    OutputMode,
     SessionStore,
     build_agent_config,
     run_agent_turn,
 )
 from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
+from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
 
@@ -68,6 +71,22 @@ def create_server(
 
     async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
         return await run_agent_turn(req, store, on_progress=on_progress)
+
+    async def _summary_runner(req: AgentRunRequest) -> AgentRunResult:
+        started = time.monotonic()
+        instruction = (
+            'Return only one JSON object with the key "summary" and '
+            f'a nonblank string of at most {MAX_SUMMARY_CHARS} characters.'
+        )
+        if req.system_instructions:
+            instruction = f"{req.system_instructions}\n\n{instruction}"
+        text = await client.complete_text(req.model, req.prompt, instruction)
+        output, repaired = parse_json_summary(text)
+        return AgentRunResult(
+            conversation_id="", model=req.model, text=text,
+            elapsed_seconds=round(time.monotonic() - started, 3),
+            structured_output=output, json_repaired=repaired,
+        )
 
     active_runner = runner or _default_runner
 
@@ -206,14 +225,30 @@ def create_server(
         enable_subagents: bool = False,
         max_subagent_depth: int = 2,
         wait_seconds: int = 30,
+        output_mode: OutputMode = "text",
     ) -> dict[str, Any]:
-        """Invoke a local Magnitude model as an Antigravity SDK subagent."""
+        """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
+        json_summary = output_mode == "json_summary"
+        if json_summary and (
+            mode != "chat" or workspace is not None or skills or mcp_servers
+            or allow_shell or allow_web or enable_subagents
+        ):
+            return _error_payload(
+                "invalid_request", "json_summary requires a new chat without workspace, skills, MCP, shell, web, or subagents"
+            )
+        if json_summary:
+            try:
+                client.validate_text_endpoint()
+            except MagnitudeError as exc:
+                return _error_payload(exc.code, exc.detail)
         token, conflict = await tm.try_reserve(label=model or "active-model", exclusive=auto_load)
         if conflict is not None:
             return {"status": "busy", **conflict}
 
         try:
             try:
+                if json_summary:
+                    client.validate_text_endpoint()
                 resolved_model = await client.resolve_model(model, auto_load=auto_load)
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
@@ -234,14 +269,17 @@ def create_server(
                 max_model_calls=max_model_calls,
                 enable_subagents=enable_subagents,
                 max_subagent_depth=max_subagent_depth,
+                output_mode=output_mode,
             )
             try:
-                build_agent_config(req, store.save_dir)
+                if not json_summary:
+                    build_agent_config(req, store.save_dir)
             except ValueError as exc:
                 return _error_payload("invalid_request", str(exc))
 
             return await tm.start_task(
-                req, active_runner, wait_seconds=wait_seconds, reservation_token=token
+                req, _summary_runner if json_summary else active_runner,
+                wait_seconds=wait_seconds, reservation_token=token
             )
         finally:
             await tm.release_reservation(token)

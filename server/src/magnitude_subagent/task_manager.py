@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult
+from magnitude_subagent.structured_output import InvalidStructuredOutput
 
 
 @dataclass
@@ -181,7 +182,7 @@ class TaskManager:
         self._sync_done_state(entry)
         elapsed = round(time.monotonic() - entry.started_at, 3)
         if entry.status == "completed" and entry.result is not None:
-            return {
+            result = {
                 "status": "completed",
                 "task_id": entry.task_id,
                 "conversation_id": entry.result.conversation_id,
@@ -191,6 +192,10 @@ class TaskManager:
                 "sandbox_active": entry.result.sandbox_active,
                 "elapsed_seconds": entry.result.elapsed_seconds,
             }
+            if entry.result.structured_output is not None:
+                result["structured_output"] = entry.result.structured_output
+                result["json_repaired"] = entry.result.json_repaired
+            return result
         if entry.status == "failed":
             return {
                 "status": "failed",
@@ -244,9 +249,16 @@ class TaskManager:
             accepts_progress = "on_progress" in inspect.signature(runner).parameters
 
             async def _wrapped() -> AgentRunResult:
-                if accepts_progress:
-                    return await runner(req, on_progress=_on_progress)  # type: ignore[call-arg]
-                return await runner(req)
+                try:
+                    if accepts_progress:
+                        return await runner(req, on_progress=_on_progress)  # type: ignore[call-arg]
+                    return await runner(req)
+                except InvalidStructuredOutput:
+                    raise
+                except Exception:
+                    if req.output_mode == "json_summary":
+                        raise RuntimeError("structured_turn_failed: structured chat did not complete") from None
+                    raise
 
             async_task = asyncio.create_task(_wrapped(), name=f"magnitude-task-{task_id}")
             entry = _ManagedTask(

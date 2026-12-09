@@ -188,6 +188,12 @@ Control nesting depth with `max_subagent_depth` (`1..3`, default `2`). Depth `1`
 | `magnitude_cancel_task` | Cancels an in-flight subagent task cleanly |
 | `magnitude_open_chat` | Opens the interactive **Magnitude Chat** MCP App UI (or returns structured transcript JSON in non-UI hosts) |
 
+### Opt-in JSON summaries
+
+Call `magnitude_invoke_subagent` with `mode: "chat"` and `output_mode: "json_summary"` for a one-shot text completion without workspace, skills, MCP, shell, web, or child subagents. It sends a text-only request to the configured Magnitude inference endpoint instead of starting the SDK harness. A completed call or `magnitude_task_status` returns the original `text`, a separate `structured_output` of the form `{"summary": "…"}`, and `json_repaired`. It has no saved transcript or resumable conversation (`conversation_id` is empty). Default text mode and `magnitude_send_message` are unchanged.
+
+The summary must be a nonblank string of at most 1,000 characters with no extra keys. Only one trailing comma before the root object's closing brace can be repaired, and only for model text of at most 4,096 characters. The HTTP response body is capped at 64 KiB. Tool calls, incomplete output, and invalid JSON are rejected without exposing raw output in errors. Transport failures return `structured_turn_failed`. This mode rejects endpoints with URL userinfo, queries, or fragments and is unavailable when an applicable environment/system proxy is configured, even if `NO_PROXY` is set.
+
 The Magnitude CLI confirms that a model is Ready. If the CLI catalog is unavailable,
 `magnitude_status` reports `model_readiness: "unknown"` and shows HTTP catalog entries
 without selecting a default model. For a remote endpoint explicitly enabled with

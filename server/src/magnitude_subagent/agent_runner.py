@@ -22,6 +22,7 @@ from magnitude_subagent.config_loader import (
 
 AgentMode = Literal["coding", "readonly", "chat"]
 AgentProfile = Literal["lightweight", "full"]
+OutputMode = Literal["text", "json_summary"]
 
 DEFAULT_SESSIONS_DIR = Path.home() / ".gemini" / "antigravity" / "magnitude-subagent" / "sessions"
 
@@ -83,6 +84,7 @@ class AgentRunRequest:
     enable_subagents: bool = False
     max_subagent_depth: int = 2
     conversation_id: str | None = None
+    output_mode: OutputMode = "text"
 
 
 @dataclass
@@ -93,6 +95,8 @@ class AgentRunResult:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     sandbox_active: bool = False
     elapsed_seconds: float = 0.0
+    structured_output: dict[str, str] | None = None
+    json_repaired: bool = False
 
 
 class SessionStore:

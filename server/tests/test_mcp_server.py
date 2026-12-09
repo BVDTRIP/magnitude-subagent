@@ -563,3 +563,211 @@ async def test_same_conversation_resume_and_delete_are_busy(tmp_path):
         release.set()
         await manager.shutdown_all()
     assert store.load_metadata("aaaaaaaa-1111-2222-3333-444444444444")["model"] == "m1"
+
+
+@pytest.mark.parametrize("wait_seconds", [0, 2])
+async def test_invoke_json_summary_keeps_original_text(tmp_path, monkeypatch, respx_mock, wait_seconds):
+    original = ' {"summary":"read-only, } text", }\n'
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("structured chat must never enter the SDK or discover attachments")
+
+    for name in ("main.build_agent_config", "main.run_agent_turn", "agent_runner.resolve_skills_paths",
+                 "agent_runner.load_allowlisted_mcp_servers"):
+        monkeypatch.setattr(f"magnitude_subagent.{name}", forbidden)
+    store = SessionStore(tmp_path)
+    url = "http://127.0.0.1:10100/inference/v1"
+    client = MagnitudeClient(base_url=url, api_key="fixture-key")
+    client.resolve_model = AsyncMock(return_value="m1")
+    route = respx_mock.post(f"{url}/chat/completions").respond(json={
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": original}}],
+    })
+    server = create_server(magnitude_client=client, session_store=store)
+    res = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "mode": "chat", "prompt": "Summarize this", "output_mode": "json_summary", "wait_seconds": wait_seconds,
+    }))
+    if res["status"] == "running":
+        res = _extract_payload(await server.call_tool(
+            "magnitude_task_status", {"task_id": res["task_id"], "wait_seconds": 2},
+        ))
+    assert res["status"] == "completed", res
+    assert res["text"] == original
+    assert res["structured_output"] == {"summary": "read-only, } text"}
+    assert res["json_repaired"] is True
+    assert res["tool_calls"] == [] and res["conversation_id"] == ""
+    assert not store.list_sessions()
+    assert route.call_count == 1
+    assert route.calls.last.request.headers["Authorization"] == "Bearer fixture-key"
+    request = json.loads(route.calls.last.request.content)
+    assert not {"tools", "tool_choice", "functions", "function_call", "response_format"} & request.keys()
+    assert request["stream"] is False and request["model"] == "m1"
+    assert any('"summary"' in message["content"] for message in request["messages"])
+
+
+@pytest.mark.parametrize("conflict", [
+    {"mode": "readonly"}, {"mode": "coding"}, {"workspace": "."},
+    {"skills": ["test"]}, {"mcp_servers": ["test"]}, {"enable_subagents": True},
+    {"allow_web": True}, {"allow_shell": True},
+])
+async def test_invoke_json_summary_rejects_capabilities(tmp_path, conflict):
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    runner = AsyncMock()
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path), runner=runner)
+    result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "mode": "chat", "prompt": "Summarize", "output_mode": "json_summary", "auto_load": True, **conflict,
+    }))
+    assert result["error"] == "invalid_request"
+    client.resolve_model.assert_not_awaited()
+    runner.assert_not_awaited()
+
+
+@pytest.mark.parametrize("text", [
+    '', 'secret before {"summary":"ok",}', '{"summary":"ok",} secret after',
+    '```json\n{"summary":"ok",}\n```', '{"summary":"secret","summary":"ok",}',
+    r'{"summ\u0061ry":"secret","summary":"ok"}', '{"summary":NaN,}',
+    '{"summary":Infinity}', '{"summary":1e9999}', '{"summary":true}',
+    '{"summary":"ok","extra":1,}', '[{"summary":"ok",}]',
+    '{"summary":{"a":"secret",},}', '{"summary":"ok",,}', '{"summary":"unfinished}',
+    '{"summary":"  "}', r'{"summary":"\ud800"}', '{"summary":"' + 'x' * 1001 + '"}',
+    ' ' * 4097 + '{"summary":"ok",}',
+])
+def test_json_summary_rejects_ambiguous_or_invalid_text(text):
+    from magnitude_subagent.structured_output import InvalidStructuredOutput, parse_json_summary
+
+    with pytest.raises(InvalidStructuredOutput, match="invalid_structured_output") as exc:
+        parse_json_summary(text)
+    assert "secret" not in str(exc.value)
+
+
+def test_json_summary_keeps_valid_json_and_checks_upstream_agreement(monkeypatch):
+    from magnitude_subagent import structured_output
+
+    assert structured_output.parse_json_summary('{"summary":"ok"}') == ({"summary": "ok"}, False)
+    repair_calls = []
+
+    def disagree(text, **kwargs):
+        repair_calls.append((text, kwargs))
+        return {"summary": "different"}
+
+    monkeypatch.setattr(structured_output, "repair_json", disagree)
+    with pytest.raises(structured_output.InvalidStructuredOutput):
+        structured_output.parse_json_summary('{"summary":"ok",}')
+    assert repair_calls and repair_calls[0][1] == {"return_objects": True, "strict": True}
+
+
+@pytest.mark.parametrize("case", ["invalid_text", "tool_call", "function_call", "length", "duplicate_tool_calls", "duplicate_content", "duplicate_choices", "http_error"])
+async def test_json_summary_failure_has_no_raw_progress_or_transcript(tmp_path, respx_mock, case):
+    secret = "private raw model fragment"
+    message = {"role": "assistant", "content": '{"summary":"valid"}'}
+    choice = {"finish_reason": "stop", "message": message}
+    if case == "invalid_text":
+        message["content"] = secret
+    elif case == "tool_call":
+        message["tool_calls"] = [{"function": {"arguments": secret}}]
+    elif case == "function_call":
+        message["function_call"] = {"arguments": secret}
+    elif case == "length":
+        choice["finish_reason"] = "length"
+
+    store = SessionStore(tmp_path)
+    url = "http://127.0.0.1:10100/inference/v1"
+    client = MagnitudeClient(base_url=url)
+    client.resolve_model = AsyncMock(return_value="m1")
+    route = respx_mock.post(f"{url}/chat/completions")
+    if case == "http_error":
+        route.respond(status_code=500, text=secret)
+    elif case.startswith("duplicate_"):
+        envelope = json.dumps({"choices": [choice]})
+        field, value = {
+            "duplicate_tool_calls": ("role", '"tool_calls":[{"function":{"arguments":"secret"}}],"tool_calls":null,'),
+            "duplicate_content": ("content", '"content":"secret",'),
+            "duplicate_choices": ("choices", '"choices":[],'),
+        }[case]
+        route.respond(text=envelope.replace(f'"{field}":', f'{value}"{field}":', 1))
+    else:
+        route.respond(json={"choices": [choice]})
+    server = create_server(magnitude_client=client, session_store=store)
+    res = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "mode": "chat", "prompt": "Summarize", "output_mode": "json_summary", "wait_seconds": 2,
+    }))
+    assert res["status"] == "failed"
+    assert ("structured_turn_failed" if case == "http_error" else "invalid_structured_output") in res["error"]
+    assert secret not in json.dumps(res)
+    assert route.call_count == 1
+    assert not store.list_sessions()
+
+
+@pytest.mark.parametrize("case", ["oversized", "timeout", "cancel", "redirect"])
+async def test_json_summary_transport_bounds(tmp_path, respx_mock, case):
+    import httpx
+
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            started.set()
+            if case == "oversized":
+                for _ in range(9):
+                    yield b"x" * 8192
+                pytest.fail("must stop consuming once the body exceeds 64 KiB")
+            else:
+                await asyncio.Event().wait()
+
+        async def aclose(self):
+            closed.set()
+
+    url = "http://127.0.0.1:10100/inference/v1"
+    client = MagnitudeClient(base_url=url, timeout=0.25 if case == "timeout" else 3.0)
+    client.resolve_model = AsyncMock(return_value="m1")
+    route = respx_mock.post(f"{url}/chat/completions")
+    if case == "redirect":
+        route.respond(status_code=307, headers={"Location": "https://other.invalid/chat/completions"})
+    else:
+        route.mock(side_effect=lambda request: httpx.Response(200, stream=Body()))
+    tm = TaskManager()
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path), task_manager=tm)
+    try:
+        result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+            "mode": "chat", "prompt": "Summarize", "output_mode": "json_summary", "wait_seconds": 0,
+        }))
+        if case == "cancel":
+            await asyncio.wait_for(started.wait(), timeout=2)
+            result = _extract_payload(await server.call_tool("magnitude_cancel_task", {"task_id": result["task_id"]}))
+            assert result["status"] == "cancelled"
+        else:
+            result = await tm.get_status(result["task_id"], wait_seconds=2)
+            assert result["status"] == "failed"
+            code = "invalid_structured_output" if case == "oversized" else "structured_turn_failed"
+            assert code in result["error"]
+        if case != "redirect":
+            assert started.is_set() and closed.is_set()
+        assert len(respx_mock.calls) == 1
+    finally:
+        await tm.shutdown_all()
+
+
+@pytest.mark.parametrize("authority", ["proxy", "all_proxy", "userinfo", "query", "fragment"])
+async def test_json_summary_authority_before_model_preflight(tmp_path, monkeypatch, authority):
+    monkeypatch.setattr("magnitude_subagent.magnitude_client.getproxies", lambda: (
+        {"http" if authority == "proxy" else "all": "http://proxy.invalid:8080", "no": "*"}
+        if authority.endswith("proxy") else {}
+    ), raising=False)
+    suffix = {"query": "?token=private", "fragment": "#private"}.get(authority, "")
+    prefix = "private@" if authority == "userinfo" else ""
+    client = MagnitudeClient(base_url=f"http://{prefix}127.0.0.1:10100/inference/v1{suffix}")
+    client.resolve_model = AsyncMock(return_value="m1")
+    tm = TaskManager()
+    tm.try_reserve = AsyncMock(wraps=tm.try_reserve)
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path), task_manager=tm)
+    try:
+        result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+            "mode": "chat", "prompt": "Summarize", "output_mode": "json_summary", "auto_load": True,
+        }))
+        assert result["error"] == ("structured_proxy_blocked" if authority.endswith("proxy") else "invalid_structured_base_url")
+        assert "private" not in json.dumps(result)
+        client.resolve_model.assert_not_awaited()
+        tm.try_reserve.assert_not_awaited()
+    finally:
+        await tm.shutdown_all()

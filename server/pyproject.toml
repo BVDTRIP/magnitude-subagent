@@ -7,6 +7,7 @@ dependencies = [
     "google-antigravity",
     "mcp>=1.2",
     "httpx>=0.27",
+    "json-repair==0.64.10",
 ]
 
 [project.scripts]
