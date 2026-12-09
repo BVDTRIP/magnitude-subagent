@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.11–3.13 (`uv`, `mcp`, `google-antigravity`, `httpx`, `pytest`, `pytest-asyncio`, `respx`), React 19 + TypeScript + Vite (`@astryxdesign/core`, `@modelcontextprotocol/ext-apps`).
 
-**Spec:** Derived from static audit and live baseline verification of `C:\Users\BVD\.gemini\config\plugins\magnitude-subagent` (commit `e863532`, 126 passing unit tests) and repo invariants in `AGENTS.md`.
+**Spec:** Derived from static audit and live baseline verification of the `magnitude-subagent` repository (commit `e863532`, 126 passing unit tests) and repo invariants in `AGENTS.md`.
 
 ## Global Constraints
 
@@ -427,7 +427,7 @@ Use these exact MCP call patterns to verify single-subagent, multi-subagent (nes
   "tool": "magnitude_invoke_subagent",
   "arguments": {
     "prompt": "Apply the `magnitude-subagent-dev` skill. Quote verbatim: (1) the two Astryx UI rebuild commands, (2) the exact 4 CI check names in the Pre-PR checklist, and (3) the exact path of the SKILL.md you read.",
-    "workspace": "C:\\Users\\BVD\\.gemini\\config\\plugins\\magnitude-subagent",
+    "workspace": "<absolute-path-to-magnitude-subagent>",
     "mode": "readonly",
     "profile": "lightweight",
     "skills": ["magnitude-subagent-dev"],
@@ -446,7 +446,7 @@ Use these exact MCP call patterns to verify single-subagent, multi-subagent (nes
   "tool": "magnitude_invoke_subagent",
   "arguments": {
     "prompt": "Follow `magnitude-subagent-dev`. Delegate TWO separate child subagents using invoke_subagent: (1) invoke `researcher` to inspect `server/src/magnitude_subagent/agent_runner.py` policies around line 454-466, and (2) invoke `reviewer` to check `server/src/magnitude_subagent/main.py` around lines 187-260 for `auto_load` reservation and `INLINE_UI_META`. Synthesize both findings.",
-    "workspace": "C:\\Users\\BVD\\.gemini\\config\\plugins\\magnitude-subagent",
+    "workspace": "<absolute-path-to-magnitude-subagent>",
     "mode": "readonly",
     "profile": "lightweight",
     "skills": ["magnitude-subagent-dev"],
