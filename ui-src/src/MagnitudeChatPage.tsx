@@ -8,35 +8,22 @@ import {
 import { Theme } from '@astryxdesign/core/theme';
 import { AppShell } from '@astryxdesign/core/AppShell';
 import {
-  HStack,
   Layout,
   LayoutContent,
   StackItem,
   VStack,
 } from '@astryxdesign/core/Layout';
-import { Text } from '@astryxdesign/core/Text';
 import {
   ChatComposer,
   ChatLayout,
-  ChatMessage,
-  ChatMessageBubble,
-  ChatMessageList,
-  ChatMessageMetadata,
-  ChatToolCalls,
 } from '@astryxdesign/core/Chat';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
-import { EmptyState } from '@astryxdesign/core/EmptyState';
-import { Icon } from '@astryxdesign/core/Icon';
-import { Markdown } from '@astryxdesign/core/Markdown';
-import { Spinner } from '@astryxdesign/core/Spinner';
-
-import { ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
 
 import { themes, defaultThemeSlug } from './astryx-themes';
 import { ChatHeader } from './components/ChatHeader';
+import { ChatTranscript } from './components/ChatTranscript';
 import { LiveRunBanner } from './components/LiveRunBanner';
-import { toAstryxToolCalls } from './components/toolCalls';
 import {
   classifyToolPayloadOutcome,
   extractResultPayload,
@@ -584,71 +571,13 @@ export default function MagnitudeChatPage() {
                       />
                     }
                   >
-                    <ChatMessageList
-                      density="compact"
-                      isStreaming={isBusy}
-                      emptyState={
-                        <EmptyState
-                          isCompact
-                          icon={<Icon icon={ChatBubbleLeftRightIcon} size="lg" />}
-                          title="No Magnitude session selected"
-                          description="Type below to start a new local chat, or invoke /magnitude-subagent from the main chat for coding tasks."
-                        />
-                      }
-                    >
-                      {transcript.map((turn, idx) => {
-                        const tools = Array.isArray(turn.tool_calls) ? turn.tool_calls : [];
-                        const footerText = [
-                          turn.model ? shortModel(turn.model) : '',
-                          typeof turn.elapsed_seconds === 'number' ? `${turn.elapsed_seconds}s` : '',
-                        ]
-                          .filter(Boolean)
-                          .join(' · ');
-
-                        return (
-                          <VStack key={`${selectedConversationId || 's'}-${idx}`} gap={2}>
-                            <ChatMessage sender="user" name="Prompt" density="compact">
-                              <ChatMessageBubble>
-                                <Markdown density="compact">{turn.prompt || ''}</Markdown>
-                              </ChatMessageBubble>
-                            </ChatMessage>
-
-                            <ChatMessage sender="assistant" name="Magnitude" density="compact">
-                              {tools.length > 0 && (
-                                <ChatToolCalls calls={toAstryxToolCalls(tools, 'complete')} />
-                              )}
-                              <ChatMessageBubble
-                                metadata={
-                                  footerText ? <ChatMessageMetadata footer={footerText} /> : undefined
-                                }
-                              >
-                                <Markdown density="compact">{turn.text || ''}</Markdown>
-                              </ChatMessageBubble>
-                            </ChatMessage>
-                          </VStack>
-                        );
-                      })}
-
-                      {sending && pendingPrompt && (
-                        <VStack gap={2}>
-                          <ChatMessage sender="user" name="Prompt" density="compact">
-                            <ChatMessageBubble>
-                              <Markdown density="compact">{pendingPrompt}</Markdown>
-                            </ChatMessageBubble>
-                          </ChatMessage>
-                          <ChatMessage sender="assistant" name="Magnitude" density="compact">
-                            <ChatMessageBubble variant="ghost">
-                              <HStack gap={2} align="center">
-                                <Spinner size="sm" />
-                                <Text size="sm" color="secondary">
-                                  Magnitude is thinking...
-                                </Text>
-                              </HStack>
-                            </ChatMessageBubble>
-                          </ChatMessage>
-                        </VStack>
-                      )}
-                    </ChatMessageList>
+                    <ChatTranscript
+                      selectedConversationId={selectedConversationId}
+                      transcript={transcript}
+                      sending={sending}
+                      pendingPrompt={pendingPrompt}
+                      isBusy={isBusy}
+                    />
                   </ChatLayout>
                 </StackItem>
               </VStack>
