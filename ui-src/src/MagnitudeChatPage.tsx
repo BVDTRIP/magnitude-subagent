@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   App,
   applyDocumentTheme,
@@ -6,7 +6,15 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 
 import { Theme } from '@astryxdesign/core/theme';
-import { HStack, VStack, StackItem } from '@astryxdesign/core/Layout';
+import { AppShell } from '@astryxdesign/core/AppShell';
+import {
+  HStack,
+  Layout,
+  LayoutContent,
+  LayoutHeader,
+  StackItem,
+  VStack,
+} from '@astryxdesign/core/Layout';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import {
   ChatComposer,
@@ -22,7 +30,6 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { CodeBlock } from '@astryxdesign/core/CodeBlock';
-import { Divider } from '@astryxdesign/core/Divider';
 import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Icon } from '@astryxdesign/core/Icon';
@@ -54,18 +61,6 @@ import {
   type Turn,
 } from './chatState';
 
-const shellStyle: CSSProperties = {
-  height: '100dvh',
-  width: '100%',
-  overflow: 'hidden',
-};
-
-const chatAreaStyle: CSSProperties = {
-  flex: 1,
-  minHeight: 0,
-  width: '100%',
-};
-
 function toAstryxToolCalls(
   calls: ToolCallItem[],
   defaultStatus: 'complete' | 'running' = 'complete',
@@ -88,6 +83,7 @@ function toAstryxToolCalls(
 export default function MagnitudeChatPage() {
   const appRef = useRef<App | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const chatScrollRef = useRef<HTMLElement | null>(null);
 
   const [colorMode, setColorMode] = useState<'light' | 'dark' | 'system'>('system');
   const [magnitudeStatus, setMagnitudeStatus] = useState<'loading' | 'ok' | 'error'>('loading');
@@ -565,235 +561,247 @@ export default function MagnitudeChatPage() {
 
   return (
     <Theme theme={themes[defaultThemeSlug]} mode={colorMode}>
-      <VStack gap={0} style={shellStyle}>
-        <VStack gap={2} padding={3}>
-          <HStack gap={2} align="center" justify="between">
-            <HStack gap={2} align="center">
-              <Icon icon={CpuChipIcon} size="sm" />
-              <Heading level={4}>Magnitude Chat</Heading>
-              {modelMenuItems.length > 0 && !isBusy ? (
-                <DropdownMenu
-                  button={{
-                    label: switchingModel ? 'Loading...' : shortModel(activeModel),
-                    variant: 'ghost',
-                    size: 'sm',
-                  }}
-                  items={modelMenuItems}
-                  menuMaxHeight={260}
-                />
-              ) : (
-                <Badge variant={statusBadgeVariant} label={shortModel(activeModel)} />
-              )}
-            </HStack>
-            <HStack gap={1} align="center">
-              <Button
-                label="New chat"
-                variant="ghost"
-                size="sm"
-                icon={<Icon icon={PlusIcon} size="sm" />}
-                isIconOnly
-                isDisabled={isBusy}
-                onClick={handleNewChat}
-              />
-              {sessionMenuItems.length > 0 && (
-                <DropdownMenu
-                  button={{
-                    label: sessionMenuLabel,
-                    variant: 'secondary',
-                    size: 'sm',
-                  }}
-                  items={sessionMenuItems}
-                  menuMaxHeight={280}
-                />
-              )}
-              {selectedConversationId && (
-                <Button
-                  label="Delete session"
-                  variant="ghost"
-                  size="sm"
-                  icon={<Icon icon={TrashIcon} size="sm" />}
-                  isIconOnly
-                  isDisabled={isBusy}
-                  onClick={() => void handleDeleteSession()}
-                />
-              )}
-              <Button
-                label="Refresh sessions"
-                variant="ghost"
-                size="sm"
-                icon={<Icon icon={ArrowPathIcon} size="sm" />}
-                isIconOnly
-                onClick={() => void refreshSessions(true)}
-              />
-            </HStack>
-          </HStack>
-
-          {(metaMode || metaWorkspace) && (
-            <HStack gap={2} align="center">
-              {metaMode && <Badge variant="info" label={metaMode} />}
-              {metaWorkspace && (
-                <HStack gap={1} align="center">
-                  <Icon icon={FolderIcon} size="sm" />
-                  <Text size="sm" color="secondary">
-                    {metaWorkspace}
-                  </Text>
-                </HStack>
-              )}
-            </HStack>
-          )}
-        </VStack>
-
-        <Divider isFullBleed />
-
-        {runningTaskId && (
-          <Banner
-            status="info"
-            container="section"
-            title={`Phase: ${runningProgress?.phase || 'working'}`}
-            description={liveDescription}
-            icon={<Spinner size="sm" />}
-            endContent={
-              <Button
-                label="Cancel"
-                variant="destructive"
-                size="sm"
-                onClick={() => void handleCancelTask()}
-              />
-            }
-          >
-            {(liveTools.length > 0 || livePreview) && (
+      <AppShell height="fill" contentPadding={0}>
+        <Layout
+          height="fill"
+          defaultHasDividers
+          header={
+            <LayoutHeader padding={3}>
               <VStack gap={2}>
-                {liveTools.length > 0 && (
-                  <ChatToolCalls
-                    calls={toAstryxToolCalls(liveTools, 'running')}
-                    defaultIsExpanded
-                  />
-                )}
-                {livePreview && (
-                  <CodeBlock code={livePreview} language="text" maxHeight="16vh" />
-                )}
-              </VStack>
-            )}
-          </Banner>
-        )}
+                <HStack gap={2} align="center" justify="between">
+                  <HStack gap={2} align="center">
+                    <Icon icon={CpuChipIcon} size="sm" />
+                    <Heading level={4}>Magnitude Chat</Heading>
+                    {modelMenuItems.length > 0 && !isBusy ? (
+                      <DropdownMenu
+                        button={{
+                          label: switchingModel ? 'Loading...' : shortModel(activeModel),
+                          variant: 'ghost',
+                          size: 'sm',
+                        }}
+                        items={modelMenuItems}
+                        menuMaxHeight={260}
+                      />
+                    ) : (
+                      <Badge variant={statusBadgeVariant} label={shortModel(activeModel)} />
+                    )}
+                  </HStack>
+                  <HStack gap={1} align="center">
+                    <Button
+                      label="New chat"
+                      variant="ghost"
+                      size="sm"
+                      icon={<Icon icon={PlusIcon} size="sm" />}
+                      isIconOnly
+                      isDisabled={isBusy}
+                      onClick={handleNewChat}
+                    />
+                    {sessionMenuItems.length > 0 && (
+                      <DropdownMenu
+                        button={{
+                          label: sessionMenuLabel,
+                          variant: 'secondary',
+                          size: 'sm',
+                        }}
+                        items={sessionMenuItems}
+                        menuMaxHeight={280}
+                      />
+                    )}
+                    {selectedConversationId && (
+                      <Button
+                        label="Delete session"
+                        variant="ghost"
+                        size="sm"
+                        icon={<Icon icon={TrashIcon} size="sm" />}
+                        isIconOnly
+                        isDisabled={isBusy}
+                        onClick={() => void handleDeleteSession()}
+                      />
+                    )}
+                    <Button
+                      label="Refresh sessions"
+                      variant="ghost"
+                      size="sm"
+                      icon={<Icon icon={ArrowPathIcon} size="sm" />}
+                      isIconOnly
+                      onClick={() => void refreshSessions(true)}
+                    />
+                  </HStack>
+                </HStack>
 
-        {errorText && (
-          <Banner
-            status="error"
-            container="section"
-            title="Magnitude Subagent"
-            description={errorText}
-            isDismissable
-            onDismiss={() => {
-              setErrorText(null);
-              setMismatchRetry(null);
-            }}
-            endContent={
-              mismatchRetry ? (
-                <Button
-                  label={`Load ${shortModel(mismatchRetry.expectedModel)} & Retry`}
-                  variant="secondary"
-                  size="sm"
-                  onClick={() =>
-                    void handleSendMessage(mismatchRetry.message, {
-                      autoLoad: true,
-                      conversationId: mismatchRetry.conversationId,
-                    })
-                  }
-                />
-              ) : undefined
-            }
-          />
-        )}
-
-        <StackItem style={chatAreaStyle}>
-          <ChatLayout
-            density="compact"
-            composer={
-              <ChatComposer
-                density="compact"
-                value={draft}
-                onChange={setDraft}
-                onSubmit={(val) => void handleSendMessage(val)}
-                onStop={() => void handleCancelTask()}
-                isStopShown={Boolean(runningTaskId)}
-                isDisabled={sending && !runningTaskId}
-                placeholder={
-                  selectedConversationId
-                    ? 'Send a follow-up to the Magnitude subagent...'
-                    : 'Start a new local Magnitude chat...'
-                }
-              />
-            }
-          >
-            <ChatMessageList
-              density="compact"
-              isStreaming={isBusy}
-              emptyState={
-                <EmptyState
-                  isCompact
-                  icon={<Icon icon={ChatBubbleLeftRightIcon} size="lg" />}
-                  title="No Magnitude session selected"
-                  description="Type below to start a new local chat, or invoke /magnitude-subagent from the main chat for coding tasks."
-                />
-              }
-            >
-              {transcript.map((turn, idx) => {
-                const tools = Array.isArray(turn.tool_calls) ? turn.tool_calls : [];
-                const footerText = [
-                  turn.model ? shortModel(turn.model) : '',
-                  typeof turn.elapsed_seconds === 'number' ? `${turn.elapsed_seconds}s` : '',
-                ]
-                  .filter(Boolean)
-                  .join(' · ');
-
-                return (
-                  <VStack key={`${selectedConversationId || 's'}-${idx}`} gap={2}>
-                    <ChatMessage sender="user" name="Prompt" density="compact">
-                      <ChatMessageBubble>
-                        <Markdown density="compact">{turn.prompt || ''}</Markdown>
-                      </ChatMessageBubble>
-                    </ChatMessage>
-
-                    <ChatMessage sender="assistant" name="Magnitude" density="compact">
-                      {tools.length > 0 && (
-                        <ChatToolCalls calls={toAstryxToolCalls(tools, 'complete')} />
-                      )}
-                      <ChatMessageBubble
-                        metadata={
-                          footerText ? <ChatMessageMetadata footer={footerText} /> : undefined
-                        }
-                      >
-                        <Markdown density="compact">{turn.text || ''}</Markdown>
-                      </ChatMessageBubble>
-                    </ChatMessage>
-                  </VStack>
-                );
-              })}
-
-              {sending && pendingPrompt && (
-                <VStack gap={2}>
-                  <ChatMessage sender="user" name="Prompt" density="compact">
-                    <ChatMessageBubble>
-                      <Markdown density="compact">{pendingPrompt}</Markdown>
-                    </ChatMessageBubble>
-                  </ChatMessage>
-                  <ChatMessage sender="assistant" name="Magnitude" density="compact">
-                    <ChatMessageBubble variant="ghost">
-                      <HStack gap={2} align="center">
-                        <Spinner size="sm" />
+                {(metaMode || metaWorkspace) && (
+                  <HStack gap={2} align="center">
+                    {metaMode && <Badge variant="info" label={metaMode} />}
+                    {metaWorkspace && (
+                      <HStack gap={1} align="center">
+                        <Icon icon={FolderIcon} size="sm" />
                         <Text size="sm" color="secondary">
-                          Magnitude is thinking...
+                          {metaWorkspace}
                         </Text>
                       </HStack>
-                    </ChatMessageBubble>
-                  </ChatMessage>
-                </VStack>
-              )}
-            </ChatMessageList>
-          </ChatLayout>
-        </StackItem>
-      </VStack>
+                    )}
+                  </HStack>
+                )}
+              </VStack>
+            </LayoutHeader>
+          }
+          content={
+            <LayoutContent padding={0} isScrollable={false}>
+              <VStack gap={0} height="100%" width="100%">
+                {runningTaskId && (
+                  <Banner
+                    status="info"
+                    container="section"
+                    title={`Phase: ${runningProgress?.phase || 'working'}`}
+                    description={liveDescription}
+                    icon={<Spinner size="sm" />}
+                    endContent={
+                      <Button
+                        label="Cancel"
+                        variant="destructive"
+                        size="sm"
+                        onClick={() => void handleCancelTask()}
+                      />
+                    }
+                  >
+                    {(liveTools.length > 0 || livePreview) && (
+                      <VStack gap={2}>
+                        {liveTools.length > 0 && (
+                          <ChatToolCalls
+                            calls={toAstryxToolCalls(liveTools, 'running')}
+                            defaultIsExpanded
+                          />
+                        )}
+                        {livePreview && (
+                          <CodeBlock code={livePreview} language="text" maxHeight="16vh" />
+                        )}
+                      </VStack>
+                    )}
+                  </Banner>
+                )}
+
+                {errorText && (
+                  <Banner
+                    status="error"
+                    container="section"
+                    title="Magnitude Subagent"
+                    description={errorText}
+                    isDismissable
+                    onDismiss={() => {
+                      setErrorText(null);
+                      setMismatchRetry(null);
+                    }}
+                    endContent={
+                      mismatchRetry ? (
+                        <Button
+                          label={`Load ${shortModel(mismatchRetry.expectedModel)} & Retry`}
+                          variant="secondary"
+                          size="sm"
+                          onClick={() =>
+                            void handleSendMessage(mismatchRetry.message, {
+                              autoLoad: true,
+                              conversationId: mismatchRetry.conversationId,
+                            })
+                          }
+                        />
+                      ) : undefined
+                    }
+                  />
+                )}
+
+                <StackItem size="fill" isScrollable ref={chatScrollRef}>
+                  <ChatLayout
+                    density="compact"
+                    scrollRef={chatScrollRef}
+                    composer={
+                      <ChatComposer
+                        density="compact"
+                        value={draft}
+                        onChange={setDraft}
+                        onSubmit={(val) => void handleSendMessage(val)}
+                        onStop={() => void handleCancelTask()}
+                        isStopShown={Boolean(runningTaskId)}
+                        isDisabled={sending && !runningTaskId}
+                        placeholder={
+                          selectedConversationId
+                            ? 'Send a follow-up to the Magnitude subagent...'
+                            : 'Start a new local Magnitude chat...'
+                        }
+                      />
+                    }
+                  >
+                    <ChatMessageList
+                      density="compact"
+                      isStreaming={isBusy}
+                      emptyState={
+                        <EmptyState
+                          isCompact
+                          icon={<Icon icon={ChatBubbleLeftRightIcon} size="lg" />}
+                          title="No Magnitude session selected"
+                          description="Type below to start a new local chat, or invoke /magnitude-subagent from the main chat for coding tasks."
+                        />
+                      }
+                    >
+                      {transcript.map((turn, idx) => {
+                        const tools = Array.isArray(turn.tool_calls) ? turn.tool_calls : [];
+                        const footerText = [
+                          turn.model ? shortModel(turn.model) : '',
+                          typeof turn.elapsed_seconds === 'number' ? `${turn.elapsed_seconds}s` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ');
+
+                        return (
+                          <VStack key={`${selectedConversationId || 's'}-${idx}`} gap={2}>
+                            <ChatMessage sender="user" name="Prompt" density="compact">
+                              <ChatMessageBubble>
+                                <Markdown density="compact">{turn.prompt || ''}</Markdown>
+                              </ChatMessageBubble>
+                            </ChatMessage>
+
+                            <ChatMessage sender="assistant" name="Magnitude" density="compact">
+                              {tools.length > 0 && (
+                                <ChatToolCalls calls={toAstryxToolCalls(tools, 'complete')} />
+                              )}
+                              <ChatMessageBubble
+                                metadata={
+                                  footerText ? <ChatMessageMetadata footer={footerText} /> : undefined
+                                }
+                              >
+                                <Markdown density="compact">{turn.text || ''}</Markdown>
+                              </ChatMessageBubble>
+                            </ChatMessage>
+                          </VStack>
+                        );
+                      })}
+
+                      {sending && pendingPrompt && (
+                        <VStack gap={2}>
+                          <ChatMessage sender="user" name="Prompt" density="compact">
+                            <ChatMessageBubble>
+                              <Markdown density="compact">{pendingPrompt}</Markdown>
+                            </ChatMessageBubble>
+                          </ChatMessage>
+                          <ChatMessage sender="assistant" name="Magnitude" density="compact">
+                            <ChatMessageBubble variant="ghost">
+                              <HStack gap={2} align="center">
+                                <Spinner size="sm" />
+                                <Text size="sm" color="secondary">
+                                  Magnitude is thinking...
+                                </Text>
+                              </HStack>
+                            </ChatMessageBubble>
+                          </ChatMessage>
+                        </VStack>
+                      )}
+                    </ChatMessageList>
+                  </ChatLayout>
+                </StackItem>
+              </VStack>
+            </LayoutContent>
+          }
+        />
+      </AppShell>
     </Theme>
   );
 }
