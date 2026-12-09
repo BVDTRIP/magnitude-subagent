@@ -16,6 +16,7 @@ import {
   ChatMessageList,
   ChatMessageMetadata,
   ChatToolCalls,
+  type ChatToolCallItem,
 } from '@astryxdesign/core/Chat';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -127,8 +128,11 @@ function extractResultPayload(result: any): Record<string, any> | null {
   return null;
 }
 
-function toAstryxToolCalls(calls: ToolCallItem[], defaultStatus: 'complete' | 'running' = 'complete') {
-  return calls.map((tc) => ({
+function toAstryxToolCalls(
+  calls: ToolCallItem[],
+  defaultStatus: 'complete' | 'running' = 'complete',
+): ChatToolCallItem[] {
+  return calls.map((tc): ChatToolCallItem => ({
     name: tc.name,
     target: summarizeArgsTarget(tc.args),
     status: tc.status === 'error' ? 'error' : defaultStatus,
