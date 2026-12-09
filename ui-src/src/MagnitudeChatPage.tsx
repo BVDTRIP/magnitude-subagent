@@ -22,11 +22,13 @@ import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { useToast } from '@astryxdesign/core/Toast';
 
+import { createResponseGate } from './responseGate';
 import { themes, defaultThemeSlug } from './astryx-themes';
 import { ChatHeader } from './components/ChatHeader';
 import { ChatTranscript } from './components/ChatTranscript';
 import { LiveRunBanner } from './components/LiveRunBanner';
 import {
+  isTerminalCancellationResult,
   classifyToolPayloadOutcome,
   computeNextPollDelayMs,
   deriveComposerStatus,
@@ -89,52 +91,112 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [draft, setDraft] = useState<string>('');
 
   const selectedIdRef = useRef<string | null>(null);
-  selectedIdRef.current = selectedConversationId;
+  const [selectionGate] = useState(createResponseGate);
+  const [sessionLoadGate] = useState(createResponseGate);
+  const [refreshGate] = useState(createResponseGate);
+  const [runGate] = useState(createResponseGate);
+  const [pollGate] = useState(createResponseGate);
+  const activeTaskRef = useRef<string | null>(null);
+  const runSelectionRef = useRef(selectionGate.capture());
+  const cancelRequestRef = useRef<object | null>(null);
+
+  const updateSelection = useCallback((conversationId: string | null) => {
+    if (selectedIdRef.current !== conversationId) {
+      selectedIdRef.current = conversationId;
+      setSelectedConversationId(conversationId);
+      setSelectedMeta(null);
+      setTranscript([]);
+    }
+  }, []);
   const isNewChatDraftRef = useRef<boolean>(false);
   const pendingPromptRef = useRef<string | null>(null);
-  pendingPromptRef.current = pendingPrompt;
   const sendingRef = useRef<boolean>(false);
-  sendingRef.current = sending;
+  const updatePendingPrompt = useCallback((prompt: string | null) => {
+    pendingPromptRef.current = prompt;
+    setPendingPrompt(prompt);
+  }, []);
+  const updateSending = useCallback((value: boolean) => {
+    sendingRef.current = value;
+    setSending(value);
+  }, []);
 
   const stopPolling = useCallback(() => {
+    pollGate.invalidate();
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-  }, []);
+  }, [pollGate]);
+
+  const finishRun = useCallback(() => {
+    runGate.invalidate();
+    activeTaskRef.current = null;
+    cancelRequestRef.current = null;
+    pollErrorsRef.current = 0;
+    setCancelling(false);
+    setRunningTaskId(null);
+    setRunningElapsed(0);
+    setRunningProgress(null);
+    updateSending(false);
+    stopPolling();
+  }, [runGate, stopPolling, updateSending]);
+
+  const beginRun = useCallback(() => {
+    finishRun();
+    runSelectionRef.current = selectionGate.capture();
+    return runGate.begin();
+  }, [finishRun, runGate, selectionGate]);
 
   const loadSession = useCallback(async (conversationId: string) => {
     const app = appRef.current;
     if (!app) return;
+    const selectionIsCurrent = selectionGate.capture();
+    const loadIsCurrent = sessionLoadGate.begin();
+    const isCurrent = () => selectionIsCurrent() && loadIsCurrent() && appRef.current === app;
     try {
       const res = await app.callServerTool({
         name: 'magnitude_ui_get_session',
         arguments: { conversation_id: conversationId },
       });
+      if (!isCurrent()) return;
       const data = extractResultPayload(res);
       if (data?.status === 'ok') {
         isNewChatDraftRef.current = false;
-        setSelectedConversationId(conversationId);
+        updateSelection(conversationId);
         setSelectedMeta(data.meta || null);
         setTranscript(Array.isArray(data.transcript) ? data.transcript : []);
         setErrorText(null);
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setErrorText(`Failed to load transcript: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, []);
+  }, [selectionGate, sessionLoadGate, updateSelection]);
+
+  const handleSelectSession = useCallback((conversationId: string) => {
+    selectionGate.invalidate();
+    isNewChatDraftRef.current = false;
+    updateSelection(conversationId);
+    setMismatchRetry(null);
+    return loadSession(conversationId);
+  }, [loadSession, selectionGate, updateSelection]);
 
   const schedulePollRef = useRef<(taskId: string, delayMs?: number) => void>(() => {});
 
   const refreshSessions = useCallback(
-    async (keepSelected = true) => {
+    async (keepSelected = true, updateTranscript = true) => {
       const app = appRef.current;
       if (!app) return;
+      const refreshIsCurrent = refreshGate.begin();
+      const selectionIsCurrent = selectionGate.capture();
+      const runIsCurrent = runGate.capture();
+      const isCurrent = () => refreshIsCurrent() && appRef.current === app;
       try {
         const res = await app.callServerTool({
           name: 'magnitude_ui_list_sessions',
           arguments: {},
         });
+        if (!isCurrent()) return;
         const data = extractResultPayload(res);
         if (!data) return;
 
@@ -152,41 +214,39 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         const nextSessions: SessionSummary[] = Array.isArray(data.sessions) ? data.sessions : [];
         setSessions(nextSessions);
 
-        if (data.busy?.active_task_id && !String(data.busy.active_task_id).startsWith('res-')) {
-          setRunningTaskId(data.busy.active_task_id);
+        const taskId = data.busy?.active_task_id;
+        if (runIsCurrent() && taskId && !String(taskId).startsWith('res-') &&
+            activeTaskRef.current !== taskId && !sendingRef.current) {
+          beginRun();
+          activeTaskRef.current = taskId;
+          setRunningTaskId(taskId);
           setRunningModel(data.busy.active_model || data.magnitude?.default_model || '');
-          schedulePollRef.current(data.busy.active_task_id);
-        } else if (!sendingRef.current) {
-          setRunningTaskId(null);
-          setRunningProgress(null);
-          stopPolling();
+          schedulePollRef.current(taskId);
         }
 
+        if (!updateTranscript || !selectionIsCurrent()) return;
         const targetId = resolveTargetSessionId({
           keepSelected,
           isNewChatDraft: isNewChatDraftRef.current,
           currentSelectedId: selectedIdRef.current,
           sessions: nextSessions,
         });
-        setSelectedConversationId(targetId);
+        updateSelection(targetId);
         if (targetId) {
           await loadSession(targetId);
         }
       } catch (err) {
+        if (!isCurrent()) return;
         setErrorText(`Failed to load sessions: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [loadSession, stopPolling],
+    [beginRun, loadSession, refreshGate, runGate, selectionGate, updateSelection],
   );
 
   const applyPayload = useCallback(
-    async (data: Record<string, any>) => {
+    async (data: Record<string, any>, mayApplyViewSelection = true) => {
       setErrorText(null);
       const outcome = classifyToolPayloadOutcome(data);
-
-      if (data.conversation_id) {
-        isNewChatDraftRef.current = false;
-      }
 
       if (outcome === 'view') {
         if (data.magnitude?.status === 'ok') {
@@ -200,13 +260,20 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
           setErrorText(data.magnitude.detail || data.magnitude.error);
         }
         setSessions(Array.isArray(data.sessions) ? data.sessions : []);
-        if (data.selected_conversation_id) {
-          isNewChatDraftRef.current = false;
+        if (mayApplyViewSelection) {
+          selectionGate.invalidate();
+          if (data.selected_conversation_id) {
+            isNewChatDraftRef.current = false;
+          }
+          updateSelection(data.selected_conversation_id || null);
+          setSelectedMeta(data.selected_meta || null);
+          setTranscript(Array.isArray(data.transcript) ? data.transcript : []);
         }
-        setSelectedConversationId(data.selected_conversation_id || null);
-        setSelectedMeta(data.selected_meta || null);
-        setTranscript(Array.isArray(data.transcript) ? data.transcript : []);
         if (data.busy?.active_task_id && !String(data.busy.active_task_id).startsWith('res-')) {
+          if (activeTaskRef.current !== data.busy.active_task_id && !sendingRef.current) {
+            beginRun();
+          }
+          activeTaskRef.current = data.busy.active_task_id;
           setRunningTaskId(data.busy.active_task_id);
           setRunningModel(data.busy.active_model || data.magnitude?.default_model || '');
           schedulePollRef.current(data.busy.active_task_id);
@@ -217,6 +284,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
       if (outcome === 'running') {
         const tid = data.task_id || null;
         setMismatchRetry(null);
+        activeTaskRef.current = tid;
         setRunningTaskId(tid);
         setRunningModel(data.model || null);
         setRunningElapsed(Number(data.elapsed_seconds || 0));
@@ -234,22 +302,22 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
       }
 
       if (outcome === 'completed') {
-        pollErrorsRef.current = 0;
-        setRunningTaskId(null);
-        setRunningProgress(null);
-        setSending(false);
+        const completedPrompt = pendingPromptRef.current;
+        const mayUpdateSelection = runSelectionRef.current();
+        finishRun();
+        updatePendingPrompt(null);
         setMismatchRetry(null);
-        stopPolling();
         if (data.model) {
           setMagnitudeStatus('ok');
           setActiveModel(data.model);
         }
         const convId = data.conversation_id;
-        if (convId) {
+        if (convId && mayUpdateSelection) {
           isNewChatDraftRef.current = false;
-          setSelectedConversationId(convId);
+          selectionGate.invalidate();
+          updateSelection(convId);
           const syntheticTurn: Turn = {
-            prompt: pendingPromptRef.current || '(delegated prompt)',
+            prompt: completedPrompt || '(delegated prompt)',
             text: data.text || '',
             tool_calls: Array.isArray(data.tool_calls) ? data.tool_calls : [],
             model: data.model,
@@ -257,21 +325,16 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
             elapsed_seconds: data.elapsed_seconds,
           };
           setTranscript((prev) => mergeCompletedTurn(prev, syntheticTurn));
-          setPendingPrompt(null);
-          await refreshSessions(true);
         }
+        if (convId) await refreshSessions(true, mayUpdateSelection);
         return;
       }
 
       if (outcome === 'error') {
         const failedPrompt = pendingPromptRef.current;
-        pollErrorsRef.current = 0;
-        setRunningTaskId(null);
-        setRunningProgress(null);
-        setSending(false);
-        setPendingPrompt(null);
-        pendingPromptRef.current = null;
-        stopPolling();
+        const mayUpdateSelection = runSelectionRef.current();
+        finishRun();
+        updatePendingPrompt(null);
         if (data.status === 'cancelled') {
           showToast({
             body: 'Task cancelled',
@@ -281,7 +344,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         if (failedPrompt) {
           setDraft((prev) => restoreDraftOnFailure(prev, failedPrompt));
         }
-        if (data.error === 'model_mismatch' && data.expected_model && selectedIdRef.current && failedPrompt) {
+        if (mayUpdateSelection && data.error === 'model_mismatch' && data.expected_model && selectedIdRef.current && failedPrompt) {
           setMismatchRetry({
             conversationId: selectedIdRef.current,
             message: failedPrompt,
@@ -293,28 +356,35 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         setErrorText(data.detail || data.error || `Status: ${data.status}`);
       }
     },
-    [refreshSessions, showToast, stopPolling],
+    [beginRun, finishRun, refreshSessions, selectionGate, showToast, updatePendingPrompt, updateSelection],
   );
 
   schedulePollRef.current = (taskId: string, delayMs?: number) => {
     stopPolling();
+    const pollIsCurrent = pollGate.capture();
+    const runIsCurrent = runGate.capture();
+    const isCurrent = () => pollIsCurrent() && runIsCurrent() && activeTaskRef.current === taskId;
     const waitMs = delayMs ?? computeNextPollDelayMs(0) ?? 2000;
     pollTimerRef.current = window.setTimeout(async () => {
       const app = appRef.current;
-      if (!app) return;
+      if (!app || !isCurrent()) return;
       try {
         const res = await app.callServerTool({
           name: 'magnitude_task_status',
           arguments: { task_id: taskId, wait_seconds: 0 },
         });
+        if (!isCurrent()) return;
         pollErrorsRef.current = 0;
         const data = extractResultPayload(res);
-        if (data) {
+        if (data?.status === 'not_found') {
+          await applyPayload({ ...data, status: 'failed', error: 'Task no longer exists.' });
+        } else if (data && classifyToolPayloadOutcome(data) !== 'unknown') {
           await applyPayload(data);
         } else {
           schedulePollRef.current(taskId);
         }
       } catch (err) {
+        if (!isCurrent()) return;
         const nextErrors = pollErrorsRef.current + 1;
         pollErrorsRef.current = nextErrors;
         const nextDelay = computeNextPollDelayMs(nextErrors);
@@ -322,11 +392,10 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         if (nextDelay !== null) {
           schedulePollRef.current(taskId, nextDelay);
         } else {
-          pollErrorsRef.current = 0;
-          stopPolling();
-          setRunningTaskId(null);
-          setRunningProgress(null);
-          setSending(false);
+          const failedPrompt = pendingPromptRef.current;
+          finishRun();
+          updatePendingPrompt(null);
+          setDraft((prev) => restoreDraftOnFailure(prev, failedPrompt));
           setErrorText(
             `Polling stopped after ${nextErrors} consecutive errors: ${message}`,
           );
@@ -338,30 +407,45 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   useEffect(() => {
     const app = new App({ name: 'Magnitude Chat', version: '0.4.1' }, {});
     appRef.current = app;
+    const initialSelectionIsCurrent = selectionGate.capture();
+    // Host notifications carry no request ID. Track the current host
+    // invocation separately from requests started by the view.
+    let hostRunIsCurrent = runGate.capture();
+    let hostInputReceived = false;
+    let hostFinished = false;
 
     app.ontoolinput = ({ arguments: args }: any) => {
+      if (appRef.current !== app || sendingRef.current || activeTaskRef.current) return;
+      if (!hostFinished && (hostInputReceived || !hostRunIsCurrent())) return;
+      hostInputReceived = true;
+      hostFinished = false;
+      hostRunIsCurrent = runGate.capture();
       if (args && typeof args === 'object') {
         const prompt = args.prompt || args.message;
         if (typeof prompt === 'string' && prompt.trim()) {
-          setPendingPrompt(prompt);
-          setSending(true);
+          hostRunIsCurrent = beginRun();
+          updatePendingPrompt(prompt);
+          updateSending(true);
         }
       }
     };
 
     app.ontoolresult = (result: any) => {
+      if (appRef.current !== app || hostFinished || !hostRunIsCurrent()) return;
+      hostFinished = true;
       const payload = extractResultPayload(result);
       if (payload) {
-        void applyPayload(payload);
+        void applyPayload(payload, initialSelectionIsCurrent());
       }
     };
 
     app.ontoolcancelled = () => {
-      pollErrorsRef.current = 0;
-      setSending(false);
-      setRunningTaskId(null);
-      setRunningProgress(null);
-      stopPolling();
+      if (appRef.current !== app || hostFinished || !hostInputReceived || !hostRunIsCurrent()) return;
+      hostFinished = true;
+      const cancelledPrompt = pendingPromptRef.current;
+      finishRun();
+      updatePendingPrompt(null);
+      setDraft((prev) => restoreDraftOnFailure(prev, cancelledPrompt));
       showToast({
         body: 'Task cancelled',
         uniqueID: 'magnitude-task-cancelled',
@@ -401,9 +485,12 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
 
     return () => {
       isDisposed = true;
+      appRef.current = null;
+      runGate.invalidate();
+      cancelRequestRef.current = null;
       stopPolling();
     };
-  }, [applyPayload, onColorModeChange, refreshSessions, showToast, stopPolling]);
+  }, [applyPayload, beginRun, finishRun, onColorModeChange, refreshSessions, runGate, selectionGate, showToast, stopPolling, updatePendingPrompt, updateSending]);
 
   // Visibility-aware 4s idle auto-sync so runs triggered from the main chat appear automatically.
   useEffect(() => {
@@ -448,7 +535,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const handleDeleteSession = useCallback(async () => {
     const app = appRef.current;
     if (!app || !selectedConversationId || runningTaskId) return;
-    isNewChatDraftRef.current = false;
+    const selectionIsCurrent = selectionGate.capture();
     setMismatchRetry(null);
     try {
       const res = await app.callServerTool({
@@ -457,43 +544,46 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
       });
       const data = extractResultPayload(res);
       if (data?.status === 'deleted') {
-        setSelectedConversationId(null);
-        setSelectedMeta(null);
-        setTranscript([]);
+        const resetSelection = selectionIsCurrent();
+        if (resetSelection) {
+          selectionGate.invalidate();
+          isNewChatDraftRef.current = false;
+          updateSelection(null);
+        }
         showToast({
           body: 'Session deleted',
           uniqueID: 'magnitude-session-deleted',
         });
-        await refreshSessions(false);
-      } else if (data) {
+        await refreshSessions(!resetSelection);
+      } else if (data && selectionIsCurrent()) {
         setErrorText(data.detail || data.error || 'Delete failed');
       }
     } catch (err) {
+      if (!selectionIsCurrent()) return;
       setErrorText(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [refreshSessions, runningTaskId, selectedConversationId, showToast]);
+  }, [refreshSessions, runningTaskId, selectedConversationId, selectionGate, showToast, updateSelection]);
 
   const handleNewChat = useCallback(() => {
-    if (runningTaskId || sending) return;
+    if (activeTaskRef.current || sendingRef.current) return;
+    selectionGate.invalidate();
     isNewChatDraftRef.current = true;
-    setSelectedConversationId(null);
-    setSelectedMeta(null);
-    setTranscript([]);
+    updateSelection(null);
     setErrorText(null);
     setMismatchRetry(null);
-  }, [runningTaskId, sending]);
+  }, [selectionGate, updateSelection]);
 
   const handleSendMessage = useCallback(
     async (value: string, opts?: { autoLoad?: boolean; conversationId?: string | null }) => {
       const app = appRef.current;
       const message = value.trim();
-      if (!app || !message || sending || switchingModel) return;
+      if (!app || !message || sendingRef.current || activeTaskRef.current || switchingModel) return;
 
-      const targetConvId = opts?.conversationId !== undefined ? opts.conversationId : selectedConversationId;
+      const targetConvId = opts?.conversationId !== undefined ? opts.conversationId : selectedIdRef.current;
+      const runIsCurrent = beginRun();
       setDraft('');
-      setSending(true);
-      setPendingPrompt(message);
-      pendingPromptRef.current = message;
+      updateSending(true);
+      updatePendingPrompt(message);
       setErrorText(null);
       setMismatchRetry(null);
 
@@ -517,11 +607,11 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                 wait_seconds: 30,
               },
             });
+        if (!runIsCurrent()) return;
         const data = extractResultPayload(res);
         if (classifyToolPayloadOutcome(data) === 'unknown') {
-          setSending(false);
-          setPendingPrompt(null);
-          pendingPromptRef.current = null;
+          finishRun();
+          updatePendingPrompt(null);
           setDraft((prev) => restoreDraftOnFailure(prev, message));
           setErrorText(
             data?.detail ||
@@ -534,14 +624,14 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
           await applyPayload(data);
         }
       } catch (err) {
-        setSending(false);
-        setPendingPrompt(null);
-        pendingPromptRef.current = null;
+        if (!runIsCurrent()) return;
+        finishRun();
+        updatePendingPrompt(null);
         setDraft((prev) => restoreDraftOnFailure(prev, message));
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [applyPayload, selectedConversationId, sending, switchingModel],
+    [applyPayload, beginRun, finishRun, switchingModel, updatePendingPrompt, updateSending],
   );
 
   const handleRetryMismatch = useCallback(async () => {
@@ -560,26 +650,35 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
 
   const handleCancelTask = useCallback(async () => {
     const app = appRef.current;
-    if (!app || !runningTaskId || cancelling) return;
+    const taskId = activeTaskRef.current;
+    if (!app || !taskId || cancelRequestRef.current) return;
+    const runIsCurrent = runGate.capture();
+    const isCurrent = () => runIsCurrent() && activeTaskRef.current === taskId;
+    const request = {};
+    cancelRequestRef.current = request;
     setCancelling(true);
-    setPendingPrompt(null);
-    pendingPromptRef.current = null;
-    setMismatchRetry(null);
     try {
       const res = await app.callServerTool({
         name: 'magnitude_cancel_task',
-        arguments: { task_id: runningTaskId },
+        arguments: { task_id: taskId },
       });
+      if (!isCurrent()) return;
       const data = extractResultPayload(res);
-      if (data) {
+      if (data && isTerminalCancellationResult(data)) {
         await applyPayload(data);
+      } else {
+        setErrorText(`Cancel failed: ${data?.detail || data?.error || data?.status || 'Unexpected response.'}`);
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setErrorText(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setCancelling(false);
+      if (cancelRequestRef.current === request) {
+        cancelRequestRef.current = null;
+        setCancelling(false);
+      }
     }
-  }, [applyPayload, cancelling, runningTaskId]);
+  }, [applyPayload, runGate]);
 
   const metaMode = selectedMeta?.mode ? String(selectedMeta.mode) : '';
   const metaWorkspace = selectedMeta?.workspace ? String(selectedMeta.workspace) : '';
@@ -608,7 +707,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               metaMode={metaMode}
               metaWorkspace={metaWorkspace}
               onSelectModel={handleLoadModel}
-              onSelectSession={loadSession}
+              onSelectSession={handleSelectSession}
               onNewChat={handleNewChat}
               onDeleteSession={handleDeleteSession}
               onRefreshSessions={() => refreshSessions(true)}

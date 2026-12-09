@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -179,18 +180,23 @@ class SessionStore:
                 continue
             if not isinstance(meta, dict):
                 continue
-            conv_id = str(meta.get("conversation_id") or meta_file.name.removesuffix(".meta.json"))
-            if "turn_count" in meta:
-                turn_count = int(meta.get("turn_count") or 0)
-                last_prompt = str(meta.get("last_prompt") or "")[:140]
-                last_reply = str(meta.get("last_reply") or "")[:140]
-            else:
-                turns = self.load_transcript(conv_id)
-                last_turn = turns[-1] if turns else None
-                turn_count = len(turns)
-                last_prompt = last_turn.get("prompt", "")[:140] if last_turn else ""
-                last_reply = last_turn.get("text", "")[:140] if last_turn else ""
-            updated_at = float(meta.get("updated_at") or meta_file.stat().st_mtime)
+            try:
+                conv_id = str(meta.get("conversation_id") or meta_file.name.removesuffix(".meta.json"))
+                if "turn_count" in meta:
+                    turn_count = int(meta.get("turn_count") or 0)
+                    last_prompt = str(meta.get("last_prompt") or "")[:140]
+                    last_reply = str(meta.get("last_reply") or "")[:140]
+                else:
+                    turns = self.load_transcript(conv_id)
+                    last_turn = turns[-1] if turns else None
+                    turn_count = len(turns)
+                    last_prompt = last_turn.get("prompt", "")[:140] if last_turn else ""
+                    last_reply = last_turn.get("text", "")[:140] if last_turn else ""
+                updated_at = float(meta.get("updated_at") or meta_file.stat().st_mtime)
+            except (OSError, ValueError, TypeError, OverflowError, AttributeError):
+                continue
+            if turn_count < 0 or not math.isfinite(updated_at):
+                continue
             sessions.append(
                 {
                     "conversation_id": conv_id,

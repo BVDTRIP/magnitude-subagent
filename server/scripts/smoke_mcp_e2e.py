@@ -1,94 +1,224 @@
-"""Live end-to-end MCP stdio smoke test against running Magnitude server."""
+"""Check the production MCP stdio contract. Pass --live to exercise the active model."""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import shutil
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-
 SERVER_DIR = Path(__file__).resolve().parent.parent
-PLUGIN_DIR = SERVER_DIR.parent
+APP_URI = "ui://magnitude-subagent/chat.html"
+APP_MIME = "text/html;profile=mcp-app"
+PANE_KEY = "com.google.antigravity/ui"
+FIXTURE_NAME = "magnitude-smoke-fixture.txt"
+REQUEST_TIMEOUT = 15
+LIVE_TURN_TIMEOUT = 90
+
+# Wire expectations are intentionally independent of the server implementation.
+TOOL_META = {
+    "magnitude_status": {},
+    "magnitude_load_model": {},
+    "magnitude_invoke_subagent": {"ui": {"resourceUri": APP_URI}},
+    "magnitude_send_message": {"ui": {"resourceUri": APP_URI}},
+    "magnitude_task_status": {},
+    "magnitude_cancel_task": {},
+    "magnitude_open_chat": {
+        "ui": {"resourceUri": APP_URI},
+        PANE_KEY: {
+            "entrypoints": [
+                {"type": "aux_pane", "title": "Magnitude Chat"},
+                {"type": "global", "title": "Magnitude Chat"},
+            ],
+        },
+    },
+    "magnitude_ui_list_sessions": {"ui": {"visibility": ["app"]}},
+    "magnitude_ui_get_session": {"ui": {"visibility": ["app"]}},
+    "magnitude_ui_delete_session": {"ui": {"visibility": ["app"]}},
+}
 
 
-async def main() -> int:
-    params = StdioServerParameters(
-        command="uv",
-        args=[
-            "--directory",
-            str(SERVER_DIR),
-            "run",
-            "--no-sync",
-            "magnitude-subagent",
-        ],
+def production_parameters(home: Path, cwd: Path) -> StdioServerParameters:
+    uv = shutil.which("uv")
+    if uv:
+        command = uv
+        args = ["--directory", str(SERVER_DIR), "run", "--no-sync", "magnitude-subagent"]
+    else:
+        command = sys.executable
+        args = ["-m", "magnitude_subagent.main"]
+    return StdioServerParameters(
+        command=command,
+        args=args,
+        cwd=cwd,
         env={
-            "MAGNITUDE_BASE_URL": "http://127.0.0.1:10100/inference/v1",
+            "HOME": str(home),
+            "USERPROFILE": str(home),
             "MAGNITUDE_MAX_CONCURRENT_TASKS": "1",
         },
     )
 
+
+def live_parameters(storage: Path, workspace: Path) -> StdioServerParameters:
+    # Preserve the CLI's actual home so it can observe the already-active model.
+    bootstrap = (
+        "import sys; from pathlib import Path; "
+        "from magnitude_subagent.agent_runner import SessionStore; "
+        "from magnitude_subagent.main import create_server; "
+        "create_server(session_store=SessionStore(Path(sys.argv[1]))).run(transport='stdio')"
+    )
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-c", bootstrap, str(storage)],
+        cwd=workspace,
+        env={"MAGNITUDE_MAX_CONCURRENT_TASKS": "1"},
+    )
+
+
+@asynccontextmanager
+async def connect(params: StdioServerParameters):
+    transport_errors = []
+
+    async def on_message(message):
+        if isinstance(message, Exception):
+            transport_errors.append(message)
+
     async with stdio_client(params) as (read, write):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            tools = await session.list_tools()
-            tool_names = sorted(t.name for t in tools.tools)
-            print("[smoke] Tools:", tool_names, file=sys.stderr)
-            assert len(tool_names) == 6
+        async with ClientSession(
+            read, write, read_timeout_seconds=REQUEST_TIMEOUT, message_handler=on_message
+        ) as session:
+            yield session
+    assert not transport_errors, f"Invalid stdio messages: {transport_errors!r}"
 
-            status_res = await session.call_tool("magnitude_status", {})
-            status_data = json.loads(status_res.content[0].text)
-            print("[smoke] magnitude_status:", json.dumps(status_data)[:300], file=sys.stderr)
-            assert status_data["status"] == "ok"
 
-            inv_res = await session.call_tool(
-                "magnitude_invoke_subagent",
-                {
-                    "prompt": "List the top-level files in this workspace using list_directory and summarize what this plugin does in 2 sentences.",
-                    "workspace": str(PLUGIN_DIR),
-                    "mode": "readonly",
-                    "wait_seconds": 30,
-                },
-            )
-            inv_data = json.loads(inv_res.content[0].text)
-            while inv_data.get("status") == "running":
-                print("[smoke] Still running, polling...", file=sys.stderr)
-                poll_res = await session.call_tool(
-                    "magnitude_task_status",
-                    {"task_id": inv_data["task_id"], "wait_seconds": 30},
+async def check_contract(session: ClientSession) -> None:
+    init = await session.initialize()
+    assert init.server_info.name == "magnitude-subagent", init.server_info
+    tool_list = (await session.list_tools()).tools
+    actual_meta = {tool.name: tool.meta or {} for tool in tool_list}
+    assert sorted(tool.name for tool in tool_list) == sorted(TOOL_META), (
+        f"Unexpected tool names: {sorted(actual_meta)}"
+    )
+    assert actual_meta == TOOL_META
+
+    resources = (await session.list_resources()).resources
+    pairs = [(str(resource.uri), resource.mime_type) for resource in resources]
+    assert pairs == [(APP_URI, APP_MIME)]
+    assert resources[0].meta == {"ui": {"prefersBorder": False}}
+    resource = await session.read_resource(APP_URI)
+    assert len(resource.contents) == 1
+    content = resource.contents[0]
+    assert str(content.uri) == APP_URI
+    assert content.mime_type == APP_MIME
+    html = getattr(content, "text", "").lstrip().lower()
+    assert html.startswith("<!doctype html")
+    assert "<html" in html and "ui not built yet" not in html
+
+
+async def call_tool(session: ClientSession, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    result = await session.call_tool(name, arguments)
+    assert not result.is_error, f"{name} returned an MCP error: {result.content}"
+    if result.structured_content is not None:
+        return result.structured_content
+    assert result.content and result.content[0].type == "text", result
+    payload = json.loads(result.content[0].text)
+    assert isinstance(payload, dict), payload
+    return payload
+
+
+async def await_completed(
+    session: ClientSession, result: dict[str, Any], *, timeout: float
+) -> dict[str, Any]:
+    task_id = result.get("task_id")
+    try:
+        async with asyncio.timeout(timeout):
+            while result.get("status") == "running":
+                assert task_id, result
+                result = await call_tool(
+                    session, "magnitude_task_status", {"task_id": task_id, "wait_seconds": 2}
                 )
-                inv_data = json.loads(poll_res.content[0].text)
+                assert result.get("task_id") == task_id, result
+    except TimeoutError as exc:
+        raise TimeoutError(f"Task {task_id} did not complete within {timeout:g}s") from exc
+    assert result.get("status") == "completed", result
+    return result
 
-            print("[smoke] invoke result:", json.dumps(inv_data, indent=2)[:800], file=sys.stderr)
-            assert inv_data["status"] == "completed", inv_data
-            conv_id = inv_data["conversation_id"]
-            assert conv_id
 
-            msg_res = await session.call_tool(
-                "magnitude_send_message",
-                {
-                    "conversation_id": conv_id,
-                    "message": "Which exact filename in this plugin defines the MCP server configuration?",
-                    "wait_seconds": 30,
-                },
-            )
-            msg_data = json.loads(msg_res.content[0].text)
-            while msg_data.get("status") == "running":
-                poll_res = await session.call_tool(
-                    "magnitude_task_status",
-                    {"task_id": msg_data["task_id"], "wait_seconds": 30},
-                )
-                msg_data = json.loads(poll_res.content[0].text)
+async def exercise_live_model(session: ClientSession, workspace: Path) -> None:
+    status = await call_tool(session, "magnitude_status", {})
+    assert status.get("status") == "ok", status
+    if not status.get("default_model"):
+        raise RuntimeError(
+            f"No active model confirmed Ready (readiness: {status.get('model_readiness')})"
+        )
+    model = status["default_model"]
+    print(f"[smoke] Active model: {model}", file=sys.stderr)
+    first = await call_tool(
+        session,
+        "magnitude_invoke_subagent",
+        {
+            "prompt": "List the files in the workspace using list_directory and report the exact filename.",
+            "workspace": str(workspace),
+            "model": model,
+            "auto_load": False,
+            "mode": "readonly",
+            "profile": "lightweight",
+            "skills": [],
+            "mcp_servers": [],
+            "allow_shell": False,
+            "allow_web": False,
+            "enable_subagents": False,
+            "wait_seconds": 0,
+        },
+    )
+    first = await await_completed(session, first, timeout=LIVE_TURN_TIMEOUT)
+    assert first["model"] == model and FIXTURE_NAME in first["text"], first
+    conversation_id = first["conversation_id"]
+    assert conversation_id, first
 
-            print("[smoke] follow-up result:", json.dumps(msg_data, indent=2)[:800], file=sys.stderr)
-            assert msg_data["status"] == "completed", msg_data
-            assert "mcp_config.json" in msg_data["text"].lower(), msg_data["text"]
-            print("[smoke] ALL LIVE E2E CHECKS PASSED!", file=sys.stderr)
-            return 0
+    follow_up = await call_tool(
+        session,
+        "magnitude_send_message",
+        {
+            "conversation_id": conversation_id,
+            "message": "Repeat the exact filename you reported in the previous turn.",
+            "auto_load": False,
+            "wait_seconds": 0,
+        },
+    )
+    follow_up = await await_completed(session, follow_up, timeout=LIVE_TURN_TIMEOUT)
+    assert follow_up["conversation_id"] == conversation_id, follow_up
+    assert follow_up["model"] == model and FIXTURE_NAME in follow_up["text"], follow_up
+
+
+async def main(*, live: bool) -> int:
+    with TemporaryDirectory(prefix="magnitude-stdio-smoke-") as directory:
+        root = Path(directory)
+        home = root / "home"
+        home.mkdir()
+        workspace = root / "workspace"
+        workspace.mkdir()
+        if live:
+            (workspace / FIXTURE_NAME).write_text("A benign smoke-test fixture.", encoding="utf-8")
+        async with connect(production_parameters(home, workspace)) as session:
+            await check_contract(session)
+            print("[smoke] Production stdio contract passed", file=sys.stderr)
+        if live:
+            async with connect(live_parameters(root / "sessions", workspace)) as session:
+                await session.initialize()
+                await exercise_live_model(session, workspace)
+                print("[smoke] Live invoke and follow-up passed", file=sys.stderr)
+    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="Exercise the already-active local model.")
+    raise SystemExit(asyncio.run(main(live=parser.parse_args().live)))

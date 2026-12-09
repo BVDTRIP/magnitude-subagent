@@ -19,6 +19,7 @@ class _ManagedTask:
     task_id: str
     model: str
     asyncio_task: asyncio.Task[AgentRunResult]
+    conversation_id: str | None = None
     started_at: float = field(default_factory=time.monotonic)
     last_activity_at: float = field(default_factory=time.monotonic)
     status: str = "running"
@@ -34,7 +35,7 @@ class _ManagedTask:
     )
     result: AgentRunResult | None = None
     error: str | None = None
-    timed_out: bool = False
+    stop_reason: str | None = None
     watchdog_task: asyncio.Task[None] | None = None
 
 
@@ -63,7 +64,7 @@ class TaskManager:
         self.max_history = max(1, max_history)
         self.max_idle_seconds = max(0.0, float(max_idle_seconds))
         self._tasks: dict[str, _ManagedTask] = {}
-        self._reservations: dict[str, str] = {}
+        self._reservations: dict[str, tuple[str, bool, str | None]] = {}
         self._lock = asyncio.Lock()
 
     def _prune_finished(self) -> None:
@@ -92,7 +93,7 @@ class TaskManager:
                 "active_model": first.model,
             }
         if self._reservations:
-            res_id, res_model = next(iter(self._reservations.items()))
+            res_id, (res_model, _, _) = next(iter(self._reservations.items()))
             return {
                 "active_task_id": res_id,
                 "active_model": res_model,
@@ -101,6 +102,9 @@ class TaskManager:
 
     def is_busy(self) -> dict[str, Any] | None:
         """Return active task info if concurrency limit is reached, else None."""
+        for token, (label, exclusive, _) in self._reservations.items():
+            if exclusive:
+                return {"active_task_id": token, "active_model": label}
         active = self._active_entries()
         total_in_flight = len(active) + len(self._reservations)
         if total_in_flight >= self.max_concurrent:
@@ -110,28 +114,48 @@ class TaskManager:
                     "active_task_id": first.task_id,
                     "active_model": first.model,
                 }
-            res_id, res_model = next(iter(self._reservations.items()))
+            res_id, (res_model, _, _) = next(iter(self._reservations.items()))
             return {
                 "active_task_id": res_id,
                 "active_model": res_model,
             }
         return None
 
-    async def try_reserve(self, label: str = "preflight", exclusive: bool = False) -> tuple[str | None, dict[str, Any] | None]:
+    def conversation_busy(self, conversation_id: str) -> dict[str, Any] | None:
+        for entry in self._active_entries():
+            if entry.conversation_id == conversation_id:
+                return {"active_task_id": entry.task_id, "active_model": entry.model}
+        for token, (label, _, reserved_id) in self._reservations.items():
+            if reserved_id == conversation_id:
+                return {"active_task_id": token, "active_model": label}
+        return None
+
+    async def try_reserve(
+        self, label: str = "preflight", exclusive: bool = False,
+        conversation_id: str | None = None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
         """Atomically reserve a concurrency slot (or exclusive lock for model loading)."""
         async with self._lock:
             conflict = self.has_active_tasks() if exclusive else self.is_busy()
+            if conflict is None and conversation_id is not None:
+                conflict = self.conversation_busy(conversation_id)
             if conflict is not None:
                 return None, conflict
             token = f"res-{uuid.uuid4().hex[:8]}"
-            self._reservations[token] = label
+            self._reservations[token] = (label, exclusive, conversation_id)
             return token, None
 
     async def release_reservation(self, token: str | None) -> None:
         if token is None:
             return
-        async with self._lock:
-            self._reservations.pop(token, None)
+        # Registry mutations run on one event loop, with no suspension inside
+        # the admission critical sections. Cleanup must also never suspend.
+        self._reservations.pop(token, None)
+
+    def _request_stop(self, entry: _ManagedTask, reason: str) -> None:
+        if entry.stop_reason is None and not entry.asyncio_task.done():
+            entry.stop_reason = reason
+            entry.asyncio_task.cancel()
 
     def _sync_done_state(self, entry: _ManagedTask) -> None:
         """Synchronize entry fields if its asyncio.Task has already completed."""
@@ -139,7 +163,7 @@ class TaskManager:
         if not t.done():
             return
         if t.cancelled():
-            if entry.timed_out:
+            if entry.stop_reason == "idle_timeout":
                 entry.status = "failed"
                 entry.error = f"idle_timeout: no activity for {self.max_idle_seconds}s"
             else:
@@ -225,7 +249,10 @@ class TaskManager:
                 return await runner(req)
 
             async_task = asyncio.create_task(_wrapped(), name=f"magnitude-task-{task_id}")
-            entry = _ManagedTask(task_id=task_id, model=req.model, asyncio_task=async_task)
+            entry = _ManagedTask(
+                task_id=task_id, model=req.model, asyncio_task=async_task,
+                conversation_id=req.conversation_id,
+            )
             entry_holder.append(entry)
             self._tasks[task_id] = entry
 
@@ -238,8 +265,7 @@ class TaskManager:
                         if async_task.done():
                             return
                         if (time.monotonic() - entry.last_activity_at) >= self.max_idle_seconds:
-                            entry.timed_out = True
-                            async_task.cancel()
+                            self._request_stop(entry, "idle_timeout")
                             return
 
                 entry.watchdog_task = asyncio.create_task(
@@ -278,11 +304,8 @@ class TaskManager:
             return {"status": "not_found", "task_id": task_id}
 
         if not entry.asyncio_task.done():
-            entry.asyncio_task.cancel()
-            try:
-                await entry.asyncio_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            self._request_stop(entry, "cancelled")
+            await asyncio.wait({entry.asyncio_task})
 
         return self._format_entry(entry)
 
@@ -290,11 +313,8 @@ class TaskManager:
         """Cancel all active tasks cleanly on server shutdown."""
         active = self._active_entries()
         for entry in active:
-            entry.asyncio_task.cancel()
+            self._request_stop(entry, "shutdown")
         if active:
-            await asyncio.gather(
-                *(entry.asyncio_task for entry in active),
-                return_exceptions=True,
-            )
+            await asyncio.wait({entry.asyncio_task for entry in active})
             for entry in active:
                 self._sync_done_state(entry)

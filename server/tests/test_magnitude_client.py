@@ -13,13 +13,17 @@ from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 
 
 @pytest.mark.asyncio
-async def test_get_active_models_returns_ids_when_cli_unavailable(respx_mock):
+async def test_catalog_without_cli_does_not_confirm_readiness(respx_mock):
     respx_mock.get("http://127.0.0.1:10100/inference/v1/models").respond(
         200, json={"data": [{"id": "hf:qwen3.5-9b"}]}
     )
     client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
     client._list_cli_models = AsyncMock(return_value=None)
-    assert await client.get_active_models() == ["hf:qwen3.5-9b"]
+    assert await client.get_active_models() == []
+    status = await client.get_status()
+    assert status["default_model"] is None
+    assert status["model_readiness"] == "unknown"
+    assert status["installed_models"] == [{"id": "hf:qwen3.5-9b", "status": "Unknown"}]
 
 
 @pytest.mark.asyncio
@@ -39,7 +43,7 @@ async def test_resolve_model_defaults_to_active_model(respx_mock):
         200, json={"data": [{"id": "model-a"}]}
     )
     client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
-    client._list_cli_models = AsyncMock(return_value=None)
+    client._list_cli_models = AsyncMock(return_value=[{"id": "model-a", "status": "Ready"}])
     assert await client.resolve_model(None, auto_load=False) == "model-a"
 
 
@@ -84,7 +88,7 @@ async def test_resolve_model_auto_loads_when_enabled(respx_mock):
 async def test_load_model_timeout_raises_typed_error():
     client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
     fake_proc = AsyncMock()
-    fake_proc.communicate = AsyncMock(side_effect=asyncio.TimeoutError())
+    fake_proc.communicate = AsyncMock(side_effect=[asyncio.TimeoutError(), (b"", b"")])
     fake_proc.kill = lambda: None
     fake_proc.wait = AsyncMock(return_value=None)
 
@@ -199,3 +203,33 @@ async def test_cli_models_cache_reuses_result_within_ttl_and_invalidates_on_load
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_list_models_timeout_reaps_process():
+    from unittest.mock import Mock
+
+    client = MagnitudeClient()
+    proc = AsyncMock()
+    proc.communicate.side_effect = [asyncio.TimeoutError(), (b"", b"")]
+    proc.kill = Mock()
+    with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+        assert await client._list_cli_models() is None
+    proc.kill.assert_called_once()
+    assert proc.communicate.await_count == 2
+
+async def test_remote_catalog_requires_explicit_model_without_using_local_cli(respx_mock, monkeypatch):
+    monkeypatch.setenv("MAGNITUDE_ALLOW_REMOTE", "1")
+    url = "http://magnitude.example.test/inference/v1"
+    respx_mock.get(url + "/models").respond(200, json={"data": [{"id": "remote-model"}]})
+    client = MagnitudeClient(base_url=url)
+    client._list_cli_models = AsyncMock(return_value=[{"id": "local-model", "status": "Ready"}])
+    status = await client.get_status()
+    assert status["model_readiness"] == "unknown"
+    assert status["default_model"] is None
+    assert await client.resolve_model("remote-model", auto_load=False) == "remote-model"
+    with pytest.raises(MagnitudeError, match="model_required"):
+        await client.resolve_model(None, auto_load=False)
+    with pytest.raises(MagnitudeError, match="remote_model_load_unsupported"):
+        await client.load_model("remote-model")
+    client._list_cli_models.assert_not_awaited()

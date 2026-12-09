@@ -91,6 +91,10 @@ class MagnitudeClient:
         self.cli_cache_ttl = max(0.0, float(cli_cache_ttl))
         self._cli_cache: tuple[float, list[MagnitudeModelInfo]] | None = None
 
+    @property
+    def uses_local_cli(self) -> bool:
+        return urlparse(self.base_url).hostname in _LOOPBACK_HOSTS
+
     def _invalidate_cli_cache(self) -> None:
         self._cli_cache = None
 
@@ -135,8 +139,14 @@ class MagnitudeClient:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+        except OSError:
+            return None
+        try:
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
-        except (OSError, asyncio.TimeoutError):
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            await self._stop_cli_process(proc)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             return None
 
         if proc.returncode != 0:
@@ -164,41 +174,46 @@ class MagnitudeClient:
             self._cli_cache = (time.monotonic(), models)
         return [dict(m) for m in models]
 
-    async def get_active_models(self) -> list[str]:
-        """Return model IDs currently Ready (loaded in VRAM) in Magnitude.
+    @staticmethod
+    async def _stop_cli_process(proc: asyncio.subprocess.Process) -> None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.communicate()
 
-        Verifies HTTP reachability via `/models` first, then filters to `Ready` models
-        via `magnitude models list --json` when the CLI is available (falling back to
-        `/models` only when the CLI is unavailable).
-        """
-        http_models = await self._get_http_models()
-        cli_models = await self._list_cli_models()
-        if cli_models is not None:
-            ready = [m["id"] for m in cli_models if m.get("status") == "Ready" and m.get("id")]
-            return ready
-        return http_models
+    async def get_active_models(self) -> list[str]:
+        """Verify reachability and return only models confirmed Ready by the CLI."""
+        await self._get_http_models()
+        cli_models = await self._list_cli_models() if self.uses_local_cli else None
+        return [model["id"] for model in cli_models or [] if model.get("status") == "Ready"]
 
     async def get_status(self) -> dict[str, Any]:
         """Return Magnitude reachability, Ready models, and compact installed catalog."""
         http_models = await self._get_http_models()
-        cli_models = await self._list_cli_models()
+        cli_models = await self._list_cli_models() if self.uses_local_cli else None
         if cli_models is not None:
             active = [m["id"] for m in cli_models if m.get("status") == "Ready" and m.get("id")]
         else:
-            active = http_models
+            active = []
 
         result: dict[str, Any] = {
             "status": "ok",
             "base_url": self.base_url,
             "active_models": active,
+            "model_readiness": "verified" if cli_models is not None else "unknown",
             "default_model": active[0] if active else None,
         }
-        if cli_models is not None:
-            result["installed_models"] = cli_models
+        result["installed_models"] = (
+            cli_models if cli_models is not None
+            else [{"id": model_id, "status": "Unknown"} for model_id in http_models]
+        )
         return result
 
     async def load_model(self, model_id: str, timeout: float = 120.0) -> dict[str, Any]:
         """Load a model in Magnitude via `magnitude models load <model_id>` and verify Ready."""
+        if not self.uses_local_cli:
+            raise MagnitudeError("remote_model_load_unsupported", "Load models on the remote Magnitude host.")
         try:
             proc = await asyncio.create_subprocess_exec(
                 "magnitude",
@@ -214,15 +229,15 @@ class MagnitudeClient:
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError as exc:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            await proc.wait()
+            await self._stop_cli_process(proc)
             raise MagnitudeError(
                 "model_load_timeout",
                 f"Timed out after {timeout}s loading model '{model_id}'.",
             ) from exc
+
+        except asyncio.CancelledError:
+            await self._stop_cli_process(proc)
+            raise
 
         if proc.returncode != 0:
             detail = (stderr or stdout).decode("utf-8", errors="replace").strip()
@@ -246,12 +261,18 @@ class MagnitudeClient:
 
     async def resolve_model(self, requested_model: str | None, auto_load: bool) -> str:
         """Resolve model to use without silent switching unless `auto_load=True`."""
+        if not self.uses_local_cli:
+            if requested_model is None:
+                raise MagnitudeError("model_required", "Specify the model ID for a remote Magnitude host.")
+            if requested_model not in await self._get_http_models():
+                raise MagnitudeError("model_not_available", "The remote Magnitude catalog does not list the model.")
+            return requested_model
         active = await self.get_active_models()
         if requested_model is None:
             if not active:
                 raise MagnitudeError(
                     "no_active_model",
-                    "Magnitude is running but has no loaded model. Call magnitude_load_model first.",
+                    "No model is confirmed Ready. Check the Magnitude CLI and call magnitude_load_model if needed.",
                 )
             return active[0]
 

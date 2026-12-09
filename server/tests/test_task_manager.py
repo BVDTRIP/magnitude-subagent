@@ -224,3 +224,86 @@ async def test_idle_watchdog_cancels_stalled_task():
 
 
 
+
+async def test_exclusive_reservation_blocks_ordinary_admission_with_spare_capacity():
+    tm = TaskManager(max_concurrent=2)
+    token, conflict = await tm.try_reserve("loading", exclusive=True)
+    assert token and conflict is None
+    ordinary, conflict = await tm.try_reserve("invoke")
+    assert ordinary is None
+    assert conflict == {"active_task_id": token, "active_model": "loading"}
+    await tm.release_reservation(token)
+    ordinary, conflict = await tm.try_reserve("invoke")
+    assert ordinary and conflict is None
+
+
+async def test_cancel_waiter_and_shutdown_leave_runner_cleanup_intact():
+    tm = TaskManager(max_idle_seconds=0)
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+
+    async def runner(req):
+        try:
+            await asyncio.Future()
+        finally:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleanup_finished.set()
+
+    result = await tm.start_task(_dummy_req(), runner, wait_seconds=0)
+    task_id = result["task_id"]
+    cancel = asyncio.create_task(tm.cancel_task(task_id))
+    shutdown = None
+    try:
+        async with asyncio.timeout(2):
+            await cleanup_started.wait()
+            cancel.cancel()
+            try:
+                await cancel
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError("caller cancellation was swallowed")
+            shutdown = asyncio.create_task(tm.shutdown_all())
+            await asyncio.sleep(0)
+            assert tm.is_busy() is not None
+            release_cleanup.set()
+            await shutdown
+            assert cleanup_finished.is_set()
+            assert (await tm.get_status(task_id))["status"] == "cancelled"
+    finally:
+        release_cleanup.set()
+        if shutdown is not None:
+            await shutdown
+        await tm.shutdown_all()
+
+async def test_initial_and_poll_cancellation_leave_registered_task_running():
+    tm = TaskManager(max_idle_seconds=0)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def runner(req):
+        started.set()
+        await release.wait()
+        return AgentRunResult(conversation_id="conversation", model=req.model, text="ok")
+
+    initial = asyncio.create_task(tm.start_task(_dummy_req(), runner, wait_seconds=30))
+    try:
+        async with asyncio.timeout(2):
+            await started.wait()
+            task_id = tm.has_active_tasks()["active_task_id"]
+            initial.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await initial
+            poll = asyncio.create_task(tm.get_status(task_id, wait_seconds=30))
+            await asyncio.sleep(0)
+            poll.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await poll
+            assert (await tm.get_status(task_id))["status"] == "running"
+            release.set()
+            assert (await tm.get_status(task_id, wait_seconds=1))["status"] == "completed"
+    finally:
+        release.set()
+        await tm.shutdown_all()

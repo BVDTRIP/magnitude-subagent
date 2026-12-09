@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -324,3 +325,178 @@ def test_backup_preserves_original_snapshot_across_reinstalls(tmp_path):
     install_harness("cursor", home=tmp_path, server_name="mag2")
     bak = tmp_path / ".cursor" / "mcp.json.bak"
     assert bak.read_text(encoding="utf-8") == original
+
+def test_install_rejects_unmanaged_skill_before_mcp_write(tmp_path: Path):
+    skill_path = tmp_path / ".cursor" / "skills" / "magnitude-subagent" / "SKILL.md"
+    skill_path.parent.mkdir(parents=True)
+    skill_path.write_text("Personal skill", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="SKILL.md"):
+        install_harness("cursor", home=tmp_path)
+
+    assert skill_path.read_text(encoding="utf-8") == "Personal skill"
+    assert not (tmp_path / ".cursor" / "mcp.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("harness", "config_path", "original"),
+    [
+        ("cursor", ".cursor/mcp.json", '{"mcpServers": {"maglocal": {"command": "custom"}}}'),
+        ("codex", ".codex/config.toml", '[mcp_servers.maglocal]\ncommand = "custom"\n'),
+    ],
+)
+def test_install_rejects_unmanaged_mcp_before_skill_write(
+    tmp_path: Path, harness: str, config_path: str, original: str,
+):
+    config = tmp_path / config_path
+    config.parent.mkdir()
+    config.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="maglocal"):
+        install_harness(harness, home=tmp_path)
+
+    assert config.read_text(encoding="utf-8") == original
+    assert not config.with_name(config.name + ".bak").exists()
+    assert not (config.parent / "skills").exists()
+
+def test_uninstall_preserves_unmanaged_toml_and_personal_skill(tmp_path: Path):
+    config = tmp_path / ".codex" / "config.toml"
+    skill = config.parent / "skills" / "magnitude-subagent" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_bytes(b"personal")
+    original = b'[mcp_servers."maglocal"]\ncommand = "custom"\n'
+    config.write_bytes(original)
+
+    result = uninstall_harness("codex", home=tmp_path)
+
+    assert not result["skill_removed"]
+    assert not result["mcp_removed"]
+    assert skill.read_bytes() == b"personal"
+    assert config.read_bytes() == original
+    assert not config.with_name("config.toml.bak").exists()
+
+
+def test_uninstall_preserves_changed_managed_skill_and_entry(tmp_path: Path):
+    paths = install_harness("cursor", home=tmp_path)
+    skill = Path(paths["skill_path"])
+    config = Path(paths["mcp_config_path"])
+    skill.write_bytes(b"edited skill")
+    data = json.loads(config.read_bytes())
+    data["mcpServers"]["maglocal"]["command"] = "custom"
+    updated = json.dumps(data).encode()
+    config.write_bytes(updated)
+
+    result = uninstall_harness("cursor", home=tmp_path)
+
+    assert not result["skill_removed"]
+    assert not result["mcp_removed"]
+    assert skill.read_bytes() == b"edited skill"
+    assert config.read_bytes() == updated
+    with pytest.raises(ValueError, match="SKILL.md"):
+        install_harness("cursor", home=tmp_path)
+
+
+def test_modified_managed_entry_blocks_reinstall_without_changing_skill(tmp_path: Path):
+    paths = install_harness("codex", home=tmp_path)
+    skill = Path(paths["skill_path"])
+    installed_skill = skill.read_bytes()
+    config = Path(paths["mcp_config_path"])
+    modified = config.read_bytes().replace(b'command = "uv"', b'command = "custom"')
+    config.write_bytes(modified)
+
+    with pytest.raises(ValueError, match="maglocal"):
+        install_harness("codex", home=tmp_path, base_url="http://127.0.0.1:10200")
+
+    assert skill.read_bytes() == installed_skill
+    assert config.read_bytes() == modified
+
+
+def test_uninstall_preserves_extra_files_and_adjacent_toml_bytes(tmp_path: Path):
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    original = b'# Original settings\r\n\r\n\r\nmodel = "test"\r\n'
+    config.write_bytes(original)
+    paths = install_harness("codex", home=tmp_path, server_name="quoted.server")
+    skill = Path(paths["skill_path"])
+    personal = skill.with_name("notes.txt")
+    personal.write_bytes(b"personal")
+    adjacent = b'\r\n# Added later\r\n[mcp_servers."quoted.server-extra"]\r\ncommand = "test"\r\n'
+    config.write_bytes(config.read_bytes() + adjacent)
+
+    preview = uninstall_harness("codex", home=tmp_path, server_name="quoted.server", dry_run=True)
+    assert preview["skill_removed"] and preview["mcp_removed"]
+    assert skill.is_file()
+
+    result = uninstall_harness("codex", home=tmp_path, server_name="quoted.server")
+
+    assert result["skill_removed"] and result["mcp_removed"]
+    assert not skill.exists()
+    assert personal.read_bytes() == b"personal"
+    assert config.read_bytes() == original + adjacent
+
+
+@pytest.mark.parametrize("linked_target", ["skill", "mcp"])
+def test_install_and_uninstall_refuse_linked_paths(tmp_path: Path, linked_target: str):
+    home = tmp_path / "home"
+    home.mkdir()
+    config = home / ".cursor" / "mcp.json"
+    skill = home / ".cursor" / "skills" / "magnitude-subagent" / "SKILL.md"
+    path = skill.parent if linked_target == "skill" else config
+    path.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    if linked_target == "skill":
+        outside.mkdir()
+        protected = outside / "SKILL.md"
+    else:
+        protected = outside
+    protected.write_bytes(b"user data")
+    if os.name == "nt" and linked_target == "skill":
+        from _winapi import CreateJunction
+
+        CreateJunction(str(outside), str(path))
+    elif os.name == "nt":
+        path.hardlink_to(outside)
+    else:
+        path.symlink_to(outside, target_is_directory=linked_target == "skill")
+
+    with pytest.raises(ValueError, match="Unsafe installation path"):
+        install_harness("cursor", home=home)
+    result = uninstall_harness("cursor", home=home)
+
+    assert not result["skill_removed"] and not result["mcp_removed"]
+    assert path.samefile(outside)
+    assert protected.read_bytes() == b"user data"
+
+def test_uninstall_removes_managed_skill_when_config_is_edited_to_invalid_json(tmp_path: Path):
+    paths = install_harness("cursor", home=tmp_path)
+    skill = Path(paths["skill_path"])
+    config = Path(paths["mcp_config_path"])
+    modified = b'{"mcpServers":'
+    config.write_bytes(modified)
+
+    result = uninstall_harness("cursor", home=tmp_path)
+
+    assert result["skill_removed"]
+    assert not result["mcp_removed"]
+    assert not skill.exists()
+    assert config.read_bytes() == modified
+
+def test_install_failure_before_ownership_write_restores_previous_targets(tmp_path, monkeypatch):
+    from magnitude_subagent.cli_installer import install_harness
+
+    cfg = tmp_path / ".cursor" / "mcp.json"
+    cfg.parent.mkdir()
+    original = b'{"mcpServers":{"other":{"command":"other"}}}\n'
+    cfg.write_bytes(original)
+    write_bytes = Path.write_bytes
+
+    def reject_ownership(self, content):
+        if self.name == ".magnitude-subagent-install.json":
+            raise PermissionError("test ownership write failure")
+        return write_bytes(self, content)
+
+    monkeypatch.setattr(Path, "write_bytes", reject_ownership)
+    with pytest.raises(PermissionError, match="test ownership write failure"):
+        install_harness("cursor", home=tmp_path)
+    assert cfg.read_bytes() == original
+    assert not list(tmp_path.rglob("SKILL.md"))

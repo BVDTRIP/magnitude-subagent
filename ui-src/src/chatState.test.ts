@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isTerminalCancellationResult,
   classifyToolPayloadOutcome,
   computeNextPollDelayMs,
   deriveComposerStatus,
@@ -449,5 +450,17 @@ describe('formatConnectError', () => {
     expect(formatConnectError('')).toBe(fallback);
     expect(formatConnectError(null)).toBe(fallback);
     expect(formatConnectError(undefined)).toBe(fallback);
+  });
+});
+
+describe('isTerminalCancellationResult', () => {
+  it('only treats terminal task states as authoritative for the prompt', () => {
+    for (const status of ['cancelled', 'completed', 'failed']) {
+      expect(isTerminalCancellationResult({ status })).toBe(true);
+    }
+    for (const status of ['running', 'busy', 'not_found', 'error']) {
+      expect(isTerminalCancellationResult({ status })).toBe(false);
+    }
+    expect(isTerminalCancellationResult(null)).toBe(false);
   });
 });

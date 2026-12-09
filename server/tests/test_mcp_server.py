@@ -490,3 +490,76 @@ async def test_inline_ui_meta_present_without_duplicate_entrypoints():
 
 
 
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_cancelled_handoff_releases_slot(tmp_path, resume):
+    manager = TaskManager(max_concurrent=1)
+    attempted = asyncio.Event()
+    started = asyncio.Event()
+
+    async def runner(req):
+        started.set()
+        return AgentRunResult(conversation_id="11111111-2222-3333-4444-555555555555", model=req.model, text="ok")
+
+    start_task = manager.start_task
+
+    async def contended_start(*args, **kwargs):
+        async with manager._lock:
+            pending = asyncio.create_task(start_task(*args, **kwargs))
+            await asyncio.sleep(0)
+            attempted.set()
+            return await pending
+
+    manager.start_task = contended_start
+    store = SessionStore(tmp_path)
+    store.save_metadata("11111111-2222-3333-4444-555555555555", {"model": "m1", "mode": "chat"})
+    client = MagnitudeClient()
+    client.resolve_model = AsyncMock(return_value="m1")
+    client.get_active_models = AsyncMock(return_value=["m1"])
+    server = create_server(client, manager, store, runner)
+    name = "magnitude_send_message" if resume else "magnitude_invoke_subagent"
+    args = ({"conversation_id": "11111111-2222-3333-4444-555555555555", "message": "next"} if resume
+            else {"prompt": "hello", "mode": "chat"})
+    call = asyncio.create_task(server.call_tool(name, args))
+    async with asyncio.timeout(2):
+        await attempted.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    assert not started.is_set()
+    assert manager.has_active_tasks() is None
+    manager.start_task = start_task
+    assert _extract_payload(await server.call_tool(name, args))["status"] == "completed"
+
+
+async def test_same_conversation_resume_and_delete_are_busy(tmp_path):
+    manager = TaskManager(max_concurrent=2)
+    store = SessionStore(tmp_path)
+    for conversation_id in ("aaaaaaaa-1111-2222-3333-444444444444", "bbbbbbbb-1111-2222-3333-444444444444"):
+        store.save_metadata(conversation_id, {"model": "m1", "mode": "chat"})
+    client = MagnitudeClient()
+    client.get_active_models = AsyncMock(return_value=["m1"])
+    release = asyncio.Event()
+
+    async def runner(req):
+        await release.wait()
+        return AgentRunResult(conversation_id=req.conversation_id, model=req.model, text="ok")
+
+    server = create_server(client, manager, store, runner)
+
+    async def resume(conversation_id):
+        return _extract_payload(await server.call_tool("magnitude_send_message", {
+            "conversation_id": conversation_id, "message": "next", "wait_seconds": 0,
+        }))
+
+    try:
+        first = await resume("aaaaaaaa-1111-2222-3333-444444444444")
+        assert first["status"] == "running", first
+        assert (await resume("aaaaaaaa-1111-2222-3333-444444444444"))["status"] == "busy"
+        deletion = await server.call_tool("magnitude_ui_delete_session", {"conversation_id": "aaaaaaaa-1111-2222-3333-444444444444"})
+        assert _extract_payload(deletion)["status"] == "busy"
+        assert (await resume("bbbbbbbb-1111-2222-3333-444444444444"))["status"] == "running"
+    finally:
+        release.set()
+        await manager.shutdown_all()
+    assert store.load_metadata("aaaaaaaa-1111-2222-3333-444444444444")["model"] == "m1"
