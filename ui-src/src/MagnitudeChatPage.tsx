@@ -39,48 +39,20 @@ import {
 } from '@heroicons/react/24/outline';
 
 import { themes, defaultThemeSlug } from './astryx-themes';
-
-interface ToolCallItem {
-  name: string;
-  args?: Record<string, unknown>;
-  status?: 'complete' | 'running' | 'error';
-}
-
-interface LiveProgress {
-  phase?: string;
-  tool_calls?: ToolCallItem[];
-  thought_chars?: number;
-  thought_preview?: string;
-  text_chars?: number;
-  text_preview?: string;
-  last_activity_seconds_ago?: number;
-}
-
-interface Turn {
-  prompt: string;
-  text: string;
-  tool_calls?: ToolCallItem[];
-  model?: string;
-  mode?: string;
-  sandbox_active?: boolean;
-  elapsed_seconds?: number;
-  timestamp?: number;
-}
-
-interface InstalledModel {
-  id: string;
-  name?: string;
-  status?: string;
-}
-
-interface SessionSummary {
-  conversation_id: string;
-  model?: string;
-  mode?: string;
-  workspace?: string;
-  turn_count?: number;
-  last_prompt?: string;
-}
+import {
+  classifyToolPayloadOutcome,
+  extractResultPayload,
+  mergeCompletedTurn,
+  resolveTargetSessionId,
+  shortModel,
+  summarizeArgsTarget,
+  type InstalledModel,
+  type LiveProgress,
+  type MismatchRetryState,
+  type SessionSummary,
+  type ToolCallItem,
+  type Turn,
+} from './chatState';
 
 const shellStyle: CSSProperties = {
   height: '100dvh',
@@ -93,40 +65,6 @@ const chatAreaStyle: CSSProperties = {
   minHeight: 0,
   width: '100%',
 };
-
-function shortModel(id: string | undefined | null): string {
-  if (!id) return 'No model';
-  const last = id.split('/').pop() || id;
-  return last.replace(/\.gguf$/i, '').slice(0, 42);
-}
-
-function summarizeArgsTarget(args?: Record<string, unknown>): string {
-  if (!args || typeof args !== 'object') return '';
-  for (const key of ['file_path', 'directory_path', 'path', 'command_line', 'CommandLine', 'query']) {
-    const val = args[key];
-    if (typeof val === 'string' && val.trim()) {
-      return val.length > 64 ? `...${val.slice(-61)}` : val;
-    }
-  }
-  const keys = Object.keys(args);
-  return keys.length ? keys.join(', ') : '';
-}
-
-function extractResultPayload(result: any): Record<string, any> | null {
-  if (!result) return null;
-  if (result.structuredContent && typeof result.structuredContent === 'object') {
-    return result.structuredContent;
-  }
-  const firstText = result.content?.find?.((c: any) => c?.type === 'text')?.text;
-  if (typeof firstText === 'string') {
-    try {
-      return JSON.parse(firstText);
-    } catch {
-      return { text: firstText };
-    }
-  }
-  return null;
-}
 
 function toAstryxToolCalls(
   calls: ToolCallItem[],
@@ -167,15 +105,12 @@ export default function MagnitudeChatPage() {
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const [sending, setSending] = useState<boolean>(false);
   const [errorText, setErrorText] = useState<string | null>(null);
-  const [mismatchRetry, setMismatchRetry] = useState<{
-    conversationId: string;
-    message: string;
-    expectedModel: string;
-  } | null>(null);
+  const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
   const [draft, setDraft] = useState<string>('');
 
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedConversationId;
+  const isNewChatDraftRef = useRef<boolean>(false);
   const pendingPromptRef = useRef<string | null>(null);
   pendingPromptRef.current = pendingPrompt;
   const sendingRef = useRef<boolean>(false);
@@ -198,6 +133,7 @@ export default function MagnitudeChatPage() {
       });
       const data = extractResultPayload(res);
       if (data?.status === 'ok') {
+        isNewChatDraftRef.current = false;
         setSelectedConversationId(conversationId);
         setSelectedMeta(data.meta || null);
         setTranscript(Array.isArray(data.transcript) ? data.transcript : []);
@@ -246,10 +182,12 @@ export default function MagnitudeChatPage() {
           stopPolling();
         }
 
-        const targetId =
-          keepSelected && selectedIdRef.current
-            ? selectedIdRef.current
-            : nextSessions[0]?.conversation_id || null;
+        const targetId = resolveTargetSessionId({
+          keepSelected,
+          isNewChatDraft: isNewChatDraftRef.current,
+          currentSelectedId: selectedIdRef.current,
+          sessions: nextSessions,
+        });
         setSelectedConversationId(targetId);
         if (targetId) {
           await loadSession(targetId);
@@ -264,8 +202,13 @@ export default function MagnitudeChatPage() {
   const applyPayload = useCallback(
     async (data: Record<string, any>) => {
       setErrorText(null);
+      const outcome = classifyToolPayloadOutcome(data);
 
-      if (data.view === 'magnitude_chat') {
+      if (data.conversation_id) {
+        isNewChatDraftRef.current = false;
+      }
+
+      if (outcome === 'view') {
         if (data.magnitude?.status === 'ok') {
           setMagnitudeStatus('ok');
           setActiveModel(data.magnitude.default_model || '');
@@ -277,6 +220,9 @@ export default function MagnitudeChatPage() {
           setErrorText(data.magnitude.detail || data.magnitude.error);
         }
         setSessions(Array.isArray(data.sessions) ? data.sessions : []);
+        if (data.selected_conversation_id) {
+          isNewChatDraftRef.current = false;
+        }
         setSelectedConversationId(data.selected_conversation_id || null);
         setSelectedMeta(data.selected_meta || null);
         setTranscript(Array.isArray(data.transcript) ? data.transcript : []);
@@ -288,7 +234,7 @@ export default function MagnitudeChatPage() {
         return;
       }
 
-      if (data.status === 'running') {
+      if (outcome === 'running') {
         const tid = data.task_id || null;
         setRunningTaskId(tid);
         setRunningModel(data.model || null);
@@ -306,7 +252,7 @@ export default function MagnitudeChatPage() {
         return;
       }
 
-      if (data.status === 'completed') {
+      if (outcome === 'completed') {
         setRunningTaskId(null);
         setRunningProgress(null);
         setSending(false);
@@ -317,6 +263,7 @@ export default function MagnitudeChatPage() {
         }
         const convId = data.conversation_id;
         if (convId) {
+          isNewChatDraftRef.current = false;
           setSelectedConversationId(convId);
           const syntheticTurn: Turn = {
             prompt: pendingPromptRef.current || '(delegated prompt)',
@@ -326,19 +273,14 @@ export default function MagnitudeChatPage() {
             sandbox_active: data.sandbox_active,
             elapsed_seconds: data.elapsed_seconds,
           };
-          setTranscript((prev) => (prev.length === 0 ? [syntheticTurn] : prev));
+          setTranscript((prev) => mergeCompletedTurn(prev, syntheticTurn));
           setPendingPrompt(null);
           await refreshSessions(true);
         }
         return;
       }
 
-      if (
-        data.status === 'failed' ||
-        data.status === 'error' ||
-        data.status === 'busy' ||
-        data.status === 'cancelled'
-      ) {
+      if (outcome === 'error') {
         setRunningTaskId(null);
         setRunningProgress(null);
         setSending(false);
@@ -473,6 +415,8 @@ export default function MagnitudeChatPage() {
   const handleDeleteSession = useCallback(async () => {
     const app = appRef.current;
     if (!app || !selectedConversationId || runningTaskId) return;
+    isNewChatDraftRef.current = false;
+    setMismatchRetry(null);
     try {
       const res = await app.callServerTool({
         name: 'magnitude_ui_delete_session',
@@ -494,6 +438,7 @@ export default function MagnitudeChatPage() {
 
   const handleNewChat = useCallback(() => {
     if (runningTaskId || sending) return;
+    isNewChatDraftRef.current = true;
     setSelectedConversationId(null);
     setSelectedMeta(null);
     setTranscript([]);
@@ -535,11 +480,22 @@ export default function MagnitudeChatPage() {
               },
             });
         const data = extractResultPayload(res);
-        if (data) {
+        if (classifyToolPayloadOutcome(data) === 'unknown') {
+          setSending(false);
+          setPendingPrompt(null);
+          setErrorText(
+            data?.detail ||
+              data?.error ||
+              (typeof data?.text === 'string' && data.text.trim()
+                ? data.text
+                : 'Unexpected response from Magnitude subagent.'),
+          );
+        } else if (data) {
           await applyPayload(data);
         }
       } catch (err) {
         setSending(false);
+        setPendingPrompt(null);
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
@@ -549,6 +505,8 @@ export default function MagnitudeChatPage() {
   const handleCancelTask = useCallback(async () => {
     const app = appRef.current;
     if (!app || !runningTaskId) return;
+    setPendingPrompt(null);
+    setMismatchRetry(null);
     try {
       const res = await app.callServerTool({
         name: 'magnitude_cancel_task',

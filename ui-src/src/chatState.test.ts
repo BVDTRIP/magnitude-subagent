@@ -1,0 +1,204 @@
+import { describe, expect, it } from 'vitest';
+import {
+  classifyToolPayloadOutcome,
+  extractResultPayload,
+  mergeCompletedTurn,
+  resolveTargetSessionId,
+  shortModel,
+  summarizeArgsTarget,
+  type SessionSummary,
+  type Turn,
+} from './chatState';
+
+describe('resolveTargetSessionId', () => {
+  const s1: SessionSummary = { conversation_id: 'c1' };
+  const s2: SessionSummary = { conversation_id: 'c2' };
+
+  it('returns null when user is in a new chat draft and keepSelected is true', () => {
+    expect(
+      resolveTargetSessionId({
+        keepSelected: true,
+        isNewChatDraft: true,
+        currentSelectedId: null,
+        sessions: [s1],
+      }),
+    ).toBeNull();
+  });
+
+  it('selects the first session when keepSelected is false and not a new chat draft', () => {
+    expect(
+      resolveTargetSessionId({
+        keepSelected: false,
+        isNewChatDraft: false,
+        currentSelectedId: null,
+        sessions: [s1],
+      }),
+    ).toBe('c1');
+  });
+
+  it('falls back to the first session when currentSelectedId no longer exists', () => {
+    expect(
+      resolveTargetSessionId({
+        keepSelected: true,
+        isNewChatDraft: false,
+        currentSelectedId: 'deleted-id',
+        sessions: [s1],
+      }),
+    ).toBe('c1');
+  });
+
+  it('keeps currentSelectedId when it still exists in sessions', () => {
+    expect(
+      resolveTargetSessionId({
+        keepSelected: true,
+        isNewChatDraft: false,
+        currentSelectedId: 'c2',
+        sessions: [s1, s2],
+      }),
+    ).toBe('c2');
+  });
+
+  it('returns null when sessions list is empty', () => {
+    expect(
+      resolveTargetSessionId({
+        keepSelected: true,
+        isNewChatDraft: false,
+        currentSelectedId: 'c1',
+        sessions: [],
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('mergeCompletedTurn', () => {
+  const turn1: Turn = { prompt: 'hello', text: 'world', model: 'm1' };
+  const turn2: Turn = { prompt: 'next', text: 'reply', model: 'm1' };
+
+  it('appends completed turn to empty transcript', () => {
+    expect(mergeCompletedTurn([], turn1)).toEqual([turn1]);
+  });
+
+  it('appends completed turn without wiping existing transcript', () => {
+    const prev = [turn1];
+    const next = mergeCompletedTurn(prev, turn2);
+    expect(next).toEqual([turn1, turn2]);
+    expect(prev).toEqual([turn1]);
+  });
+
+  it('deduplicates when the last turn has identical prompt and text', () => {
+    const prev = [turn1, turn2];
+    const duplicate: Turn = { prompt: 'next', text: 'reply', elapsed_seconds: 1.2 };
+    const next = mergeCompletedTurn(prev, duplicate);
+    expect(next).toEqual([turn1, turn2]);
+    expect(next).toBe(prev);
+  });
+});
+
+describe('classifyToolPayloadOutcome', () => {
+  it('classifies magnitude_chat view payload', () => {
+    expect(classifyToolPayloadOutcome({ view: 'magnitude_chat' })).toBe('view');
+  });
+
+  it('classifies running status', () => {
+    expect(classifyToolPayloadOutcome({ status: 'running', task_id: 't1' })).toBe('running');
+  });
+
+  it('classifies completed status', () => {
+    expect(classifyToolPayloadOutcome({ status: 'completed', text: 'ok' })).toBe('completed');
+  });
+
+  it('classifies failed, error, busy, and cancelled as error', () => {
+    expect(classifyToolPayloadOutcome({ status: 'failed' })).toBe('error');
+    expect(classifyToolPayloadOutcome({ status: 'error' })).toBe('error');
+    expect(classifyToolPayloadOutcome({ status: 'busy' })).toBe('error');
+    expect(classifyToolPayloadOutcome({ status: 'cancelled' })).toBe('error');
+  });
+
+  it('returns unknown for null, empty object, or unrecognized status', () => {
+    expect(classifyToolPayloadOutcome(null)).toBe('unknown');
+    expect(classifyToolPayloadOutcome({})).toBe('unknown');
+    expect(classifyToolPayloadOutcome({ status: 'queued' })).toBe('unknown');
+  });
+});
+
+describe('extractResultPayload', () => {
+  it('prefers structuredContent when present as an object', () => {
+    const result = {
+      structuredContent: { status: 'ok', count: 2 },
+      content: [{ type: 'text', text: '{"status":"ignored"}' }],
+    };
+    expect(extractResultPayload(result)).toEqual({ status: 'ok', count: 2 });
+  });
+
+  it('parses JSON from the first text content item', () => {
+    const result = {
+      content: [
+        { type: 'image', data: 'abc' },
+        { type: 'text', text: '{"status":"completed","text":"done"}' },
+      ],
+    };
+    expect(extractResultPayload(result)).toEqual({ status: 'completed', text: 'done' });
+  });
+
+  it('falls back to { text } on malformed JSON', () => {
+    const result = {
+      content: [{ type: 'text', text: 'plain text error' }],
+    };
+    expect(extractResultPayload(result)).toEqual({ text: 'plain text error' });
+  });
+
+  it('returns null for empty or invalid input', () => {
+    expect(extractResultPayload(null)).toBeNull();
+    expect(extractResultPayload(undefined)).toBeNull();
+    expect(extractResultPayload({})).toBeNull();
+    expect(extractResultPayload({ content: [] })).toBeNull();
+  });
+});
+
+describe('shortModel', () => {
+  it('returns No model for nullish or empty values', () => {
+    expect(shortModel(undefined)).toBe('No model');
+    expect(shortModel(null)).toBe('No model');
+    expect(shortModel('')).toBe('No model');
+  });
+
+  it('strips repo prefix and .gguf extension case-insensitively', () => {
+    expect(shortModel('bartowski/Qwen2.5-Coder-7B-Instruct-Q4_K_M.GGUF')).toBe(
+      'Qwen2.5-Coder-7B-Instruct-Q4_K_M',
+    );
+  });
+
+  it('truncates names longer than 42 characters', () => {
+    const longName = 'org/' + 'a'.repeat(50) + '.gguf';
+    expect(shortModel(longName)).toBe('a'.repeat(42));
+  });
+});
+
+describe('summarizeArgsTarget', () => {
+  it('returns empty string for missing or empty args', () => {
+    expect(summarizeArgsTarget(undefined)).toBe('');
+    expect(summarizeArgsTarget({})).toBe('');
+  });
+
+  it('picks priority target keys and skips blank values', () => {
+    expect(
+      summarizeArgsTarget({
+        file_path: '   ',
+        path: 'src/chatState.ts',
+        query: 'ignored',
+      }),
+    ).toBe('src/chatState.ts');
+  });
+
+  it('truncates target strings longer than 64 characters from the left', () => {
+    const longPath = '/very/long/path/' + 'x'.repeat(70);
+    const result = summarizeArgsTarget({ file_path: longPath });
+    expect(result.length).toBe(64);
+    expect(result.startsWith('...')).toBe(true);
+    expect(result.endsWith(longPath.slice(-61))).toBe(true);
+  });
+
+  it('falls back to comma-separated keys when no priority key matches', () => {
+    expect(summarizeArgsTarget({ foo: 1, bar: true })).toBe('foo, bar');
+  });
+});
