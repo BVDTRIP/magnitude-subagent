@@ -356,6 +356,62 @@ def _build_child_subagents(
     return subagents
 
 
+def _extract_skill_name(skill_md: Path) -> str:
+    """Extract `name:` from YAML frontmatter of a SKILL.md, falling back to folder name."""
+    try:
+        lines = skill_md.read_text(encoding="utf-8", errors="replace").splitlines()[:20]
+    except OSError:
+        return skill_md.parent.name
+    if lines and lines[0].strip() == "---":
+        for line in lines[1:]:
+            if line.strip() == "---":
+                break
+            m = re.match(r"^\s*name\s*:\s*['\"]?([^'\"#]+?)['\"]?\s*$", line)
+            if m:
+                return m.group(1).strip()
+    return skill_md.parent.name
+
+
+def _format_lightweight_skills_hint(skills_paths: list[str]) -> str:
+    """Build a compact <available_skills> pointer block for AgentBehavior.MINIMAL.
+
+    LocalHarness suppresses the default <skills> section under AgentBehavior.MINIMAL,
+    so lightweight subagents need explicit SKILL.md paths in system_instructions.
+    """
+    discovered: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for raw in skills_paths:
+        p = Path(raw)
+        if not p.is_dir():
+            continue
+        direct = p / "SKILL.md"
+        if direct.is_file():
+            resolved = direct.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                discovered.append((_extract_skill_name(direct), direct))
+            continue
+        for child in sorted(p.iterdir()):
+            skill_md = child / "SKILL.md"
+            if child.is_dir() and skill_md.is_file():
+                resolved = skill_md.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    discovered.append((_extract_skill_name(skill_md), skill_md))
+
+    if not discovered:
+        return ""
+
+    entries = "\n".join(f"- {name}: {path}" for name, path in discovered)
+    return (
+        "<available_skills>\n"
+        "When a skill below is relevant or requested, call view_file on its exact SKILL.md path "
+        "before answering or editing:\n"
+        f"{entries}\n"
+        "</available_skills>"
+    )
+
+
 def build_agent_config(
     req: AgentRunRequest,
     save_dir: Path,
@@ -392,8 +448,17 @@ def build_agent_config(
         kwargs["skills_paths"] = skills_paths
     if mcp_servers:
         kwargs["mcp_servers"] = mcp_servers
-    if req.system_instructions:
-        kwargs["system_instructions"] = req.system_instructions
+    effective_instructions = req.system_instructions
+    if req.profile == "lightweight" and skills_paths:
+        skills_hint = _format_lightweight_skills_hint(skills_paths)
+        if skills_hint:
+            effective_instructions = (
+                f"{effective_instructions}\n\n{skills_hint}"
+                if effective_instructions
+                else skills_hint
+            )
+    if effective_instructions:
+        kwargs["system_instructions"] = effective_instructions
     if req.conversation_id:
         kwargs["conversation_id"] = req.conversation_id
 

@@ -514,5 +514,48 @@ async def test_run_agent_turn_persists_subagent_metadata(tmp_path):
     assert meta["max_subagent_depth"] == 3
 
 
+def test_lightweight_profile_injects_compact_skill_pointers_into_system_instructions(tmp_path):
+    skill_dir = tmp_path / ".agents" / "skills" / "my-skill"
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text("---\nname: my-skill\ndescription: Test skill\n---\n# Body\n", encoding="utf-8")
+
+    req = AgentRunRequest(
+        prompt="use my-skill",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+        profile="lightweight",
+        skills=["my-skill"],
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert cfg.system_instructions is not None
+    assert "my-skill" in cfg.system_instructions
+    assert str(skill_file) in cfg.system_instructions
+
+
+def test_lightweight_profile_auto_workspace_skills_injected(tmp_path):
+    skill_dir = tmp_path / ".agents" / "skills" / "auto-skill"
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text("---\nname: auto-skill\n---\n# Body\n", encoding="utf-8")
+
+    req = AgentRunRequest(
+        prompt="use auto-skill",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+        profile="lightweight",
+        skills=None,
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert cfg.system_instructions is not None
+    assert "auto-skill" in cfg.system_instructions
+    assert str(skill_file) in cfg.system_instructions
+
+
+
 
 
