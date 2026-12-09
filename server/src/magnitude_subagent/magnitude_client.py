@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from typing import Any, TypedDict
 from urllib.parse import urlparse
 
@@ -81,11 +82,17 @@ class MagnitudeClient:
         base_url: str | None = None,
         api_key: str | None = None,
         timeout: float = 10.0,
+        cli_cache_ttl: float = 10.0,
     ) -> None:
         raw_url = base_url or os.environ.get("MAGNITUDE_BASE_URL") or DEFAULT_BASE_URL
         self.base_url = _validate_base_url(raw_url)
         self.api_key = api_key if api_key is not None else os.environ.get("MAGNITUDE_API_KEY")
         self.timeout = timeout
+        self.cli_cache_ttl = max(0.0, float(cli_cache_ttl))
+        self._cli_cache: tuple[float, list[MagnitudeModelInfo]] | None = None
+
+    def _invalidate_cli_cache(self) -> None:
+        self._cli_cache = None
 
     def _headers(self) -> dict[str, str]:
         if self.api_key:
@@ -115,6 +122,10 @@ class MagnitudeClient:
 
     async def _list_cli_models(self) -> list[MagnitudeModelInfo] | None:
         """Query `magnitude models list --json` and normalize to compact MagnitudeModelInfo."""
+        if self.cli_cache_ttl > 0 and self._cli_cache is not None:
+            cached_at, cached_models = self._cli_cache
+            if (time.monotonic() - cached_at) < self.cli_cache_ttl:
+                return [dict(m) for m in cached_models]
         try:
             proc = await asyncio.create_subprocess_exec(
                 "magnitude",
@@ -144,11 +155,14 @@ class MagnitudeClient:
         if raw_list is None:
             return None
 
-        return [
+        models = [
             _normalize_cli_model(item)
             for item in raw_list
             if isinstance(item, dict) and (item.get("modelId") or item.get("id"))
         ]
+        if self.cli_cache_ttl > 0:
+            self._cli_cache = (time.monotonic(), models)
+        return [dict(m) for m in models]
 
     async def get_active_models(self) -> list[str]:
         """Return model IDs currently Ready (loaded in VRAM) in Magnitude.
@@ -217,6 +231,7 @@ class MagnitudeClient:
                 f"magnitude models load '{model_id}' exited {proc.returncode}: {detail}",
             )
 
+        self._invalidate_cli_cache()
         active = await self.get_active_models()
         if model_id not in active:
             raise MagnitudeError(

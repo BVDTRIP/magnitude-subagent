@@ -514,5 +514,106 @@ async def test_run_agent_turn_persists_subagent_metadata(tmp_path):
     assert meta["max_subagent_depth"] == 3
 
 
+def test_lightweight_profile_injects_compact_skill_pointers_into_system_instructions(tmp_path):
+    skill_dir = tmp_path / ".agents" / "skills" / "my-skill"
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text("---\nname: my-skill\ndescription: Test skill\n---\n# Body\n", encoding="utf-8")
+
+    req = AgentRunRequest(
+        prompt="use my-skill",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+        profile="lightweight",
+        skills=["my-skill"],
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert cfg.system_instructions is not None
+    assert "my-skill" in cfg.system_instructions
+    assert str(skill_file) in cfg.system_instructions
+
+
+def test_lightweight_profile_auto_workspace_skills_injected(tmp_path):
+    skill_dir = tmp_path / ".agents" / "skills" / "auto-skill"
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text("---\nname: auto-skill\n---\n# Body\n", encoding="utf-8")
+
+    req = AgentRunRequest(
+        prompt="use auto-skill",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+        profile="lightweight",
+        skills=None,
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert cfg.system_instructions is not None
+    assert "auto-skill" in cfg.system_instructions
+    assert str(skill_file) in cfg.system_instructions
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git push --force origin main",
+        "git push -f origin main",
+        "git push origin main --force-with-lease",
+    ],
+)
+def test_destructive_command_blocks_force_push(cmd):
+    assert is_destructive_command({"CommandLine": cmd}) is True
+
+
+def test_coding_without_shell_still_enforces_workspace_only_and_denies_shell(tmp_path):
+    req = AgentRunRequest(
+        prompt="edit file",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="coding",
+        allow_shell=False,
+    )
+    cfg, sandbox_requested = build_agent_config(req, tmp_path / "sessions")
+    assert sandbox_requested is False
+    names = [getattr(p, "name", "") for p in (cfg.policies or [])]
+    assert any("workspace" in n.lower() for n in names)
+    assert "deny_shell_disabled" in names
+
+
+def test_delete_session_removes_sdk_db_and_wal_files(tmp_path):
+    store = SessionStore(save_dir=tmp_path)
+    store.save_metadata("conv-1", {"model": "m1"})
+    store.append_turn("conv-1", {"prompt": "hi", "text": "hello"})
+    for suffix in (".db", ".db-wal", ".db-shm"):
+        (tmp_path / f"conv-1{suffix}").write_bytes(b"sqlite")
+
+    assert store.delete_session("conv-1") is True
+    for suffix in (".meta.json", ".transcript.json", ".db", ".db-wal", ".db-shm"):
+        assert not (tmp_path / f"conv-1{suffix}").exists()
+
+
+def test_list_sessions_uses_meta_summary_without_reading_transcript(tmp_path, monkeypatch):
+    store = SessionStore(save_dir=tmp_path)
+    store.save_metadata("conv-fast", {"model": "m1", "mode": "chat"})
+    store.append_turn("conv-fast", {"prompt": "ping", "text": "pong"})
+
+    def _boom(_conv_id):
+        raise AssertionError("list_sessions should not read transcript when meta summary exists")
+
+    monkeypatch.setattr(store, "load_transcript", _boom)
+    sessions = store.list_sessions()
+    assert len(sessions) == 1
+    assert sessions[0]["turn_count"] == 1
+    assert sessions[0]["last_prompt"] == "ping"
+    assert sessions[0]["last_reply"] == "pong"
+
+
+
+
+
 
 

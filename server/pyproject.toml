@@ -1,6 +1,6 @@
 [project]
 name = "magnitude-subagent"
-version = "0.1.0"
+version = "0.4.1"
 description = "Antigravity MCP plugin to invoke local Magnitude models as full-capability Antigravity subagents via google-antigravity SDK."
 requires-python = ">=3.11,<3.14"
 dependencies = [

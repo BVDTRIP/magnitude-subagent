@@ -167,3 +167,35 @@ def test_remote_base_url_blocked_by_default_unless_allow_remote(monkeypatch):
     assert allowed.base_url == "http://192.168.1.50:10100/inference/v1"
 
 
+@pytest.mark.asyncio
+async def test_cli_models_cache_reuses_result_within_ttl_and_invalidates_on_load(respx_mock):
+    respx_mock.get("http://127.0.0.1:10100/inference/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "m1"}]})
+    )
+    cli_payload = {
+        "models": [
+            {
+                "modelId": "m1",
+                "presentation": {"displayName": "M1"},
+                "acquisitionState": {"residencyState": {"_tag": "Ready"}},
+            }
+        ]
+    }
+    list_proc = AsyncMock()
+    list_proc.returncode = 0
+    list_proc.communicate = AsyncMock(return_value=(json.dumps(cli_payload).encode(), b""))
+    load_proc = AsyncMock()
+    load_proc.returncode = 0
+    load_proc.communicate = AsyncMock(return_value=(b"ok", b""))
+
+    spawn = AsyncMock(side_effect=[list_proc, load_proc, list_proc])
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1", cli_cache_ttl=10.0)
+    with patch("asyncio.create_subprocess_exec", spawn):
+        await client.get_status()
+        await client.get_status()
+        assert spawn.await_count == 1
+        await client.load_model("m1")
+        assert spawn.await_count == 3
+
+
+

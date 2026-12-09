@@ -206,4 +206,21 @@ async def test_task_manager_prunes_oldest_finished_tasks():
     assert (await tm.get_status(r3["task_id"]))["status"] == "completed"
 
 
+@pytest.mark.asyncio
+async def test_idle_watchdog_cancels_stalled_task():
+    tm = TaskManager(max_concurrent=1, max_idle_seconds=0.08)
+
+    async def stalled_runner(_req: AgentRunRequest) -> AgentRunResult:
+        await asyncio.sleep(5)
+        return AgentRunResult(conversation_id="c", model="m", text="never")
+
+    res = await tm.start_task(_dummy_req(), stalled_runner, wait_seconds=0)
+    await asyncio.sleep(0.25)
+    status = await tm.get_status(res["task_id"])
+    assert status["status"] == "failed"
+    assert "idle_timeout" in status["error"]
+    assert tm.is_busy() is None
+
+
+
 

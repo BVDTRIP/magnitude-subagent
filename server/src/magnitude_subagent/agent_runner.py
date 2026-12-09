@@ -30,6 +30,7 @@ _DESTRUCTIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:remove-item|ri)\b.*\s-(?:recurse|r|force|fo)\b"),
     re.compile(r"\bgit\s+reset\b.*\s--hard\b"),
     re.compile(r"\bgit\s+clean\b.*\s(?:-[a-z]*f[a-z]*|--force)\b"),
+    re.compile(r"\bgit\s+push\b.*\s(?:--force(?:-with-lease)?|-f)\b"),
     re.compile(r"\bformat\b.*\b[a-z]:"),
     re.compile(r"\bdel\b.*\s(?:/[a-z]*s|-(?:recurse|r))\b"),
     re.compile(r"\b(?:rd|rmdir)\b.*\s(?:/[a-z]*s|-(?:recurse|r))\b"),
@@ -153,6 +154,18 @@ class SessionStore:
         self._transcript_path(conversation_id).write_text(
             json.dumps(turns, indent=2), encoding="utf-8"
         )
+        meta_path = self._meta_path(conversation_id)
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    meta["turn_count"] = len(turns)
+                    meta["last_prompt"] = str(entry.get("prompt", ""))[:140]
+                    meta["last_reply"] = str(entry.get("text", ""))[:140]
+                    meta["updated_at"] = time.time()
+                    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            except (OSError, ValueError):
+                pass
 
     def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
         """List saved Magnitude subagent sessions ordered by most recent update."""
@@ -167,8 +180,16 @@ class SessionStore:
             if not isinstance(meta, dict):
                 continue
             conv_id = str(meta.get("conversation_id") or meta_file.name.removesuffix(".meta.json"))
-            turns = self.load_transcript(conv_id)
-            last_turn = turns[-1] if turns else None
+            if "turn_count" in meta:
+                turn_count = int(meta.get("turn_count") or 0)
+                last_prompt = str(meta.get("last_prompt") or "")[:140]
+                last_reply = str(meta.get("last_reply") or "")[:140]
+            else:
+                turns = self.load_transcript(conv_id)
+                last_turn = turns[-1] if turns else None
+                turn_count = len(turns)
+                last_prompt = last_turn.get("prompt", "")[:140] if last_turn else ""
+                last_reply = last_turn.get("text", "")[:140] if last_turn else ""
             updated_at = float(meta.get("updated_at") or meta_file.stat().st_mtime)
             sessions.append(
                 {
@@ -178,18 +199,20 @@ class SessionStore:
                     "profile": meta.get("profile", "lightweight"),
                     "workspace": meta.get("workspace"),
                     "updated_at": updated_at,
-                    "turn_count": len(turns),
-                    "last_prompt": (last_turn.get("prompt", "")[:140] if last_turn else ""),
-                    "last_reply": (last_turn.get("text", "")[:140] if last_turn else ""),
+                    "turn_count": turn_count,
+                    "last_prompt": last_prompt,
+                    "last_reply": last_reply,
                 }
             )
         sessions.sort(key=lambda s: s["updated_at"], reverse=True)
         return sessions[:limit]
 
     def delete_session(self, conversation_id: str) -> bool:
-        """Delete stored metadata and transcript files for a conversation."""
+        """Delete stored metadata, transcript, and SDK SQLite trajectory files for a conversation."""
+        safe_id = self._validate_conversation_id(conversation_id)
         removed = False
-        for path in (self._meta_path(conversation_id), self._transcript_path(conversation_id)):
+        for suffix in (".meta.json", ".transcript.json", ".db", ".db-wal", ".db-shm"):
+            path = self.save_dir / f"{safe_id}{suffix}"
             if path.is_file():
                 path.unlink()
                 removed = True
@@ -356,6 +379,62 @@ def _build_child_subagents(
     return subagents
 
 
+def _extract_skill_name(skill_md: Path) -> str:
+    """Extract `name:` from YAML frontmatter of a SKILL.md, falling back to folder name."""
+    try:
+        lines = skill_md.read_text(encoding="utf-8", errors="replace").splitlines()[:20]
+    except OSError:
+        return skill_md.parent.name
+    if lines and lines[0].strip() == "---":
+        for line in lines[1:]:
+            if line.strip() == "---":
+                break
+            m = re.match(r"^\s*name\s*:\s*['\"]?([^'\"#]+?)['\"]?\s*$", line)
+            if m:
+                return m.group(1).strip()
+    return skill_md.parent.name
+
+
+def _format_lightweight_skills_hint(skills_paths: list[str]) -> str:
+    """Build a compact <available_skills> pointer block for AgentBehavior.MINIMAL.
+
+    LocalHarness suppresses the default <skills> section under AgentBehavior.MINIMAL,
+    so lightweight subagents need explicit SKILL.md paths in system_instructions.
+    """
+    discovered: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for raw in skills_paths:
+        p = Path(raw)
+        if not p.is_dir():
+            continue
+        direct = p / "SKILL.md"
+        if direct.is_file():
+            resolved = direct.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                discovered.append((_extract_skill_name(direct), direct))
+            continue
+        for child in sorted(p.iterdir()):
+            skill_md = child / "SKILL.md"
+            if child.is_dir() and skill_md.is_file():
+                resolved = skill_md.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    discovered.append((_extract_skill_name(skill_md), skill_md))
+
+    if not discovered:
+        return ""
+
+    entries = "\n".join(f"- {name}: {path}" for name, path in discovered)
+    return (
+        "<available_skills>\n"
+        "When a skill below is relevant or requested, call view_file on its exact SKILL.md path "
+        "before answering or editing:\n"
+        f"{entries}\n"
+        "</available_skills>"
+    )
+
+
 def build_agent_config(
     req: AgentRunRequest,
     save_dir: Path,
@@ -392,8 +471,17 @@ def build_agent_config(
         kwargs["skills_paths"] = skills_paths
     if mcp_servers:
         kwargs["mcp_servers"] = mcp_servers
-    if req.system_instructions:
-        kwargs["system_instructions"] = req.system_instructions
+    effective_instructions = req.system_instructions
+    if req.profile == "lightweight" and skills_paths:
+        skills_hint = _format_lightweight_skills_hint(skills_paths)
+        if skills_hint:
+            effective_instructions = (
+                f"{effective_instructions}\n\n{skills_hint}"
+                if effective_instructions
+                else skills_hint
+            )
+    if effective_instructions:
+        kwargs["system_instructions"] = effective_instructions
     if req.conversation_id:
         kwargs["conversation_id"] = req.conversation_id
 
@@ -451,18 +539,26 @@ def build_agent_config(
             run_command_config=run_cmd_cfg,
         )
 
+    policies: list[Any] = []
     if sandbox_requested:
-        config.policies = [
+        policies.append(
             policy.deny(
                 "run_command",
                 when=is_destructive_command,
                 name="deny_destructive_shell",
-            ),
-            policy.workspace_only(workspaces),
-            policy.allow_all(),
-        ]
+            )
+        )
     else:
-        config.policies = [policy.confirm_run_command()]
+        policies.append(
+            policy.deny(
+                "run_command",
+                name="deny_shell_disabled",
+            )
+        )
+    if workspaces:
+        policies.extend(policy.workspace_only(workspaces))
+    policies.append(policy.allow_all())
+    config.policies = policies
 
     return config, sandbox_requested
 
@@ -516,6 +612,9 @@ async def run_agent_turn(
                     )
                     _emit("tool_call")
                 elif isinstance(chunk, types.ToolResult):
+                    has_err = bool(getattr(chunk, "error", None) or getattr(chunk, "exception", None))
+                    if has_err and tool_calls_log:
+                        tool_calls_log[-1]["status"] = "error"
                     _emit("tool_result")
                 else:
                     delta = getattr(chunk, "text", None)
