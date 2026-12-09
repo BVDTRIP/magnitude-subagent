@@ -23,6 +23,7 @@ from magnitude_subagent.agent_runner import (
     build_agent_config,
     run_agent_turn,
 )
+from magnitude_subagent.ast_preview import AstPreviewError, search_python
 from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, parse_json_summary
@@ -108,6 +109,16 @@ def create_server(
     def magnitude_chat_app_html() -> str:
         """Interactive MCP App UI for viewing and continuing Magnitude subagent chats."""
         return _load_ui_html()
+
+    @server.tool(title="Preview inline Python AST edits")
+    async def magnitude_ast_preview(
+        source: str, pattern: str, replacement: str | None = None,
+    ) -> dict[str, Any]:
+        """Search supplied Python source text and optionally preview a literal replacement. No files are read or written."""
+        try:
+            return {"status": "ok", **search_python(source, pattern, replacement)}
+        except AstPreviewError as exc:
+            return _error_payload(exc.code, str(exc))
 
     @server.tool(title="Magnitude Chat", meta=PANE_UI_META)
     async def magnitude_open_chat(conversation_id: str | None = None) -> dict[str, Any]:

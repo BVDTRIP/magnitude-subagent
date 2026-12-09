@@ -34,7 +34,7 @@ def _extract_payload(call_result) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_create_server_registers_six_tools_with_zero_stdout(tmp_path, capsys):
+async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
     server = create_server(
         magnitude_client=MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1"),
         task_manager=TaskManager(max_concurrent=1),
@@ -44,6 +44,7 @@ async def test_create_server_registers_six_tools_with_zero_stdout(tmp_path, caps
     names = {t.name for t in tools}
     assert names == {
         "magnitude_status",
+        "magnitude_ast_preview",
         "magnitude_load_model",
         "magnitude_invoke_subagent",
         "magnitude_send_message",
@@ -771,3 +772,34 @@ async def test_json_summary_authority_before_model_preflight(tmp_path, monkeypat
         tm.try_reserve.assert_not_awaited()
     finally:
         await tm.shutdown_all()
+
+
+@pytest.mark.asyncio
+async def test_inline_ast_tool_has_no_path_or_execution_authority(tmp_path):
+    sentinel = tmp_path / 'fixture.py'
+    sentinel.write_text('format_label("not inline")', encoding='utf-8')
+    original = sentinel.read_bytes()
+    runner = AsyncMock(side_effect=AssertionError('AST preview must not start a model'))
+    server = create_server(session_store=SessionStore(tmp_path / 'sessions'), runner=runner)
+    tool = next((t for t in await server.list_tools() if t.name == 'magnitude_ast_preview'), None)
+    assert tool is not None
+    assert set(tool.input_schema['properties']) == {'source', 'pattern', 'replacement'}
+    assert set(tool.input_schema['required']) == {'source', 'pattern'}
+
+    async def call(source, pattern, replacement):
+        return _extract_payload(await server.call_tool(tool.name, {
+            'source': source, 'pattern': pattern, 'replacement': replacement,
+        }))
+
+    assert await call(repr(str(sentinel)), 'format_label($X)', 'None') == {
+        'status': 'ok', 'matches': [], 'preview': repr(str(sentinel)),
+    }
+    assert await call('f("\U0001f600"); f("ok")', 'f($X)', 'g("literal $X")') == {
+        'status': 'ok', 'matches': [{'start': 0, 'end': 6}, {'start': 8, 'end': 15}],
+        'preview': 'g("literal $X"); g("literal $X")',
+    }
+    assert (await call('x' * 8193, 'x', None))['error'] == 'limit_exceeded'
+    assert (await call('x', 'x\ny', None))['error'] == 'invalid_pattern'
+    assert (await call('f(f(x))', 'f($X)', 'None'))['error'] == 'overlapping_matches'
+    assert sentinel.read_bytes() == original
+    runner.assert_not_awaited()

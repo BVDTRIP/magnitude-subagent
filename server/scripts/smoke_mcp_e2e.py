@@ -26,6 +26,7 @@ LIVE_TURN_TIMEOUT = 90
 # Wire expectations are intentionally independent of the server implementation.
 TOOL_META = {
     "magnitude_status": {},
+    "magnitude_ast_preview": {},
     "magnitude_load_model": {},
     "magnitude_invoke_subagent": {"ui": {"resourceUri": APP_URI}},
     "magnitude_send_message": {"ui": {"resourceUri": APP_URI}},

@@ -23,6 +23,18 @@ async def test_production_stdio_contract(tmp_path):
     home.mkdir()
     async with smoke.connect(smoke.production_parameters(home, tmp_path)) as session:
         await smoke.check_contract(session)
+        invalid = await smoke.call_tool(session, "magnitude_ast_preview", {
+            "source": "x", "pattern": "x\ny",
+        })
+        assert invalid["error"] == "invalid_pattern"
+        oversized = await smoke.call_tool(session, "magnitude_ast_preview", {
+            "source": "x" * 8193, "pattern": "x",
+        })
+        assert oversized["error"] == "limit_exceeded"
+        result = await smoke.call_tool(session, "magnitude_ast_preview", {
+            "source": "f(1) # keep\n", "pattern": "f($VALUE)", "replacement": "g(1)",
+        })
+        assert result == {"status": "ok", "matches": [{"start": 0, "end": 4}], "preview": "g(1) # keep\n"}
 
 
 @pytest.mark.asyncio

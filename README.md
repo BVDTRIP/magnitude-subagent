@@ -186,7 +186,14 @@ Control nesting depth with `max_subagent_depth` (`1..3`, default `2`). Depth `1`
 | `magnitude_send_message` | Resumes a persisted conversation by `conversation_id` (checks `model_mismatch`) |
 | `magnitude_task_status` | Polls a running task with live `progress` (`phase`, `tool_calls`, `thought_preview`, `last_activity_seconds_ago`) |
 | `magnitude_cancel_task` | Cancels an in-flight subagent task cleanly |
+| `magnitude_ast_preview` | Searches inline Python source and optionally previews a literal replacement in memory |
 | `magnitude_open_chat` | Opens the interactive **Magnitude Chat** MCP App UI (or returns structured transcript JSON in non-UI hosts) |
+
+### Inline Python AST search and preview
+
+`magnitude_ast_preview` accepts `source` (inline Python text) and `pattern` (an ast-grep Python pattern). Omit `replacement` for search only; supply a string for an in-memory preview. Replacement is literal: `$NAME` is not expanded, and an empty replacement deletes each matched span in the preview only. Match positions are zero-based, half-open Unicode code-point offsets into the original source. Parsing is tolerant: incomplete or malformed Python may still produce matches, and some malformed patterns are accepted by ast-grep. A preview is text, not a syntax-validation or execution check.
+
+This tool does not open paths, traverse a workspace, run Python or a model, or write/apply changes. Limits: 8 KiB for source, 64 KiB for preview, 1 KiB for the pattern, 4 KiB for replacement (all UTF-8 bytes), and 100 matches. Oversized requests or results, rejected patterns, and overlapping preview edits return errors instead of partial output. Parsing runs synchronously in the MCP server process; these are size limits, not a runtime deadline or a sandbox.
 
 ### Opt-in JSON summaries
 
