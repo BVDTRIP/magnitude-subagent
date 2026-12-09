@@ -628,3 +628,30 @@ def test_list_sessions_skips_malformed_summary_and_preserves_legacy(tmp_path):
         '{"model":"m1","turn_count":1,"updated_at":"NaN"}', encoding="utf-8"
     )
     assert [entry["conversation_id"] for entry in store.list_sessions()] == ["legacy"]
+
+
+@pytest.mark.parametrize("status", [None, object(), types.SandboxStatus(available=False), type("Unknown", (), {"available": "yes"})()])
+async def test_requested_sandbox_rejects_before_chat(tmp_path, status):
+    calls = []
+
+    class AgentWithoutVerifiedSandbox:
+        def __init__(self, config):
+            pass
+
+        async def __aenter__(self):
+            self.sandbox_status = status
+            return self
+
+        async def __aexit__(self, *exc):
+            calls.append("closed")
+
+        async def chat(self, prompt):
+            calls.append("chat")
+            return None
+
+    store = SessionStore(tmp_path / "sessions")
+    req = AgentRunRequest("run", "m1", "http://127.0.0.1:10100/inference/v1", workspace=str(tmp_path), allow_shell=True)
+    with pytest.raises(RuntimeError, match="sandbox_unavailable"):
+        await run_agent_turn(req, store, agent_factory=AgentWithoutVerifiedSandbox)
+    assert calls == ["closed"]
+    assert store.list_sessions() == []

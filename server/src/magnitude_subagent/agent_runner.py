@@ -6,7 +6,6 @@ import json
 import math
 import os
 import re
-import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -569,6 +568,12 @@ def build_agent_config(
     return config, sandbox_requested
 
 
+class SandboxUnavailableError(RuntimeError):
+    """The SDK did not confirm the requested OS shell isolation."""
+
+    code = "sandbox_unavailable"
+
+
 async def run_agent_turn(
     req: AgentRunRequest,
     session_store: SessionStore,
@@ -601,6 +606,11 @@ async def run_agent_turn(
 
     _emit("starting")
     async with agent_factory(config=config) as agent:
+        if sandbox_requested:
+            status = getattr(agent, "sandbox_status", None)
+            if getattr(status, "available", None) is not True:
+                raise SandboxUnavailableError("sandbox_unavailable: the SDK did not confirm shell isolation")
+        sandbox_active = sandbox_requested
         response = await agent.chat(req.prompt)
         if hasattr(response, "chunks"):
             async for chunk in response.chunks:
@@ -640,11 +650,6 @@ async def run_agent_turn(
         _emit("finalizing")
         text = await response.text()
         conv_id = str(getattr(agent, "conversation_id", None) or req.conversation_id or "")
-        sdk_sbx = getattr(agent, "sandbox_status", None)
-        if sdk_sbx is not None and hasattr(sdk_sbx, "available"):
-            sandbox_active = bool(sandbox_requested and sdk_sbx.available)
-        else:
-            sandbox_active = bool(sandbox_requested and sys.platform != "win32")
 
     elapsed = round(time.monotonic() - started, 3)
 
