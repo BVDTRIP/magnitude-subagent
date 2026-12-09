@@ -30,6 +30,7 @@ _DESTRUCTIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:remove-item|ri)\b.*\s-(?:recurse|r|force|fo)\b"),
     re.compile(r"\bgit\s+reset\b.*\s--hard\b"),
     re.compile(r"\bgit\s+clean\b.*\s(?:-[a-z]*f[a-z]*|--force)\b"),
+    re.compile(r"\bgit\s+push\b.*\s(?:--force(?:-with-lease)?|-f)\b"),
     re.compile(r"\bformat\b.*\b[a-z]:"),
     re.compile(r"\bdel\b.*\s(?:/[a-z]*s|-(?:recurse|r))\b"),
     re.compile(r"\b(?:rd|rmdir)\b.*\s(?:/[a-z]*s|-(?:recurse|r))\b"),
@@ -516,18 +517,26 @@ def build_agent_config(
             run_command_config=run_cmd_cfg,
         )
 
+    policies: list[Any] = []
     if sandbox_requested:
-        config.policies = [
+        policies.append(
             policy.deny(
                 "run_command",
                 when=is_destructive_command,
                 name="deny_destructive_shell",
-            ),
-            policy.workspace_only(workspaces),
-            policy.allow_all(),
-        ]
+            )
+        )
     else:
-        config.policies = [policy.confirm_run_command()]
+        policies.append(
+            policy.deny(
+                "run_command",
+                name="deny_shell_disabled",
+            )
+        )
+    if workspaces:
+        policies.extend(policy.workspace_only(workspaces))
+    policies.append(policy.allow_all())
+    config.policies = policies
 
     return config, sandbox_requested
 

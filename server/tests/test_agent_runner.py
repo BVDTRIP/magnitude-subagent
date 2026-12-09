@@ -556,6 +556,35 @@ def test_lightweight_profile_auto_workspace_skills_injected(tmp_path):
     assert str(skill_file) in cfg.system_instructions
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git push --force origin main",
+        "git push -f origin main",
+        "git push origin main --force-with-lease",
+    ],
+)
+def test_destructive_command_blocks_force_push(cmd):
+    assert is_destructive_command({"CommandLine": cmd}) is True
+
+
+def test_coding_without_shell_still_enforces_workspace_only_and_denies_shell(tmp_path):
+    req = AgentRunRequest(
+        prompt="edit file",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="coding",
+        allow_shell=False,
+    )
+    cfg, sandbox_requested = build_agent_config(req, tmp_path / "sessions")
+    assert sandbox_requested is False
+    names = [getattr(p, "name", "") for p in (cfg.policies or [])]
+    assert any("workspace" in n.lower() for n in names)
+    assert "deny_shell_disabled" in names
+
+
+
 
 
 
