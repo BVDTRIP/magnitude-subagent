@@ -26,9 +26,11 @@ import { ChatTranscript } from './components/ChatTranscript';
 import { LiveRunBanner } from './components/LiveRunBanner';
 import {
   classifyToolPayloadOutcome,
+  deriveComposerStatus,
   extractResultPayload,
   mergeCompletedTurn,
   resolveTargetSessionId,
+  restoreDraftOnFailure,
   shortModel,
   type InstalledModel,
   type LiveProgress,
@@ -60,6 +62,7 @@ export default function MagnitudeChatPage() {
   const [cancelling, setCancelling] = useState<boolean>(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
+  const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
 
   const selectedIdRef = useRef<string | null>(null);
@@ -190,6 +193,7 @@ export default function MagnitudeChatPage() {
 
       if (outcome === 'running') {
         const tid = data.task_id || null;
+        setMismatchRetry(null);
         setRunningTaskId(tid);
         setRunningModel(data.model || null);
         setRunningElapsed(Number(data.elapsed_seconds || 0));
@@ -210,6 +214,7 @@ export default function MagnitudeChatPage() {
         setRunningTaskId(null);
         setRunningProgress(null);
         setSending(false);
+        setMismatchRetry(null);
         stopPolling();
         if (data.model) {
           setMagnitudeStatus('ok');
@@ -235,14 +240,20 @@ export default function MagnitudeChatPage() {
       }
 
       if (outcome === 'error') {
+        const failedPrompt = pendingPromptRef.current;
         setRunningTaskId(null);
         setRunningProgress(null);
         setSending(false);
+        setPendingPrompt(null);
+        pendingPromptRef.current = null;
         stopPolling();
-        if (data.error === 'model_mismatch' && data.expected_model && selectedIdRef.current && pendingPromptRef.current) {
+        if (failedPrompt) {
+          setDraft((prev) => restoreDraftOnFailure(prev, failedPrompt));
+        }
+        if (data.error === 'model_mismatch' && data.expected_model && selectedIdRef.current && failedPrompt) {
           setMismatchRetry({
             conversationId: selectedIdRef.current,
-            message: pendingPromptRef.current,
+            message: failedPrompt,
             expectedModel: String(data.expected_model),
           });
         } else {
@@ -404,12 +415,13 @@ export default function MagnitudeChatPage() {
     async (value: string, opts?: { autoLoad?: boolean; conversationId?: string | null }) => {
       const app = appRef.current;
       const message = value.trim();
-      if (!app || !message || sending) return;
+      if (!app || !message || sending || switchingModel) return;
 
       const targetConvId = opts?.conversationId !== undefined ? opts.conversationId : selectedConversationId;
       setDraft('');
       setSending(true);
       setPendingPrompt(message);
+      pendingPromptRef.current = message;
       setErrorText(null);
       setMismatchRetry(null);
 
@@ -437,6 +449,8 @@ export default function MagnitudeChatPage() {
         if (classifyToolPayloadOutcome(data) === 'unknown') {
           setSending(false);
           setPendingPrompt(null);
+          pendingPromptRef.current = null;
+          setDraft((prev) => restoreDraftOnFailure(prev, message));
           setErrorText(
             data?.detail ||
               data?.error ||
@@ -450,17 +464,34 @@ export default function MagnitudeChatPage() {
       } catch (err) {
         setSending(false);
         setPendingPrompt(null);
+        pendingPromptRef.current = null;
+        setDraft((prev) => restoreDraftOnFailure(prev, message));
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [applyPayload, selectedConversationId, sending],
+    [applyPayload, selectedConversationId, sending, switchingModel],
   );
+
+  const handleRetryMismatch = useCallback(async () => {
+    if (!mismatchRetry || retryingMismatch || sending || switchingModel) return;
+    const retryTarget = mismatchRetry;
+    setRetryingMismatch(true);
+    try {
+      await handleSendMessage(retryTarget.message, {
+        autoLoad: true,
+        conversationId: retryTarget.conversationId,
+      });
+    } finally {
+      setRetryingMismatch(false);
+    }
+  }, [handleSendMessage, mismatchRetry, retryingMismatch, sending, switchingModel]);
 
   const handleCancelTask = useCallback(async () => {
     const app = appRef.current;
     if (!app || !runningTaskId || cancelling) return;
     setCancelling(true);
     setPendingPrompt(null);
+    pendingPromptRef.current = null;
     setMismatchRetry(null);
     try {
       const res = await app.callServerTool({
@@ -482,6 +513,11 @@ export default function MagnitudeChatPage() {
   const metaWorkspace = selectedMeta?.workspace ? String(selectedMeta.workspace) : '';
 
   const isBusy = Boolean(runningTaskId) || sending || switchingModel;
+  const composerStatus = deriveComposerStatus({
+    magnitudeStatus,
+    switchingModel,
+    errorText,
+  });
 
   return (
     <Theme theme={themes[defaultThemeSlug]} mode={colorMode}>
@@ -538,12 +574,9 @@ export default function MagnitudeChatPage() {
                           label={`Load ${shortModel(mismatchRetry.expectedModel)} & Retry`}
                           variant="secondary"
                           size="sm"
-                          onClick={() =>
-                            void handleSendMessage(mismatchRetry.message, {
-                              autoLoad: true,
-                              conversationId: mismatchRetry.conversationId,
-                            })
-                          }
+                          isLoading={retryingMismatch || sending}
+                          isDisabled={retryingMismatch || sending || switchingModel}
+                          onClick={() => void handleRetryMismatch()}
                         />
                       ) : undefined
                     }
@@ -562,7 +595,9 @@ export default function MagnitudeChatPage() {
                         onSubmit={(val) => void handleSendMessage(val)}
                         onStop={() => void handleCancelTask()}
                         isStopShown={Boolean(runningTaskId)}
-                        isDisabled={sending && !runningTaskId}
+                        isDisabled={(sending && !runningTaskId) || switchingModel}
+                        status={composerStatus}
+                        statusPosition="top"
                         placeholder={
                           selectedConversationId
                             ? 'Send a follow-up to the Magnitude subagent...'

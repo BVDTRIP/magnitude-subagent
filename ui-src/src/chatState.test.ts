@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   classifyToolPayloadOutcome,
+  deriveComposerStatus,
   extractResultPayload,
   formatLiveRunDescription,
   mergeCompletedTurn,
   resolveTargetSessionId,
+  restoreDraftOnFailure,
   shortModel,
   summarizeArgsTarget,
   type SessionSummary,
@@ -237,5 +239,108 @@ describe('formatLiveRunDescription', () => {
         toolCallCount: 0,
       }),
     ).toBe('No model · 0.5s');
+  });
+});
+
+describe('restoreDraftOnFailure', () => {
+  it('restores failedMessage when currentDraft is empty or whitespace', () => {
+    expect(restoreDraftOnFailure('', 'Explain this diff')).toBe('Explain this diff');
+    expect(restoreDraftOnFailure('   \n\t ', 'Explain this diff')).toBe('Explain this diff');
+  });
+
+  it('preserves currentDraft when the user has already started typing', () => {
+    expect(restoreDraftOnFailure('New prompt in progress', 'Old failed prompt')).toBe(
+      'New prompt in progress',
+    );
+  });
+
+  it('returns currentDraft unchanged when failedMessage is blank or nullish', () => {
+    expect(restoreDraftOnFailure('', '')).toBe('');
+    expect(restoreDraftOnFailure('', '   ')).toBe('');
+    expect(restoreDraftOnFailure('', null)).toBe('');
+    expect(restoreDraftOnFailure('', undefined)).toBe('');
+  });
+});
+
+describe('deriveComposerStatus', () => {
+  it('returns error status with errorText when Magnitude is offline', () => {
+    expect(
+      deriveComposerStatus({
+        magnitudeStatus: 'error',
+        switchingModel: false,
+        errorText: 'Connection refused on port 11434',
+      }),
+    ).toEqual({
+      type: 'error',
+      message: 'Connection refused on port 11434',
+    });
+  });
+
+  it('returns fallback offline error message when errorText is null or blank', () => {
+    expect(
+      deriveComposerStatus({
+        magnitudeStatus: 'error',
+        switchingModel: false,
+        errorText: null,
+      }),
+    ).toEqual({
+      type: 'error',
+      message: 'Magnitude service is offline. Start Magnitude and refresh.',
+    });
+
+    expect(
+      deriveComposerStatus({
+        magnitudeStatus: 'error',
+        switchingModel: false,
+        errorText: '   ',
+      }),
+    ).toEqual({
+      type: 'error',
+      message: 'Magnitude service is offline. Start Magnitude and refresh.',
+    });
+  });
+
+  it('prioritizes offline error over switchingModel', () => {
+    expect(
+      deriveComposerStatus({
+        magnitudeStatus: 'error',
+        switchingModel: true,
+        errorText: 'Daemon unreachable',
+      }),
+    ).toEqual({
+      type: 'error',
+      message: 'Daemon unreachable',
+    });
+  });
+
+  it('returns warning status while switching models', () => {
+    expect(
+      deriveComposerStatus({
+        magnitudeStatus: 'ok',
+        switchingModel: true,
+        errorText: null,
+      }),
+    ).toEqual({
+      type: 'warning',
+      message: 'Switching local model... composer will resume once loaded.',
+    });
+  });
+
+  it('returns undefined when online and not switching models', () => {
+    expect(
+      deriveComposerStatus({
+        magnitudeStatus: 'ok',
+        switchingModel: false,
+        errorText: null,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      deriveComposerStatus({
+        magnitudeStatus: 'loading',
+        switchingModel: false,
+        errorText: 'Transient send error',
+      }),
+    ).toBeUndefined();
   });
 });

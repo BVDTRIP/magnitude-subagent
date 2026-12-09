@@ -46,6 +46,11 @@ export interface MismatchRetryState {
   expectedModel: string;
 }
 
+export interface ComposerStatus {
+  type: 'error' | 'warning';
+  message?: string;
+}
+
 export type ToolPayloadOutcome = 'view' | 'running' | 'completed' | 'error' | 'unknown';
 
 export function shortModel(id: string | undefined | null): string {
@@ -170,4 +175,38 @@ export function classifyToolPayloadOutcome(
     return 'error';
   }
   return 'unknown';
+}
+
+export function restoreDraftOnFailure(
+  currentDraft: string,
+  failedMessage: string | null | undefined,
+): string {
+  if (!failedMessage || !failedMessage.trim()) {
+    return currentDraft;
+  }
+  return currentDraft.trim() === '' ? failedMessage : currentDraft;
+}
+
+export function deriveComposerStatus(params: {
+  magnitudeStatus: 'loading' | 'ok' | 'error';
+  switchingModel: boolean;
+  errorText: string | null;
+}): ComposerStatus | undefined {
+  const { magnitudeStatus, switchingModel, errorText } = params;
+  if (magnitudeStatus === 'error') {
+    return {
+      type: 'error',
+      message:
+        errorText && errorText.trim()
+          ? errorText.trim()
+          : 'Magnitude service is offline. Start Magnitude and refresh.',
+    };
+  }
+  if (switchingModel) {
+    return {
+      type: 'warning',
+      message: 'Switching local model... composer will resume once loaded.',
+    };
+  }
+  return undefined;
 }
