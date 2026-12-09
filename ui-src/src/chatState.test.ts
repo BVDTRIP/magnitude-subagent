@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   classifyToolPayloadOutcome,
+  computeNextPollDelayMs,
   deriveComposerStatus,
   extractResultPayload,
   formatLiveRunDescription,
@@ -342,5 +343,33 @@ describe('deriveComposerStatus', () => {
         errorText: 'Transient send error',
       }),
     ).toBeUndefined();
+  });
+});
+
+describe('computeNextPollDelayMs', () => {
+  it('applies exponential backoff for 0, 1, and 2 consecutive errors', () => {
+    expect(computeNextPollDelayMs(0)).toBe(2000);
+    expect(computeNextPollDelayMs(1)).toBe(4000);
+    expect(computeNextPollDelayMs(2)).toBe(8000);
+  });
+
+  it('returns null when consecutive errors reach or exceed default maxRetries (3)', () => {
+    expect(computeNextPollDelayMs(3)).toBeNull();
+    expect(computeNextPollDelayMs(4)).toBeNull();
+    expect(computeNextPollDelayMs(10)).toBeNull();
+  });
+
+  it('respects a custom maxRetries bound', () => {
+    expect(computeNextPollDelayMs(0, 0)).toBeNull();
+    expect(computeNextPollDelayMs(0, 1)).toBe(2000);
+    expect(computeNextPollDelayMs(1, 1)).toBeNull();
+    expect(computeNextPollDelayMs(3, 5)).toBe(16000);
+    expect(computeNextPollDelayMs(4, 5)).toBe(32000);
+    expect(computeNextPollDelayMs(5, 5)).toBeNull();
+  });
+
+  it('clamps negative error counts to 0 and floors fractional values', () => {
+    expect(computeNextPollDelayMs(-2)).toBe(2000);
+    expect(computeNextPollDelayMs(1.9)).toBe(4000);
   });
 });

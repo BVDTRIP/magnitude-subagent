@@ -5,12 +5,15 @@ import '@astryxdesign/core/reset.css';
 import '@astryxdesign/core/astryx.css';
 
 import MagnitudeChatPage from './MagnitudeChatPage';
+import { ChatErrorBoundary } from './components/ChatErrorBoundary';
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <MagnitudeChatPage />
+      <ChatErrorBoundary>
+        <MagnitudeChatPage />
+      </ChatErrorBoundary>
     </StrictMode>,
   );
 }

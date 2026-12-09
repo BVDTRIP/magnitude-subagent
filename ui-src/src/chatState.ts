@@ -210,3 +210,18 @@ export function deriveComposerStatus(params: {
   }
   return undefined;
 }
+
+export const BASE_POLL_DELAY_MS = 2000;
+export const DEFAULT_MAX_POLL_RETRIES = 3;
+
+export function computeNextPollDelayMs(
+  consecutiveErrors: number,
+  maxRetries = DEFAULT_MAX_POLL_RETRIES,
+): number | null {
+  const safeMaxRetries = Math.max(0, Math.floor(maxRetries));
+  const safeErrors = Math.max(0, Math.floor(consecutiveErrors));
+  if (safeErrors >= safeMaxRetries) {
+    return null;
+  }
+  return BASE_POLL_DELAY_MS * 2 ** safeErrors;
+}

@@ -7,6 +7,7 @@ import {
 
 import { Theme } from '@astryxdesign/core/theme';
 import { AppShell } from '@astryxdesign/core/AppShell';
+import { LayerProvider } from '@astryxdesign/core/Layer';
 import {
   Layout,
   LayoutContent,
@@ -19,6 +20,7 @@ import {
 } from '@astryxdesign/core/Chat';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
+import { useToast } from '@astryxdesign/core/Toast';
 
 import { themes, defaultThemeSlug } from './astryx-themes';
 import { ChatHeader } from './components/ChatHeader';
@@ -26,6 +28,7 @@ import { ChatTranscript } from './components/ChatTranscript';
 import { LiveRunBanner } from './components/LiveRunBanner';
 import {
   classifyToolPayloadOutcome,
+  computeNextPollDelayMs,
   deriveComposerStatus,
   extractResultPayload,
   mergeCompletedTurn,
@@ -39,12 +42,31 @@ import {
   type Turn,
 } from './chatState';
 
+type ColorMode = 'light' | 'dark' | 'system';
+
 export default function MagnitudeChatPage() {
+  const [colorMode, setColorMode] = useState<ColorMode>('system');
+
+  return (
+    <Theme theme={themes[defaultThemeSlug]} mode={colorMode}>
+      <LayerProvider toast={{ position: 'bottomEnd', maxVisible: 3 }}>
+        <MagnitudeChatWorkspace onColorModeChange={setColorMode} />
+      </LayerProvider>
+    </Theme>
+  );
+}
+
+interface MagnitudeChatWorkspaceProps {
+  onColorModeChange: (mode: ColorMode) => void;
+}
+
+function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspaceProps) {
+  const showToast = useToast();
   const appRef = useRef<App | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const pollErrorsRef = useRef<number>(0);
   const chatScrollRef = useRef<HTMLElement | null>(null);
 
-  const [colorMode, setColorMode] = useState<'light' | 'dark' | 'system'>('system');
   const [magnitudeStatus, setMagnitudeStatus] = useState<'loading' | 'ok' | 'error'>('loading');
   const [activeModel, setActiveModel] = useState<string>('');
   const [installedModels, setInstalledModels] = useState<InstalledModel[]>([]);
@@ -101,7 +123,7 @@ export default function MagnitudeChatPage() {
     }
   }, []);
 
-  const schedulePollRef = useRef<(taskId: string) => void>(() => {});
+  const schedulePollRef = useRef<(taskId: string, delayMs?: number) => void>(() => {});
 
   const refreshSessions = useCallback(
     async (keepSelected = true) => {
@@ -211,6 +233,7 @@ export default function MagnitudeChatPage() {
       }
 
       if (outcome === 'completed') {
+        pollErrorsRef.current = 0;
         setRunningTaskId(null);
         setRunningProgress(null);
         setSending(false);
@@ -241,12 +264,19 @@ export default function MagnitudeChatPage() {
 
       if (outcome === 'error') {
         const failedPrompt = pendingPromptRef.current;
+        pollErrorsRef.current = 0;
         setRunningTaskId(null);
         setRunningProgress(null);
         setSending(false);
         setPendingPrompt(null);
         pendingPromptRef.current = null;
         stopPolling();
+        if (data.status === 'cancelled') {
+          showToast({
+            body: 'Task cancelled',
+            uniqueID: 'magnitude-task-cancelled',
+          });
+        }
         if (failedPrompt) {
           setDraft((prev) => restoreDraftOnFailure(prev, failedPrompt));
         }
@@ -262,11 +292,12 @@ export default function MagnitudeChatPage() {
         setErrorText(data.detail || data.error || `Status: ${data.status}`);
       }
     },
-    [refreshSessions, stopPolling],
+    [refreshSessions, showToast, stopPolling],
   );
 
-  schedulePollRef.current = (taskId: string) => {
+  schedulePollRef.current = (taskId: string, delayMs?: number) => {
     stopPolling();
+    const waitMs = delayMs ?? computeNextPollDelayMs(0) ?? 2000;
     pollTimerRef.current = window.setTimeout(async () => {
       const app = appRef.current;
       if (!app) return;
@@ -275,14 +306,32 @@ export default function MagnitudeChatPage() {
           name: 'magnitude_task_status',
           arguments: { task_id: taskId, wait_seconds: 0 },
         });
+        pollErrorsRef.current = 0;
         const data = extractResultPayload(res);
         if (data) {
           await applyPayload(data);
+        } else {
+          schedulePollRef.current(taskId);
         }
       } catch (err) {
-        setErrorText(`Poll error: ${err instanceof Error ? err.message : String(err)}`);
+        const nextErrors = pollErrorsRef.current + 1;
+        pollErrorsRef.current = nextErrors;
+        const nextDelay = computeNextPollDelayMs(nextErrors);
+        const message = err instanceof Error ? err.message : String(err);
+        if (nextDelay !== null) {
+          schedulePollRef.current(taskId, nextDelay);
+        } else {
+          pollErrorsRef.current = 0;
+          stopPolling();
+          setRunningTaskId(null);
+          setRunningProgress(null);
+          setSending(false);
+          setErrorText(
+            `Polling stopped after ${nextErrors} consecutive errors: ${message}`,
+          );
+        }
       }
-    }, 2000);
+    }, waitMs);
   };
 
   useEffect(() => {
@@ -307,15 +356,20 @@ export default function MagnitudeChatPage() {
     };
 
     app.ontoolcancelled = () => {
+      pollErrorsRef.current = 0;
       setSending(false);
       setRunningTaskId(null);
       setRunningProgress(null);
       stopPolling();
+      showToast({
+        body: 'Task cancelled',
+        uniqueID: 'magnitude-task-cancelled',
+      });
     };
 
     app.onhostcontextchanged = (ctx: any) => {
       if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
-        setColorMode(ctx.theme);
+        onColorModeChange(ctx.theme);
         applyDocumentTheme(ctx.theme);
       }
       if (ctx?.styles?.variables) {
@@ -327,7 +381,7 @@ export default function MagnitudeChatPage() {
       await app.connect();
       const ctx = app.getHostContext();
       if (ctx?.theme === 'light' || ctx?.theme === 'dark') {
-        setColorMode(ctx.theme);
+        onColorModeChange(ctx.theme);
         applyDocumentTheme(ctx.theme);
       }
       if (ctx?.styles?.variables) {
@@ -339,7 +393,7 @@ export default function MagnitudeChatPage() {
     return () => {
       stopPolling();
     };
-  }, [applyPayload, refreshSessions, stopPolling]);
+  }, [applyPayload, onColorModeChange, refreshSessions, showToast, stopPolling]);
 
   // Visibility-aware 4s idle auto-sync so runs triggered from the main chat appear automatically.
   useEffect(() => {
@@ -364,6 +418,10 @@ export default function MagnitudeChatPage() {
         });
         const data = extractResultPayload(res);
         if (data?.status === 'loaded') {
+          showToast({
+            body: `Loaded ${shortModel(data.model || modelId)}`,
+            uniqueID: 'magnitude-model-loaded',
+          });
           await refreshSessions(true);
         } else if (data) {
           setErrorText(data.detail || data.error || `Status: ${data.status}`);
@@ -374,7 +432,7 @@ export default function MagnitudeChatPage() {
         setSwitchingModel(false);
       }
     },
-    [refreshSessions, runningTaskId, switchingModel],
+    [refreshSessions, runningTaskId, showToast, switchingModel],
   );
 
   const handleDeleteSession = useCallback(async () => {
@@ -392,6 +450,10 @@ export default function MagnitudeChatPage() {
         setSelectedConversationId(null);
         setSelectedMeta(null);
         setTranscript([]);
+        showToast({
+          body: 'Session deleted',
+          uniqueID: 'magnitude-session-deleted',
+        });
         await refreshSessions(false);
       } else if (data) {
         setErrorText(data.detail || data.error || 'Delete failed');
@@ -399,7 +461,7 @@ export default function MagnitudeChatPage() {
     } catch (err) {
       setErrorText(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [refreshSessions, runningTaskId, selectedConversationId]);
+  }, [refreshSessions, runningTaskId, selectedConversationId, showToast]);
 
   const handleNewChat = useCallback(() => {
     if (runningTaskId || sending) return;
@@ -520,9 +582,8 @@ export default function MagnitudeChatPage() {
   });
 
   return (
-    <Theme theme={themes[defaultThemeSlug]} mode={colorMode}>
-      <AppShell height="fill" contentPadding={0}>
-        <Layout
+    <AppShell height="fill" contentPadding={0}>
+      <Layout
           height="fill"
           defaultHasDividers
           header={
@@ -618,8 +679,7 @@ export default function MagnitudeChatPage() {
               </VStack>
             </LayoutContent>
           }
-        />
-      </AppShell>
-    </Theme>
+      />
+    </AppShell>
   );
 }
