@@ -612,6 +612,9 @@ async def run_agent_turn(
                     )
                     _emit("tool_call")
                 elif isinstance(chunk, types.ToolResult):
+                    has_err = bool(getattr(chunk, "error", None) or getattr(chunk, "exception", None))
+                    if has_err and tool_calls_log:
+                        tool_calls_log[-1]["status"] = "error"
                     _emit("tool_result")
                 else:
                     delta = getattr(chunk, "text", None)

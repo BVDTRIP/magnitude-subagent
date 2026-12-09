@@ -34,20 +34,34 @@ class _ManagedTask:
     )
     result: AgentRunResult | None = None
     error: str | None = None
+    timed_out: bool = False
+    watchdog_task: asyncio.Task[None] | None = None
 
 
 class TaskManager:
     """Manages Magnitude subagent runs with hybrid sync/async wait and concurrency limit."""
 
-    def __init__(self, max_concurrent: int | None = None, max_history: int = 100) -> None:
+    def __init__(
+        self,
+        max_concurrent: int | None = None,
+        max_history: int = 100,
+        max_idle_seconds: float | None = None,
+    ) -> None:
         if max_concurrent is None:
             raw = os.environ.get("MAGNITUDE_MAX_CONCURRENT_TASKS", "1")
             try:
                 max_concurrent = max(1, int(raw))
             except ValueError:
                 max_concurrent = 1
+        if max_idle_seconds is None:
+            raw_idle = os.environ.get("MAGNITUDE_MAX_IDLE_SECONDS", "300")
+            try:
+                max_idle_seconds = max(0.0, float(raw_idle))
+            except ValueError:
+                max_idle_seconds = 300.0
         self.max_concurrent = max_concurrent
         self.max_history = max(1, max_history)
+        self.max_idle_seconds = max(0.0, float(max_idle_seconds))
         self._tasks: dict[str, _ManagedTask] = {}
         self._reservations: dict[str, str] = {}
         self._lock = asyncio.Lock()
@@ -119,14 +133,17 @@ class TaskManager:
         async with self._lock:
             self._reservations.pop(token, None)
 
-    @staticmethod
-    def _sync_done_state(entry: _ManagedTask) -> None:
+    def _sync_done_state(self, entry: _ManagedTask) -> None:
         """Synchronize entry fields if its asyncio.Task has already completed."""
         t = entry.asyncio_task
         if not t.done():
             return
         if t.cancelled():
-            entry.status = "cancelled"
+            if entry.timed_out:
+                entry.status = "failed"
+                entry.error = f"idle_timeout: no activity for {self.max_idle_seconds}s"
+            else:
+                entry.status = "cancelled"
         else:
             exc = t.exception()
             if exc is not None:
@@ -211,7 +228,27 @@ class TaskManager:
             entry = _ManagedTask(task_id=task_id, model=req.model, asyncio_task=async_task)
             entry_holder.append(entry)
             self._tasks[task_id] = entry
+
+            if self.max_idle_seconds > 0:
+                poll_interval = min(1.0, max(0.02, self.max_idle_seconds / 2.0))
+
+                async def _watchdog() -> None:
+                    while not async_task.done():
+                        await asyncio.sleep(poll_interval)
+                        if async_task.done():
+                            return
+                        if (time.monotonic() - entry.last_activity_at) >= self.max_idle_seconds:
+                            entry.timed_out = True
+                            async_task.cancel()
+                            return
+
+                entry.watchdog_task = asyncio.create_task(
+                    _watchdog(), name=f"magnitude-watchdog-{task_id}"
+                )
+
             def _on_done(_t: asyncio.Task[AgentRunResult]) -> None:
+                if entry.watchdog_task is not None and not entry.watchdog_task.done():
+                    entry.watchdog_task.cancel()
                 self._sync_done_state(entry)
                 self._prune_finished()
             async_task.add_done_callback(_on_done)
