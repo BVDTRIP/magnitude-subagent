@@ -1,0 +1,226 @@
+import { useState } from 'react';
+import { AlertDialog } from '@astryxdesign/core/AlertDialog';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Button } from '@astryxdesign/core/Button';
+import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
+import { Icon } from '@astryxdesign/core/Icon';
+import { HStack, LayoutHeader, VStack } from '@astryxdesign/core/Layout';
+import { StatusDot } from '@astryxdesign/core/StatusDot';
+import { Heading, Text } from '@astryxdesign/core/Text';
+import { Token } from '@astryxdesign/core/Token';
+
+import {
+  ArrowPathIcon,
+  CpuChipIcon,
+  FolderIcon,
+  PlusIcon,
+  TrashIcon,
+} from '@heroicons/react/24/outline';
+
+import { shortModel, type InstalledModel, type SessionSummary } from '../chatState';
+
+export interface ChatHeaderProps {
+  magnitudeStatus: 'loading' | 'ok' | 'error';
+  activeModel: string;
+  installedModels: InstalledModel[];
+  switchingModel: boolean;
+  isBusy: boolean;
+  sessions: SessionSummary[];
+  selectedConversationId: string | null;
+  metaMode: string;
+  metaWorkspace: string;
+  onSelectModel: (modelId: string) => void | Promise<void>;
+  onSelectSession: (conversationId: string) => void | Promise<void>;
+  onNewChat: () => void;
+  onDeleteSession: () => void | Promise<void>;
+  onRefreshSessions: () => void | Promise<void>;
+}
+
+/**
+ * Pure-Astryx header for Magnitude Chat.
+ *
+ * Responsive contract (narrow aux_pane ~360px and wide panes):
+ * - Row 1: title + status/model control (`HStack wrap="wrap"` prevents clipping).
+ * - Row 2: session selector + numeric session count + icon actions (`HStack wrap="wrap"`).
+ * - Row 3: optional session mode Token and workspace path (`HStack wrap="wrap"`).
+ */
+export function ChatHeader({
+  magnitudeStatus,
+  activeModel,
+  installedModels,
+  switchingModel,
+  isBusy,
+  sessions,
+  selectedConversationId,
+  metaMode,
+  metaWorkspace,
+  onSelectModel,
+  onSelectSession,
+  onNewChat,
+  onDeleteSession,
+  onRefreshSessions,
+}: ChatHeaderProps) {
+  const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  const statusDotVariant =
+    magnitudeStatus === 'ok' ? 'success' : magnitudeStatus === 'error' ? 'error' : 'neutral';
+  const statusDotLabel =
+    magnitudeStatus === 'ok'
+      ? 'Magnitude ready'
+      : magnitudeStatus === 'error'
+        ? 'Magnitude error'
+        : 'Magnitude loading';
+
+  const currentSession = sessions.find((s) => s.conversation_id === selectedConversationId);
+  const sessionMenuLabel = currentSession
+    ? `${currentSession.mode || 'chat'} · ${currentSession.turn_count ?? 0}t · ${(currentSession.last_prompt || currentSession.conversation_id).slice(0, 22)}`
+    : sessions.length > 0
+      ? 'Select session'
+      : 'No sessions';
+
+  const sessionMenuItems = sessions.map((s) => ({
+    label: `${s.mode || 'chat'} · ${s.turn_count ?? 0}t · ${(s.last_prompt || s.conversation_id).slice(0, 42)}`,
+    onClick: () => {
+      void onSelectSession(s.conversation_id);
+    },
+  }));
+
+  const modelMenuItems = installedModels
+    .filter((m) => m.id && m.status !== 'Unknown')
+    .map((m) => ({
+      label: `${m.name || shortModel(m.id)} (${m.status || 'Installed'})`,
+      onClick: () => {
+        void onSelectModel(m.id);
+      },
+    }));
+
+  const deleteTargetLabel = currentSession
+    ? (currentSession.last_prompt || currentSession.conversation_id).slice(0, 60)
+    : selectedConversationId || 'this session';
+
+  const handleConfirmDelete = async () => {
+    if (isDeleting) return;
+    setIsDeleting(true);
+    try {
+      await onDeleteSession();
+    } finally {
+      setIsDeleting(false);
+      setIsDeleteDialogOpen(false);
+    }
+  };
+
+  return (
+    <LayoutHeader padding={3}>
+      <VStack gap={2}>
+        <HStack gap={2} align="center" justify="between" wrap="wrap">
+          <HStack gap={2} align="center">
+            <Icon icon={CpuChipIcon} size="sm" />
+            <Heading level={4}>Magnitude Chat</Heading>
+          </HStack>
+
+          <HStack gap={1} align="center">
+            <StatusDot variant={statusDotVariant} label={statusDotLabel} isPulsing={isBusy} />
+            {modelMenuItems.length > 0 && !isBusy ? (
+              <DropdownMenu
+                button={{
+                  label: switchingModel ? 'Loading...' : shortModel(activeModel),
+                  variant: 'ghost',
+                  size: 'sm',
+                }}
+                items={modelMenuItems}
+                menuMaxHeight={260}
+              />
+            ) : (
+              <Text size="sm" color="secondary">
+                {switchingModel ? 'Loading...' : shortModel(activeModel)}
+              </Text>
+            )}
+          </HStack>
+        </HStack>
+
+        <HStack gap={1} align="center" justify="between" wrap="wrap">
+          <HStack gap={1} align="center" wrap="wrap">
+            {sessionMenuItems.length > 0 ? (
+              <DropdownMenu
+                button={{
+                  label: sessionMenuLabel,
+                  variant: 'secondary',
+                  size: 'sm',
+                }}
+                items={sessionMenuItems}
+                menuMaxHeight={280}
+              />
+            ) : (
+              <Text size="sm" color="secondary">
+                No sessions
+              </Text>
+            )}
+            {sessions.length > 0 && <Badge variant="neutral" label={String(sessions.length)} />}
+          </HStack>
+
+          <HStack gap={1} align="center">
+            <Button
+              label="New chat"
+              variant="ghost"
+              size="sm"
+              icon={<Icon icon={PlusIcon} size="sm" />}
+              isIconOnly
+              isDisabled={isBusy}
+              onClick={onNewChat}
+            />
+            {selectedConversationId && (
+              <Button
+                label="Delete session"
+                variant="ghost"
+                size="sm"
+                icon={<Icon icon={TrashIcon} size="sm" />}
+                isIconOnly
+                isDisabled={isBusy || isDeleting}
+                onClick={() => setIsDeleteDialogOpen(true)}
+              />
+            )}
+            <Button
+              label="Refresh sessions"
+              variant="ghost"
+              size="sm"
+              icon={<Icon icon={ArrowPathIcon} size="sm" />}
+              isIconOnly
+              onClick={() => void onRefreshSessions()}
+            />
+          </HStack>
+        </HStack>
+
+        {(metaMode || metaWorkspace) && (
+          <HStack gap={2} align="center" wrap="wrap">
+            {metaMode && <Token label={metaMode} size="sm" color="blue" />}
+            {metaWorkspace && (
+              <HStack gap={1} align="center">
+                <Icon icon={FolderIcon} size="sm" />
+                <Text size="sm" color="secondary">
+                  {metaWorkspace}
+                </Text>
+              </HStack>
+            )}
+          </HStack>
+        )}
+      </VStack>
+
+      <AlertDialog
+        isOpen={isDeleteDialogOpen && Boolean(selectedConversationId)}
+        onOpenChange={(open) => {
+          if (!isDeleting) {
+            setIsDeleteDialogOpen(open);
+          }
+        }}
+        title="Delete session?"
+        description={`This will permanently remove "${deleteTargetLabel}" and its local transcript. This action cannot be undone.`}
+        actionLabel="Delete session"
+        cancelLabel="Cancel"
+        actionVariant="destructive"
+        isActionLoading={isDeleting}
+        onAction={() => void handleConfirmDelete()}
+      />
+    </LayoutHeader>
+  );
+}

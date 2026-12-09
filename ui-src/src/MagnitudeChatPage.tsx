@@ -11,11 +11,10 @@ import {
   HStack,
   Layout,
   LayoutContent,
-  LayoutHeader,
   StackItem,
   VStack,
 } from '@astryxdesign/core/Layout';
-import { Heading, Text } from '@astryxdesign/core/Text';
+import { Text } from '@astryxdesign/core/Text';
 import {
   ChatComposer,
   ChatLayout,
@@ -26,26 +25,18 @@ import {
   ChatToolCalls,
   type ChatToolCallItem,
 } from '@astryxdesign/core/Chat';
-import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { CodeBlock } from '@astryxdesign/core/CodeBlock';
-import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Icon } from '@astryxdesign/core/Icon';
 import { Markdown } from '@astryxdesign/core/Markdown';
 import { Spinner } from '@astryxdesign/core/Spinner';
 
-import {
-  ArrowPathIcon,
-  CpuChipIcon,
-  ChatBubbleLeftRightIcon,
-  FolderIcon,
-  PlusIcon,
-  TrashIcon,
-} from '@heroicons/react/24/outline';
+import { ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
 
 import { themes, defaultThemeSlug } from './astryx-themes';
+import { ChatHeader } from './components/ChatHeader';
 import {
   classifyToolPayloadOutcome,
   extractResultPayload,
@@ -517,23 +508,6 @@ export default function MagnitudeChatPage() {
     }
   }, [applyPayload, runningTaskId]);
 
-  const statusBadgeVariant =
-    magnitudeStatus === 'ok' ? 'success' : magnitudeStatus === 'error' ? 'error' : 'neutral';
-
-  const currentSession = sessions.find((s) => s.conversation_id === selectedConversationId);
-  const sessionMenuLabel = currentSession
-    ? `${currentSession.mode || 'chat'} · ${currentSession.turn_count ?? 0}t · ${(currentSession.last_prompt || currentSession.conversation_id).slice(0, 28)}`
-    : sessions.length
-      ? 'Select session'
-      : 'No sessions';
-
-  const sessionMenuItems = sessions.map((s) => ({
-    label: `${s.mode || 'chat'} · ${s.turn_count ?? 0}t · ${(s.last_prompt || s.conversation_id).slice(0, 42)}`,
-    onClick: () => {
-      void loadSession(s.conversation_id);
-    },
-  }));
-
   const metaMode = selectedMeta?.mode ? String(selectedMeta.mode) : '';
   const metaWorkspace = selectedMeta?.workspace ? String(selectedMeta.workspace) : '';
   const liveTools = Array.isArray(runningProgress?.tool_calls) ? runningProgress!.tool_calls! : [];
@@ -548,15 +522,6 @@ export default function MagnitudeChatPage() {
     .filter(Boolean)
     .join(' · ');
 
-  const modelMenuItems = installedModels
-    .filter((m) => m.id && m.status !== 'Unknown')
-    .map((m) => ({
-      label: `${m.name || shortModel(m.id)} (${m.status || 'Installed'})`,
-      onClick: () => {
-        void handleLoadModel(m.id);
-      },
-    }));
-
   const isBusy = Boolean(runningTaskId) || sending || switchingModel;
 
   return (
@@ -566,84 +531,22 @@ export default function MagnitudeChatPage() {
           height="fill"
           defaultHasDividers
           header={
-            <LayoutHeader padding={3}>
-              <VStack gap={2}>
-                <HStack gap={2} align="center" justify="between">
-                  <HStack gap={2} align="center">
-                    <Icon icon={CpuChipIcon} size="sm" />
-                    <Heading level={4}>Magnitude Chat</Heading>
-                    {modelMenuItems.length > 0 && !isBusy ? (
-                      <DropdownMenu
-                        button={{
-                          label: switchingModel ? 'Loading...' : shortModel(activeModel),
-                          variant: 'ghost',
-                          size: 'sm',
-                        }}
-                        items={modelMenuItems}
-                        menuMaxHeight={260}
-                      />
-                    ) : (
-                      <Badge variant={statusBadgeVariant} label={shortModel(activeModel)} />
-                    )}
-                  </HStack>
-                  <HStack gap={1} align="center">
-                    <Button
-                      label="New chat"
-                      variant="ghost"
-                      size="sm"
-                      icon={<Icon icon={PlusIcon} size="sm" />}
-                      isIconOnly
-                      isDisabled={isBusy}
-                      onClick={handleNewChat}
-                    />
-                    {sessionMenuItems.length > 0 && (
-                      <DropdownMenu
-                        button={{
-                          label: sessionMenuLabel,
-                          variant: 'secondary',
-                          size: 'sm',
-                        }}
-                        items={sessionMenuItems}
-                        menuMaxHeight={280}
-                      />
-                    )}
-                    {selectedConversationId && (
-                      <Button
-                        label="Delete session"
-                        variant="ghost"
-                        size="sm"
-                        icon={<Icon icon={TrashIcon} size="sm" />}
-                        isIconOnly
-                        isDisabled={isBusy}
-                        onClick={() => void handleDeleteSession()}
-                      />
-                    )}
-                    <Button
-                      label="Refresh sessions"
-                      variant="ghost"
-                      size="sm"
-                      icon={<Icon icon={ArrowPathIcon} size="sm" />}
-                      isIconOnly
-                      onClick={() => void refreshSessions(true)}
-                    />
-                  </HStack>
-                </HStack>
-
-                {(metaMode || metaWorkspace) && (
-                  <HStack gap={2} align="center">
-                    {metaMode && <Badge variant="info" label={metaMode} />}
-                    {metaWorkspace && (
-                      <HStack gap={1} align="center">
-                        <Icon icon={FolderIcon} size="sm" />
-                        <Text size="sm" color="secondary">
-                          {metaWorkspace}
-                        </Text>
-                      </HStack>
-                    )}
-                  </HStack>
-                )}
-              </VStack>
-            </LayoutHeader>
+            <ChatHeader
+              magnitudeStatus={magnitudeStatus}
+              activeModel={activeModel}
+              installedModels={installedModels}
+              switchingModel={switchingModel}
+              isBusy={isBusy}
+              sessions={sessions}
+              selectedConversationId={selectedConversationId}
+              metaMode={metaMode}
+              metaWorkspace={metaWorkspace}
+              onSelectModel={handleLoadModel}
+              onSelectSession={loadSession}
+              onNewChat={handleNewChat}
+              onDeleteSession={handleDeleteSession}
+              onRefreshSessions={() => refreshSessions(true)}
+            />
           }
           content={
             <LayoutContent padding={0} isScrollable={false}>
