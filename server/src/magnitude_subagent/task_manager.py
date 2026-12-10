@@ -203,6 +203,8 @@ class TaskManager:
                 "sandbox_active": entry.result.sandbox_active,
                 "elapsed_seconds": entry.result.elapsed_seconds,
             }
+            if entry.result.usage:
+                result["usage"] = entry.result.usage
             if entry.result.child_results:
                 result["child_results"] = entry.result.child_results
             if entry.result.structured_output is not None:
@@ -226,6 +228,8 @@ class TaskManager:
                     elapsed_seconds=entry.result.elapsed_seconds,
                     outcome="partial" if entry.result.text.strip() or entry.result.tool_calls else "failed",
                 )
+                if entry.result.usage:
+                    failure["usage"] = entry.result.usage
                 if entry.result.child_results:
                     failure["child_results"] = entry.result.child_results
                 if entry.result.stop_reason is not None:

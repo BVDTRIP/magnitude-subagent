@@ -102,6 +102,7 @@ class AgentRunResult:
     json_repaired: bool = False
     stop_reason: str | None = None
     child_results: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] | None = None
 
 
 class SessionStore:
@@ -739,6 +740,12 @@ async def run_agent_turn(
                         child.update(text=step.content, status="completed")
                 elif step.is_complete_response:
                     text = step.content
+        usage_metadata = getattr(response, "usage_metadata", None)
+        usage = (
+            usage_metadata.model_dump(exclude_none=True, mode="json")
+            if isinstance(usage_metadata, types.UsageMetadata)
+            else None
+        )
         sdk_stop_reason = getattr(response, "stop_reason", types.StopReason.UNSPECIFIED)
         stop_reason = (
             sdk_stop_reason.value
@@ -779,6 +786,7 @@ async def run_agent_turn(
                 "text": text,
                 "tool_calls": tool_calls_log,
                 "stop_reason": stop_reason,
+                "usage": usage,
                 "child_results": list(child_results.values()),
                 "model": req.model,
                 "mode": req.mode,
@@ -793,6 +801,7 @@ async def run_agent_turn(
         text=text,
         tool_calls=tool_calls_log,
         stop_reason=stop_reason,
+        usage=usage,
         child_results=list(child_results.values()),
         sandbox_active=sandbox_active,
         elapsed_seconds=elapsed,

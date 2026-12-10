@@ -216,7 +216,7 @@ async def test_run_agent_turn_persists_metadata_and_collects_tool_calls(tmp_path
 
 @pytest.mark.asyncio
 async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
-    from google.antigravity.types import StopReason, Thought, ToolCall, ToolResult
+    from google.antigravity.types import StopReason, Thought, ToolCall, ToolResult, UsageMetadata
 
     class FakeTextChunk:
         def __init__(self, text: str):
@@ -224,6 +224,7 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
 
     class FakeChunkResponse:
         stop_reason = StopReason.MAX_TOOL_CALLS_EXCEEDED
+        usage_metadata = UsageMetadata(prompt_token_count=12, candidates_token_count=3)
         @property
         async def chunks(self):
             yield Thought(text="Let me inspect the files first.", step_index=0)
@@ -265,6 +266,7 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
     res = await run_agent_turn(req, store, agent_factory=FakeAgent, on_progress=events.append)
     assert res.text == "All done!"
     assert res.stop_reason == "MAX_TOOL_CALLS_EXCEEDED"
+    assert res.usage == {"prompt_token_count": 12, "candidates_token_count": 3}
     assert res.tool_calls == [
         {"name": "list_directory", "args": {"path": str(tmp_path)}, "status": "error"},
         {"name": "list_directory", "args": {}, "status": "complete"},
