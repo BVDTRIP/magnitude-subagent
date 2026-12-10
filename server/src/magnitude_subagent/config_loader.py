@@ -230,15 +230,23 @@ def _is_self_mcp_server(name: str, spec: dict[str, Any] | None = None) -> bool:
     if name.strip().lower() in SELF_MCP_SERVER_NAMES:
         return True
     if isinstance(spec, dict):
-        cmd = str(spec.get("command") or "").lower()
-        args = " ".join(str(a).lower() for a in (spec.get("args") or []) if isinstance(a, (str, int, float)))
-        if (
-            "magnitude-subagent" in cmd
-            or "magnitude_subagent" in cmd
-            or "magnitude-subagent" in args
-            or "magnitude_subagent" in args
-        ):
-            return True
+        args = spec.get("args")
+        values = [spec.get("command"), *(args if isinstance(args, list) else [])]
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            token = value.lower().replace("\\", "/")
+            path = Path(token)
+            # Direct launchers and Python modules identify the server. An ordinary
+            # script's enclosing checkout, on its own, does not identify it.
+            if path.stem in {"magnitude-subagent", "magnitude_subagent"}:
+                return True
+            if token.startswith("magnitude_subagent.") or ("/" + token).endswith("/magnitude_subagent/main.py"):
+                return True
+            if ("/" not in token or any(marker in token for marker in (";", "'", '"', " && "))) and (
+                "magnitude-subagent" in token or "magnitude_subagent" in token
+            ):
+                return True
     return False
 
 
