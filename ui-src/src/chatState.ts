@@ -273,12 +273,14 @@ export function computeNextPollDelayMs(
   return BASE_POLL_DELAY_MS * 2 ** safeErrors;
 }
 
-export type ChatDelegation = 'off' | 'researcher' | 'reviewer' | 'both';
+export type ChatDelegation = 'off' | 'researcher' | 'planner' | 'reviewer' | 'qa' | 'both';
 
 export const chatDelegationChoices: { value: ChatDelegation; label: string }[] = [
   { value: 'off', label: 'Off' },
   { value: 'researcher', label: 'Researcher' },
+  { value: 'planner', label: 'Planner' },
   { value: 'reviewer', label: 'Reviewer' },
+  { value: 'qa', label: 'QA' },
   { value: 'both', label: 'Researcher + reviewer' },
 ];
 
@@ -299,7 +301,7 @@ export function sessionDelegationLabel(meta: Record<string, unknown> | null): st
   const roles = meta.subagent_roles;
   if (roles == null) return 'Sub-agents: default roles';
   if (!Array.isArray(roles) || !roles.length || roles.some(role =>
-    role !== 'researcher' && role !== 'reviewer' && role !== 'coder')) {
+    !['researcher', 'planner', 'reviewer', 'qa', 'coder'].includes(role))) {
     return 'Sub-agents: invalid session settings';
   }
   return 'Sub-agents: ' + roles.join(', ');

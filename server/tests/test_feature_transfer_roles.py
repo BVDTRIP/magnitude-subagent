@@ -41,6 +41,34 @@ def test_coder_and_reviewer_keep_distinct_permissions(tmp_path):
     assert types.BuiltinTools.RUN_COMMAND not in roles["coder"].enabled_tools
 
 
+@pytest.mark.parametrize("role,expected_instruction", [
+    ("planner", "implementation plan"),
+    ("qa", "acceptance criteria"),
+])
+def test_opt_in_role_uses_specialized_read_only_sdk_config(tmp_path, role, expected_instruction):
+    cfg, _ = build_agent_config(
+        request(tmp_path, enable_subagents=True, subagent_roles=[role, "coder"], allow_shell=True),
+        tmp_path / "sessions",
+    )
+    roles = {child.name: child for child in cfg.subagents}
+    assert set(roles) == {role, "coder"}
+    assert expected_instruction in roles[role].system_instructions
+    assert set(roles[role].capabilities.allowed_subagents) == {role}
+    tools = roles[role].capabilities.enabled_tools
+    assert types.BuiltinTools.VIEW_FILE in tools
+    assert types.BuiltinTools.CREATE_FILE not in tools
+    assert types.BuiltinTools.EDIT_FILE not in tools
+    assert types.BuiltinTools.RUN_COMMAND not in tools
+    assert types.BuiltinTools.RUN_COMMAND in roles["coder"].capabilities.enabled_tools
+
+
+def test_legacy_default_registry_keeps_existing_roles(tmp_path):
+    cfg, _ = build_agent_config(
+        request(tmp_path, enable_subagents=True), tmp_path / "sessions",
+    )
+    assert [child.name for child in cfg.subagents] == ["researcher", "reviewer", "coder"]
+
+
 @pytest.mark.parametrize("mode,enabled,roles", [
     ("readonly", True, ["coder"]), ("chat", True, ["coder"]),
     ("coding", True, ["unknown"]), ("coding", True, []),
@@ -73,7 +101,8 @@ def payload(result):
 
 
 @pytest.mark.asyncio
-async def test_mcp_roles_persist_and_resume_without_widening(tmp_path):
+@pytest.mark.parametrize("role", ["reviewer", "planner", "qa"])
+async def test_mcp_roles_persist_and_resume_without_widening(tmp_path, role):
     store = SessionStore(tmp_path / "sessions")
     observed = []
 
@@ -110,16 +139,16 @@ async def test_mcp_roles_persist_and_resume_without_widening(tmp_path):
                            session_store=store, runner=runner)
     initial = payload(await server.call_tool("magnitude_invoke_subagent", {
         "prompt": "review", "mode": "readonly", "workspace": str(tmp_path),
-        "enable_subagents": True, "subagent_roles": ["reviewer"], "wait_seconds": 5}))
+        "enable_subagents": True, "subagent_roles": [role], "wait_seconds": 5}))
     assert initial["status"] == "completed"
-    assert store.load_metadata("11111111-2222-3333-4444-555555555555")["subagent_roles"] == ["reviewer"]
+    assert store.load_metadata("11111111-2222-3333-4444-555555555555")["subagent_roles"] == [role]
     resumed = payload(await server.call_tool("magnitude_send_message", {
         "conversation_id": "11111111-2222-3333-4444-555555555555", "message": "continue", "wait_seconds": 5}))
     assert resumed["status"] == "completed", resumed
     assert len(observed) == 2
     for cfg in observed:
-        assert cfg.capabilities.allowed_subagents == ["reviewer"]
-        assert [child.name for child in cfg.subagents] == ["reviewer"]
+        assert cfg.capabilities.allowed_subagents == [role]
+        assert [child.name for child in cfg.subagents] == [role]
     corrupted = store.load_metadata("11111111-2222-3333-4444-555555555555")
     corrupted["subagent_roles"] = ["coder"]
     store.save_metadata("11111111-2222-3333-4444-555555555555", corrupted)

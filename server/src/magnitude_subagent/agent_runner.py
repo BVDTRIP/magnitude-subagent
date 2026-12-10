@@ -309,6 +309,7 @@ def _build_child_subagents(
     )
 
     if roles is not None:
+        allowed_names.extend(["planner", "qa"])
         if (
             not isinstance(roles, list)
             or not roles
@@ -360,6 +361,32 @@ def _build_child_subagents(
             ),
         ),
     ]
+
+    for name, description, instructions in (
+        (
+            "planner",
+            "Read-only implementation planner focused on sequencing and verification.",
+            "Create an implementation plan with ordered steps, affected files, dependencies, "
+            "and checks for each step. Identify assumptions and leave all files unchanged.",
+        ),
+        (
+            "qa",
+            "Read-only QA agent focused on acceptance criteria and verification evidence.",
+            "Check the acceptance criteria against the available evidence. Report which checks "
+            "passed, failed, or were not run. Identify missing tests without editing files.",
+        ),
+    ):
+        if name in allowed_names:
+            subagents.append(types.SubagentConfig(
+                name=name,
+                description=description,
+                system_instructions=instructions,
+                capabilities=types.SubagentCapabilities(
+                    agent_behavior=child_behavior,
+                    enabled_tools=list(ro_tools),
+                    allowed_subagents=list(ro_nested_allowed) if ro_nested_allowed is not None else None,
+                ),
+            ))
 
     if include_coder:
         coder_tools: list[types.BuiltinTools] = [

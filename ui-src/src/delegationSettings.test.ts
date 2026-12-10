@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { newChatDelegationArgs, sessionDelegationLabel, type ChatDelegation } from './chatState';
+import { chatDelegationChoices, newChatDelegationArgs, sessionDelegationLabel, type ChatDelegation } from './chatState';
 
 describe('new chat delegation settings', () => {
   it.each([
@@ -16,5 +16,13 @@ describe('new chat delegation settings', () => {
     expect(sessionDelegationLabel({ enable_subagents: true, mode: 'coding' })).toBe('Sub-agents: default roles');
     expect(sessionDelegationLabel({ enable_subagents: false })).toBe('Sub-agents: off');
     expect(sessionDelegationLabel(null)).toBe('Sub-agents: session settings');
+  });
+
+  it.each(['planner', 'qa'] as const)('offers %s and round-trips the chosen role', role => {
+    const choice = chatDelegationChoices.find(choice => choice.value === role);
+    expect(choice).toBeDefined();
+    const args = newChatDelegationArgs(choice!.value);
+    expect(args).toEqual({ enable_subagents: true, subagent_roles: [role] });
+    expect(sessionDelegationLabel(args)).toBe('Sub-agents: ' + role);
   });
 });
