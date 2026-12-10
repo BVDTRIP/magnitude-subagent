@@ -32,6 +32,7 @@ import { LiveRunBanner } from './components/LiveRunBanner';
 import {
   isTerminalCancellationResult,
   classifyToolPayloadOutcome,
+  createPartialTurn,
   computeNextPollDelayMs,
   deriveComposerStatus,
   extractResultPayload,
@@ -345,6 +346,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
       if (outcome === 'error') {
         const failedPrompt = pendingPromptRef.current;
         const mayUpdateSelection = runSelectionRef.current();
+        const hasPartialResult = data.status === 'failed' && data.outcome === 'partial';
+        const partialConversationId = typeof data.conversation_id === 'string' ? data.conversation_id : null;
         finishRun();
         updatePendingPrompt(null);
         if (data.status === 'cancelled') {
@@ -355,6 +358,15 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         }
         if (failedPrompt) {
           setDraft((prev) => restoreDraftOnFailure(prev, failedPrompt));
+        }
+        if (hasPartialResult && mayUpdateSelection) {
+          if (partialConversationId) {
+            isNewChatDraftRef.current = false;
+            selectionGate.invalidate();
+            updateSelection(partialConversationId);
+          }
+          setTranscript((prev) => mergeCompletedTurn(prev, createPartialTurn(failedPrompt, data)));
+          if (partialConversationId) await refreshSessions(true, false);
         }
         if (mayUpdateSelection && data.error === 'model_mismatch' && data.expected_model && selectedIdRef.current && failedPrompt) {
           setMismatchRetry({

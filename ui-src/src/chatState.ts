@@ -193,6 +193,36 @@ export function mergeCompletedTurn(prev: Turn[], turn: Turn): Turn[] {
   return [...prev, turn];
 }
 
+export function createPartialTurn(prompt: string | null | undefined, payload: Record<string, unknown>): Turn {
+  const toolCalls: NonNullable<Turn['tool_calls']> = Array.isArray(payload.tool_calls)
+    ? payload.tool_calls
+        .filter(
+          (call): call is Record<string, unknown> =>
+            call !== null && typeof call === 'object' && !Array.isArray(call) && typeof call.name === 'string',
+        )
+        .map((call) => ({
+          name: call.name as string,
+          args:
+            call.args !== null && typeof call.args === 'object' && !Array.isArray(call.args)
+              ? (call.args as Record<string, unknown>)
+              : undefined,
+          status:
+            call.status === 'complete' || call.status === 'running' || call.status === 'error'
+              ? call.status
+              : 'error' as const,
+        }))
+    : [];
+
+  return {
+    prompt: prompt || '(delegated prompt)',
+    text: typeof payload.text === 'string' ? payload.text : '',
+    tool_calls: toolCalls,
+    model: typeof payload.model === 'string' ? payload.model : undefined,
+    sandbox_active: typeof payload.sandbox_active === 'boolean' ? payload.sandbox_active : undefined,
+    elapsed_seconds: typeof payload.elapsed_seconds === 'number' ? payload.elapsed_seconds : undefined,
+  };
+}
+
 export function classifyToolPayloadOutcome(
   data: Record<string, any> | null,
 ): ToolPayloadOutcome {

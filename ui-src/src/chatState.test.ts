@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   isTerminalCancellationResult,
   classifyToolPayloadOutcome,
+  createPartialTurn,
   computeNextPollDelayMs,
   deriveComposerStatus,
   extractResultPayload,
@@ -125,6 +126,44 @@ describe('classifyToolPayloadOutcome', () => {
     expect(classifyToolPayloadOutcome(null)).toBe('unknown');
     expect(classifyToolPayloadOutcome({})).toBe('unknown');
     expect(classifyToolPayloadOutcome({ status: 'queued' })).toBe('unknown');
+  });
+});
+
+describe('createPartialTurn', () => {
+  it('keeps partial text and valid tool calls, marking unspecified calls as errors', () => {
+    expect(
+      createPartialTurn('Summarize the files', {
+        text: 'I found two files before the task failed.',
+        model: 'local-model',
+        tool_calls: [
+          { name: 'view_file', args: { path: 'README.md' } },
+          { name: 'search', status: 'complete', args: { query: 'docs' } },
+          { name: 7, args: {} },
+          null,
+        ],
+      }),
+    ).toEqual({
+      prompt: 'Summarize the files',
+      text: 'I found two files before the task failed.',
+      model: 'local-model',
+      sandbox_active: undefined,
+      elapsed_seconds: undefined,
+      tool_calls: [
+        { name: 'view_file', args: { path: 'README.md' }, status: 'error' },
+        { name: 'search', args: { query: 'docs' }, status: 'complete' },
+      ],
+    });
+  });
+
+  it('uses safe defaults for malformed partial payload fields', () => {
+    expect(createPartialTurn(null, { text: { html: '<script>' }, tool_calls: 'invalid' })).toEqual({
+      prompt: '(delegated prompt)',
+      text: '',
+      tool_calls: [],
+      model: undefined,
+      sandbox_active: undefined,
+      elapsed_seconds: undefined,
+    });
   });
 });
 
