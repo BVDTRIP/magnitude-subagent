@@ -46,7 +46,7 @@ For the one supported local inference case (`simple_python_0` only), run:
 ~~~
 
 This sends an OpenAI-compatible chat-completions request to
-`http://127.0.0.1:1234/v1/chat/completions` using the exact model ID
+`http://127.0.0.1:10100/inference/v1/chat/completions` using the exact model ID
 `hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf` and
 `auto_load: false`. `--endpoint` may select another HTTP loopback host and
 port at `/v1/chat/completions`. The request advertises only the fixed

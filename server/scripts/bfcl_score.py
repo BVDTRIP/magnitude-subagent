@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 PIN = "2026.3.23"
 CATEGORY = "simple_python"
@@ -28,7 +28,7 @@ MAX_BYTES = 16_384
 MAX_EXPRESSION_CHARS = 2048
 TIMEOUT_SECONDS = 120
 PINNED_LOCAL_MODEL = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
-DEFAULT_ENDPOINT = "http://127.0.0.1:1234/v1/chat/completions"
+DEFAULT_ENDPOINT = "http://127.0.0.1:10100/inference/v1/chat/completions"
 INFERENCE_TIMEOUT_SECONDS = 60
 MAX_RESPONSE_BYTES = 1_048_576
 FIXTURE_PROMPT = "For this benchmark fixture, calculate the triangle area for base 10 and height 5. Return the required function call."
@@ -45,15 +45,21 @@ def _validate_local_endpoint(endpoint: str) -> str:
     except ValueError as exc:
         raise ValueError("Endpoint must be a loopback HTTP chat-completions URL") from exc
     if (parsed.scheme != "http" or not loopback or parsed.username or parsed.password
-            or parsed.path != "/v1/chat/completions" or parsed.query or parsed.fragment
+            or parsed.path not in {"/inference/v1/chat/completions", "/v1/chat/completions"} or parsed.query or parsed.fragment
             or (port is not None and not 1 <= port <= 65535)):
         raise ValueError("Endpoint must be a loopback HTTP chat-completions URL")
     return endpoint
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _local_http_transport(endpoint: str, body: bytes, timeout: int) -> bytes:
     request = Request(endpoint, data=body, headers={"Content-Type": "application/json"}, method="POST")
-    with urlopen(request, timeout=timeout) as response:
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    with opener.open(request, timeout=timeout) as response:
         raw = response.read(MAX_RESPONSE_BYTES + 1)
     if len(raw) > MAX_RESPONSE_BYTES:
         raise ValueError("Local inference response exceeds size limit")

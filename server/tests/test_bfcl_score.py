@@ -175,3 +175,8 @@ def test_upstream_uses_fresh_stage_and_sanitized_config(tmp_path, monkeypatch):
     assert result["fixture_count"] == 1
     assert result["correct_count"] == 0
     assert result["accuracy"] == 0.0
+
+
+def test_magnitude_endpoint_is_supported_for_the_pinned_fixture():
+    endpoint = "http://127.0.0.1:10100/inference/v1/chat/completions"
+    assert score._validate_local_endpoint(endpoint) == endpoint
