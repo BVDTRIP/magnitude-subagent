@@ -686,10 +686,12 @@ def test_native_tools_are_explicitly_enabled_for_workspace_agents(tmp_path, mode
 
 
 @pytest.mark.asyncio
-async def test_delegation_separates_parent_final_from_child_text(tmp_path):
+@pytest.mark.parametrize("large_child", [False, True])
+async def test_delegation_separates_parent_final_from_child_text(tmp_path, large_child):
     from types import SimpleNamespace
     from google.antigravity.types import Step, StepStatus, StepType, Text
 
+    child_text = "child verified value" + ("x" * 20_000 if large_child else "")
     history = [
         Step(trajectory_id="parent", type=StepType.TEXT_RESPONSE, status=StepStatus.DONE,
              content="previous turn", is_complete_response=True),
@@ -701,7 +703,7 @@ async def test_delegation_separates_parent_final_from_child_text(tmp_path):
             history.extend([
                 Step(trajectory_id="child", parent_trajectory_id="parent",
                      type=StepType.TEXT_RESPONSE, status=StepStatus.DONE,
-                     content="child verified value", is_complete_response=True),
+                     content=child_text, is_complete_response=True),
                 Step(trajectory_id="parent", type=StepType.TEXT_RESPONSE, status=StepStatus.DONE,
                      content="parent final", is_complete_response=True),
             ])
@@ -734,6 +736,7 @@ async def test_delegation_separates_parent_final_from_child_text(tmp_path):
     assert result.text == "parent final"
     assert result.child_results == [{
         "trajectory_id": "child", "parent_trajectory_id": "parent",
-        "text": "child verified value", "status": "completed",
+        "text": child_text[:16_384], "status": "completed",
+        **({"text_truncated": True} if large_child else {}),
     }]
     assert store.load_transcript("parent")[-1]["child_results"] == result.child_results

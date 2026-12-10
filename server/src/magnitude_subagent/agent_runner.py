@@ -26,6 +26,7 @@ AgentMode = Literal["coding", "readonly", "chat"]
 AgentProfile = Literal["lightweight", "full"]
 OutputMode = Literal["text", "json_summary"]
 
+MAX_CAPTURED_CHILD_TEXT_CHARS = 16_384
 DEFAULT_SESSIONS_DIR = Path.home() / ".gemini" / "antigravity" / "magnitude-subagent" / "sessions"
 
 _DESTRUCTIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -742,7 +743,11 @@ async def run_agent_turn(
                         "status": "incomplete",
                     })
                     if step.is_complete_response and step.content.strip():
-                        child.update(text=step.content, status="completed")
+                        child.update(text=step.content[:MAX_CAPTURED_CHILD_TEXT_CHARS], status="completed")
+                        if len(step.content) > MAX_CAPTURED_CHILD_TEXT_CHARS:
+                            child["text_truncated"] = True
+                        else:
+                            child.pop("text_truncated", None)
                 elif step.is_complete_response:
                     text = step.content
         usage_metadata = getattr(response, "usage_metadata", None)
