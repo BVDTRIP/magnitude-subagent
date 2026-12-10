@@ -11,6 +11,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
+
 from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult
 from magnitude_subagent.structured_output import InvalidStructuredOutput
 
@@ -286,6 +288,10 @@ class TaskManager:
                         return await runner(req, on_progress=_on_progress)  # type: ignore[call-arg]
                     return await runner(req)
                 except InvalidStructuredOutput:
+                    raise
+                except (TimeoutError, httpx.TimeoutException):
+                    if req.output_mode == "json_summary":
+                        raise RuntimeError("structured_turn_failed: structured chat deadline exceeded") from None
                     raise
                 except Exception:
                     if req.output_mode == "json_summary":

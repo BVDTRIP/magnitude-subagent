@@ -750,6 +750,8 @@ async def test_json_summary_transport_bounds(tmp_path, respx_mock, case):
             assert result["status"] == "failed"
             code = "invalid_structured_output" if case == "oversized" else "structured_turn_failed"
             assert code in result["error"]
+            if case == "timeout":
+                assert "deadline exceeded" in result["error"]
         if case != "redirect":
             assert started.is_set() and closed.is_set()
         assert len(respx_mock.calls) == 1

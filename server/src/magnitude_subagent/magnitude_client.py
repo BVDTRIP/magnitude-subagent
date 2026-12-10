@@ -83,13 +83,14 @@ class MagnitudeClient:
         self,
         base_url: str | None = None,
         api_key: str | None = None,
-        timeout: float = 10.0,
+        timeout: float | None = None,
         cli_cache_ttl: float = 10.0,
     ) -> None:
         raw_url = base_url or os.environ.get("MAGNITUDE_BASE_URL") or DEFAULT_BASE_URL
         self.base_url = _validate_base_url(raw_url)
         self.api_key = api_key if api_key is not None else os.environ.get("MAGNITUDE_API_KEY")
-        self.timeout = timeout
+        self.timeout = 10.0 if timeout is None else timeout
+        self.structured_timeout = 30.0 if timeout is None else timeout
         self.cli_cache_ttl = max(0.0, float(cli_cache_ttl))
         self._cli_cache: tuple[float, list[MagnitudeModelInfo]] | None = None
 
@@ -137,8 +138,8 @@ class MagnitudeClient:
         }
         body = bytearray()
         headers = {**self._headers(), "Accept-Encoding": "identity"}
-        async with asyncio.timeout(self.timeout), httpx.AsyncClient(
-            timeout=self.timeout, headers=headers, follow_redirects=False,
+        async with asyncio.timeout(self.structured_timeout), httpx.AsyncClient(
+            timeout=self.structured_timeout, headers=headers, follow_redirects=False,
         ) as client:
             async with client.stream("POST", f"{base_url}/chat/completions", json=request) as response:
                 response.raise_for_status()
