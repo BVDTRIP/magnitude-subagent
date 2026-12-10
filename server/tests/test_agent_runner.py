@@ -216,17 +216,21 @@ async def test_run_agent_turn_persists_metadata_and_collects_tool_calls(tmp_path
 
 @pytest.mark.asyncio
 async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
-    from google.antigravity.types import Thought, ToolCall
+    from google.antigravity.types import StopReason, Thought, ToolCall, ToolResult
 
     class FakeTextChunk:
         def __init__(self, text: str):
             self.text = text
 
     class FakeChunkResponse:
+        stop_reason = StopReason.MAX_TOOL_CALLS_EXCEEDED
         @property
         async def chunks(self):
             yield Thought(text="Let me inspect the files first.", step_index=0)
             yield ToolCall(id="tc1", name="list_directory", args={"path": str(tmp_path)}, step_index=1)
+            yield ToolCall(id="tc2", name="list_directory", args={})
+            yield ToolResult(id="tc1", name="list_directory", error="internal path")
+            yield ToolResult(id="tc2", name="list_directory", result={"files": []})
             yield FakeTextChunk("All done!")
 
         async def text(self) -> str:
@@ -256,7 +260,11 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
     )
     res = await run_agent_turn(req, store, agent_factory=FakeAgent, on_progress=events.append)
     assert res.text == "All done!"
-    assert res.tool_calls == [{"name": "list_directory", "args": {"path": str(tmp_path)}}]
+    assert res.stop_reason == "MAX_TOOL_CALLS_EXCEEDED"
+    assert res.tool_calls == [
+        {"name": "list_directory", "args": {"path": str(tmp_path)}, "status": "error"},
+        {"name": "list_directory", "args": {}, "status": "ok"},
+    ]
     phases = [e["phase"] for e in events]
     assert "thinking" in phases
     assert "tool_call" in phases

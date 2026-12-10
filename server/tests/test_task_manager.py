@@ -329,3 +329,42 @@ async def test_explicit_exclusive_task_stays_exclusive_after_task_start():
     finally:
         await manager.shutdown_all()
     assert manager.has_active_tasks() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_calls", [[], [{"name": "view_file", "status": "ok"}]])
+async def test_blank_final_answer_is_failed_and_retains_turn_evidence(tool_calls):
+    tm = TaskManager(max_concurrent=1)
+
+    async def incomplete_runner(req: AgentRunRequest) -> AgentRunResult:
+        return AgentRunResult(
+            conversation_id="c1", model=req.model, text="   ",
+            tool_calls=tool_calls, elapsed_seconds=0.1,
+        )
+
+    result = await tm.start_task(_dummy_req(), incomplete_runner)
+    assert result["status"] == "failed"
+    assert result["error"] == "empty_final_response"
+    assert result["conversation_id"] == "c1"
+    assert result["tool_calls"] == tool_calls
+    assert result["outcome"] == ("partial" if tool_calls else "failed")
+    assert await tm.get_status(result["task_id"]) == result
+    assert tm.is_busy() is None
+
+
+@pytest.mark.asyncio
+async def test_budget_stop_reports_partial_output_even_with_nonblank_text():
+    tm = TaskManager(max_concurrent=1)
+
+    async def limited_runner(req: AgentRunRequest) -> AgentRunResult:
+        return AgentRunResult(
+            conversation_id="c1", model=req.model, text="interrupted draft",
+            stop_reason="MAX_MODEL_CALLS_EXCEEDED",
+        )
+
+    result = await tm.start_task(_dummy_req(), limited_runner)
+    assert result["status"] == "failed"
+    assert result["error"] == "budget_exhausted"
+    assert result["outcome"] == "partial"
+    assert result["stop_reason"] == "MAX_MODEL_CALLS_EXCEEDED"
+    assert result["text"] == "interrupted draft"

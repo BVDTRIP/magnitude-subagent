@@ -179,8 +179,15 @@ class TaskManager:
                 entry.status = "failed"
                 entry.error = f"{type(exc).__name__}: {exc}"
             else:
-                entry.status = "completed"
                 entry.result = t.result()
+                if entry.result.stop_reason is not None:
+                    entry.status = "failed"
+                    entry.error = "budget_exhausted"
+                elif entry.result.text.strip() or entry.result.structured_output is not None:
+                    entry.status = "completed"
+                else:
+                    entry.status = "failed"
+                    entry.error = "empty_final_response"
 
     def _format_entry(self, entry: _ManagedTask) -> dict[str, Any]:
         self._sync_done_state(entry)
@@ -201,13 +208,25 @@ class TaskManager:
                 result["json_repaired"] = entry.result.json_repaired
             return result
         if entry.status == "failed":
-            return {
+            failure = {
                 "status": "failed",
                 "task_id": entry.task_id,
                 "model": entry.model,
                 "error": entry.error or "Unknown error",
                 "elapsed_seconds": elapsed,
             }
+            if entry.result is not None:
+                failure.update(
+                    conversation_id=entry.result.conversation_id,
+                    text=entry.result.text,
+                    tool_calls=entry.result.tool_calls,
+                    sandbox_active=entry.result.sandbox_active,
+                    elapsed_seconds=entry.result.elapsed_seconds,
+                    outcome="partial" if entry.result.text.strip() or entry.result.tool_calls else "failed",
+                )
+                if entry.result.stop_reason is not None:
+                    failure["stop_reason"] = entry.result.stop_reason
+            return failure
         if entry.status == "cancelled":
             return {
                 "status": "cancelled",

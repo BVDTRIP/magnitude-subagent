@@ -97,6 +97,7 @@ class AgentRunResult:
     elapsed_seconds: float = 0.0
     structured_output: dict[str, str] | None = None
     json_repaired: bool = False
+    stop_reason: str | None = None
 
 
 class SessionStore:
@@ -589,6 +590,7 @@ async def run_agent_turn(
     config, sandbox_requested = build_agent_config(req, session_store.save_dir)
 
     tool_calls_log: list[dict[str, Any]] = []
+    pending_calls: dict[str, dict[str, Any]] = {}
     thought_buf = ""
     text_buf = ""
     thought_chars = 0
@@ -600,7 +602,7 @@ async def run_agent_turn(
         on_progress(
             {
                 "phase": phase,
-                "tool_calls": list(tool_calls_log),
+                "tool_calls": [dict(call) for call in tool_calls_log],
                 "thought_chars": thought_chars,
                 "thought_preview": thought_buf[-240:],
                 "text_chars": text_chars,
@@ -624,17 +626,15 @@ async def run_agent_turn(
                     thought_buf = (thought_buf + delta)[-600:]
                     _emit("thinking")
                 elif isinstance(chunk, types.ToolCall):
-                    tool_calls_log.append(
-                        {
-                            "name": getattr(chunk, "name", str(chunk)),
-                            "args": getattr(chunk, "args", {}),
-                        }
-                    )
+                    call = {"name": chunk.name, "args": chunk.args}
+                    tool_calls_log.append(call)
+                    if chunk.id is not None:
+                        pending_calls[chunk.id] = call
                     _emit("tool_call")
                 elif isinstance(chunk, types.ToolResult):
-                    has_err = bool(getattr(chunk, "error", None) or getattr(chunk, "exception", None))
-                    if has_err and tool_calls_log:
-                        tool_calls_log[-1]["status"] = "error"
+                    call = pending_calls.pop(chunk.id, None) if chunk.id else None
+                    if call is not None:
+                        call["status"] = "error" if chunk.error is not None or chunk.exception is not None else "ok"
                     _emit("tool_result")
                 else:
                     delta = getattr(chunk, "text", None)
@@ -653,6 +653,13 @@ async def run_agent_turn(
                 _emit("tool_call")
         _emit("finalizing")
         text = await response.text()
+        sdk_stop_reason = getattr(response, "stop_reason", types.StopReason.UNSPECIFIED)
+        stop_reason = (
+            sdk_stop_reason.value
+            if isinstance(sdk_stop_reason, types.StopReason)
+            and sdk_stop_reason != types.StopReason.UNSPECIFIED
+            else None
+        )
         conv_id = str(getattr(agent, "conversation_id", None) or req.conversation_id or "")
 
     elapsed = round(time.monotonic() - started, 3)
@@ -683,6 +690,7 @@ async def run_agent_turn(
                 "prompt": req.prompt,
                 "text": text,
                 "tool_calls": tool_calls_log,
+                "stop_reason": stop_reason,
                 "model": req.model,
                 "mode": req.mode,
                 "sandbox_active": sandbox_active,
@@ -695,6 +703,7 @@ async def run_agent_turn(
         model=req.model,
         text=text,
         tool_calls=tool_calls_log,
+        stop_reason=stop_reason,
         sandbox_active=sandbox_active,
         elapsed_seconds=elapsed,
     )
