@@ -186,7 +186,20 @@ Control nesting depth with `max_subagent_depth` (`1..3`, default `2`). Depth `1`
 | `magnitude_send_message` | Resumes a persisted conversation by `conversation_id` (checks `model_mismatch`) |
 | `magnitude_task_status` | Polls a running task with live `progress` (`phase`, `tool_calls`, `thought_preview`, `last_activity_seconds_ago`) |
 | `magnitude_cancel_task` | Cancels an in-flight subagent task cleanly |
+| `magnitude_ast_preview` | Searches inline Python source and optionally previews a literal replacement in memory |
 | `magnitude_open_chat` | Opens the interactive **Magnitude Chat** MCP App UI (or returns structured transcript JSON in non-UI hosts) |
+
+### Inline Python AST search and preview
+
+`magnitude_ast_preview` accepts `source` (inline Python text) and `pattern` (an ast-grep Python pattern). Omit `replacement` for search only; supply a string for an in-memory preview. Replacement is literal: `$NAME` is not expanded, and an empty replacement deletes each matched span in the preview only. Match positions are zero-based, half-open Unicode code-point offsets into the original source. Parsing is tolerant: incomplete or malformed Python may still produce matches, and some malformed patterns are accepted by ast-grep. A preview is text, not a syntax-validation or execution check.
+
+This tool does not open paths, traverse a workspace, run Python or a model, or write/apply changes. Limits: 8 KiB for source, 64 KiB for preview, 1 KiB for the pattern, 4 KiB for replacement (all UTF-8 bytes), and 100 matches. Oversized requests or results, rejected patterns, and overlapping preview edits return errors instead of partial output. Parsing runs synchronously in the MCP server process; these are size limits, not a runtime deadline or a sandbox.
+
+### Opt-in JSON summaries
+
+Call `magnitude_invoke_subagent` with `mode: "chat"` and `output_mode: "json_summary"` for a one-shot text completion without workspace, skills, MCP, shell, web, or child subagents. It sends a text-only request to the configured Magnitude inference endpoint instead of starting the SDK harness. A completed call or `magnitude_task_status` returns the original `text`, a separate `structured_output` of the form `{"summary": "…"}`, and `json_repaired`. It has no saved transcript or resumable conversation (`conversation_id` is empty). Default text mode and `magnitude_send_message` are unchanged.
+
+The summary must be a nonblank string of at most 1,000 characters with no extra keys. Only one trailing comma before the root object's closing brace can be repaired, and only for model text of at most 4,096 characters. The HTTP response body is capped at 64 KiB. Tool calls, incomplete output, and invalid JSON are rejected without exposing raw output in errors. Transport failures return `structured_turn_failed`. This mode rejects endpoints with URL userinfo, queries, or fragments and is unavailable when an applicable environment/system proxy is configured, even if `NO_PROXY` is set.
 
 The Magnitude CLI confirms that a model is Ready. If the CLI catalog is unavailable,
 `magnitude_status` reports `model_readiness: "unknown"` and shows HTTP catalog entries
@@ -225,3 +238,24 @@ uv --directory server run python scripts/smoke_mcp_e2e.py --live
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+
+### RTK OSS output filtering
+
+magnitude_rtk_filter runs the bundled official RTK v1.3.0 binary on supplied UTF-8 text with the fixed git-status filter. It does not execute or re-run commands, and it cannot recover raw output from the Antigravity SDK; automatic shell-output reduction is not enabled. The packaged binary is the verified Windows x64 artifact; other platforms return unavailable until their upstream artifacts and licenses are packaged and verified.
+
+### Guidance JSON grammar validation
+
+magnitude_validate_json_summary uses the official Guidance JSON-schema grammar matcher to validate inline summary text. This is post-generation validation only; it does not provide constrained decoding or establish backend grammar support.
+
+### Optional typed documentation planner
+
+Install the optional planner extra (`uv --directory server sync --locked --extra planner`) and call magnitude_plan_documentation to receive a Pydantic-AI validated documentation outline from an already Ready local Magnitude model. It has no tools and does not apply edits.
+
+### BFCL offline fixture scorer
+
+See [the isolated upstream evaluator](docs/bfcl-upstream-offline.md). It scores two fixed Python fixture IDs without model inference; it is not a full leaderboard benchmark.
+
+### Integration inventory and offline probes
+
+The Magnitude Chat Integrations panel reports artifact presence, unavailable components, offline-only probes, and blocked capabilities. It is read-only and does not claim live model health. See [integration scope and probes](docs/oss-integration-status.md).

@@ -307,3 +307,25 @@ async def test_initial_and_poll_cancellation_leave_registered_task_running():
     finally:
         release.set()
         await tm.shutdown_all()
+
+
+async def test_explicit_exclusive_task_stays_exclusive_after_task_start():
+    import asyncio
+    from magnitude_subagent.agent_runner import AgentRunRequest
+    from magnitude_subagent.task_manager import TaskManager
+    manager = TaskManager(max_concurrent=3)
+    token, conflict = await manager.try_reserve("sidecar", exclusive=True)
+    assert token and conflict is None
+
+    async def runner(request):
+        await asyncio.Event().wait()
+
+    req = AgentRunRequest(prompt="fixture", model="fixture", base_url="http://127.0.0.1:10100/v1")
+    try:
+        started = await manager.start_task(req, runner, wait_seconds=0, reservation_token=token, exclusive_task=True)
+        assert started["status"] == "running"
+        second, conflict = await manager.try_reserve("another")
+        assert second is None and conflict["active_task_id"] == started["task_id"]
+    finally:
+        await manager.shutdown_all()
+    assert manager.has_active_tasks() is None

@@ -26,6 +26,13 @@ LIVE_TURN_TIMEOUT = 90
 # Wire expectations are intentionally independent of the server implementation.
 TOOL_META = {
     "magnitude_status": {},
+    "magnitude_ast_preview": {},
+    "magnitude_rtk_filter": {},
+    "magnitude_validate_json_summary": {},
+    "magnitude_plan_documentation": {},
+    "magnitude_pal_chat": {},
+    "magnitude_deepagents_plan": {},
+    "magnitude_mcp_agent_review": {},
     "magnitude_load_model": {},
     "magnitude_invoke_subagent": {"ui": {"resourceUri": APP_URI}},
     "magnitude_send_message": {"ui": {"resourceUri": APP_URI}},
@@ -40,6 +47,7 @@ TOOL_META = {
             ],
         },
     },
+    "magnitude_ui_integrations": {"ui": {"visibility": ["app"]}},
     "magnitude_ui_list_sessions": {"ui": {"visibility": ["app"]}},
     "magnitude_ui_get_session": {"ui": {"visibility": ["app"]}},
     "magnitude_ui_delete_session": {"ui": {"visibility": ["app"]}},
@@ -62,6 +70,9 @@ def production_parameters(home: Path, cwd: Path) -> StdioServerParameters:
             "HOME": str(home),
             "USERPROFILE": str(home),
             "MAGNITUDE_MAX_CONCURRENT_TASKS": "1",
+            "MAGNITUDE_PAL_ROOT": "",
+            "MAGNITUDE_DEEPAGENTS_ROOT": "",
+            "MAGNITUDE_MCP_AGENT_ROOT": "",
         },
     )
 

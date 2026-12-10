@@ -23,6 +23,33 @@ async def test_production_stdio_contract(tmp_path):
     home.mkdir()
     async with smoke.connect(smoke.production_parameters(home, tmp_path)) as session:
         await smoke.check_contract(session)
+        invalid = await smoke.call_tool(session, "magnitude_ast_preview", {
+            "source": "x", "pattern": "x\ny",
+        })
+        assert invalid["error"] == "invalid_pattern"
+        oversized = await smoke.call_tool(session, "magnitude_ast_preview", {
+            "source": "x" * 8193, "pattern": "x",
+        })
+        assert oversized["error"] == "limit_exceeded"
+        result = await smoke.call_tool(session, "magnitude_ast_preview", {
+            "source": "f(1) # keep\n", "pattern": "f($VALUE)", "replacement": "g(1)",
+        })
+        assert result == {"status": "ok", "matches": [{"start": 0, "end": 4}], "preview": "g(1) # keep\n"}
+
+        valid = await smoke.call_tool(session, "magnitude_validate_json_summary", {"candidate": '{"summary":"ready"}'})
+        assert valid == {"status": "ok", "valid": True}
+        invalid = await smoke.call_tool(session, "magnitude_validate_json_summary", {"candidate": '{"summary":"ready"}{}'})
+        assert invalid == {"status": "ok", "valid": False}
+        invalid = await smoke.call_tool(session, "magnitude_rtk_filter", {"output": "On branch main", "filter_name": "unknown"})
+        assert invalid["error"] == "invalid_filter"
+        invalid = await smoke.call_tool(session, "magnitude_plan_documentation", {"brief": ""})
+        assert invalid["error"] == "invalid_request"
+        inventory = await smoke.call_tool(session, "magnitude_ui_integrations", {})
+        assert inventory["status"] == "ok"
+        assert inventory["live_health_checked"] is False
+        assert len(inventory["integrations"]) == 10
+        assert {item["id"] for item in inventory["integrations"] if item["state"] == "offline_only"} == {"bfcl"}
+        assert all(item["state"] == "unavailable" for item in inventory["integrations"] if item["id"] in {"pal", "deepagents", "mcp-agent"})
 
 
 @pytest.mark.asyncio

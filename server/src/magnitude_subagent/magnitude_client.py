@@ -8,8 +8,11 @@ import os
 import time
 from typing import Any, TypedDict
 from urllib.parse import urlparse
+from urllib.request import getproxies
 
 import httpx
+
+from magnitude_subagent.structured_output import InvalidStructuredOutput, strict_json_loads
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:10100/inference/v1"
@@ -102,6 +105,66 @@ class MagnitudeClient:
         if self.api_key:
             return {"Authorization": f"Bearer {self.api_key}"}
         return {}
+
+    def validate_text_endpoint(self) -> str:
+        """Fail closed before sending credentials or prompts to a proxied endpoint."""
+        try:
+            base_url = _validate_base_url(self.base_url)
+            endpoint = httpx.URL(base_url)
+            parsed = urlparse(base_url)
+            if (
+                parsed.username is not None or parsed.password is not None or "?" in base_url or "#" in base_url
+                or endpoint.scheme != parsed.scheme or endpoint.host.lower() != parsed.hostname
+                or endpoint.port != (parsed.port if parsed.port != {"http": 80, "https": 443}[parsed.scheme] else None)
+            ):
+                raise ValueError()
+        except (ValueError, MagnitudeError, httpx.InvalidURL):
+            raise MagnitudeError("invalid_structured_base_url", "Invalid structured chat endpoint.") from None
+        proxies = getproxies()
+        if proxies.get(endpoint.scheme) or proxies.get("all"):
+            raise MagnitudeError("structured_proxy_blocked", "Structured chat is unavailable with an applicable proxy configured.")
+        return base_url
+
+    async def complete_text(self, model: str, prompt: str, instruction: str) -> str:
+        """One bounded text-only completion; no SDK, tool definitions, or dispatch."""
+        base_url = self.validate_text_endpoint()
+        request = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": prompt},
+            ],
+            "stream": False,
+        }
+        body = bytearray()
+        headers = {**self._headers(), "Accept-Encoding": "identity"}
+        async with asyncio.timeout(self.timeout), httpx.AsyncClient(
+            timeout=self.timeout, headers=headers, follow_redirects=False,
+        ) as client:
+            async with client.stream("POST", f"{base_url}/chat/completions", json=request) as response:
+                response.raise_for_status()
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise InvalidStructuredOutput()
+                async for chunk in response.aiter_bytes(chunk_size=8192):
+                    if len(body) + len(chunk) > 64 * 1024:
+                        raise InvalidStructuredOutput()
+                    body.extend(chunk)
+
+        try:
+            payload = strict_json_loads(body)
+            if not isinstance(payload["choices"], list):
+                raise InvalidStructuredOutput()
+            choice, = payload["choices"]
+            message = choice["message"]
+            if (
+                choice["finish_reason"] != "stop" or message["role"] != "assistant"
+                or message.get("tool_calls") not in (None, []) or message.get("function_call") is not None
+                or message.get("refusal") or not isinstance(message["content"], str)
+            ):
+                raise InvalidStructuredOutput()
+            return message["content"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise InvalidStructuredOutput() from None
 
     async def _get_http_models(self) -> list[str]:
         """Query Magnitude HTTP `/models` (confirms reachability and lists servable IDs)."""

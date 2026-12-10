@@ -33,10 +33,10 @@ jobs:
           enable-cache: true
 
       - name: Sync server dependencies
-        run: uv --directory server sync --dev
+        run: uv --directory server sync --locked --dev --extra planner
 
       - name: Run unit test suite (warnings as errors)
-        run: uv --directory server run pytest -v -W error
+        run: uv --directory server run --locked --extra planner pytest -v -W error
 
       - name: Verify CLI doctor (offline)
         run: uv --directory server run --no-sync magnitude-subagent doctor --offline --json
@@ -51,10 +51,15 @@ jobs:
 
       - name: Fail on hardcoded personal paths, tokens, or private keys
         run: |
-          if git grep -n -E 'C:\\Users\\|/Users/[A-Za-z0-9_.-]+/|/home/[A-Za-z0-9_.-]+/|gho_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY' -- ':!server/tests/*' ':!server/uv.lock' ':!ui-src/package-lock.json' ':!.github/workflows/ci.yml'; then
+          if git grep -n -E 'C:\\Users\\|/Users/[A-Za-z0-9_.-]+/|/home/[A-Za-z0-9_.-]+/|gho_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC|PGP) PRIVATE KEY' -- ':!server/tests/*' ':!server/uv.lock' ':!ui-src/package-lock.json' ':!.github/workflows/ci.yml' ':!server/src/magnitude_subagent/vendor/rtk/rtk.exe'; then
             echo "ERROR: Hardcoded personal path, token prefix, or private key detected."
             exit 1
           fi
+
+      - name: Verify the exact upstream RTK artifact excluded from text scanning
+        run: |
+          echo "32f472f466b792232e763e420d3f8d07e82256ce4cf5aef7d832bc07be3a06ec  server/src/magnitude_subagent/vendor/rtk/rtk.exe" | sha256sum --check
+          git show HEAD:server/src/magnitude_subagent/vendor/rtk/LICENSE | sha256sum | grep -q "^33f694a31d9f9df3e292a9413a3cdb0113fa72698e2c719f657ff6b53165dcc4 "
 
       - name: Fail on Windows-only hook binaries
         run: |

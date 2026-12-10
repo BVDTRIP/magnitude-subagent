@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,12 +18,17 @@ from magnitude_subagent.agent_runner import (
     AgentProfile,
     AgentRunRequest,
     AgentRunResult,
+    OutputMode,
     SessionStore,
     build_agent_config,
     run_agent_turn,
 )
+from magnitude_subagent.ast_preview import AstPreviewError, search_python
+from magnitude_subagent.rtk_filter import RtkFilterError, filter_output
 from magnitude_subagent.harness_profiles import get_active_harness_profile
+from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
+from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
 
@@ -69,6 +75,22 @@ def create_server(
     async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
         return await run_agent_turn(req, store, on_progress=on_progress)
 
+    async def _summary_runner(req: AgentRunRequest) -> AgentRunResult:
+        started = time.monotonic()
+        instruction = (
+            'Return only one JSON object with the key "summary" and '
+            f'a nonblank string of at most {MAX_SUMMARY_CHARS} characters.'
+        )
+        if req.system_instructions:
+            instruction = f"{req.system_instructions}\n\n{instruction}"
+        text = await client.complete_text(req.model, req.prompt, instruction)
+        output, repaired = parse_json_summary(text)
+        return AgentRunResult(
+            conversation_id="", model=req.model, text=text,
+            elapsed_seconds=round(time.monotonic() - started, 3),
+            structured_output=output, json_repaired=repaired,
+        )
+
     active_runner = runner or _default_runner
 
     @asynccontextmanager
@@ -89,6 +111,31 @@ def create_server(
     def magnitude_chat_app_html() -> str:
         """Interactive MCP App UI for viewing and continuing Magnitude subagent chats."""
         return _load_ui_html()
+
+    @server.tool(title="Validate inline JSON summary")
+    async def magnitude_validate_json_summary(candidate: str) -> dict[str, str | bool]:
+        """Match inline text against the fixed JSON summary grammar without repair, tools, or inference."""
+        from magnitude_subagent.guidance_validation import validate_json_summary
+
+        return validate_json_summary(candidate)
+
+    @server.tool(title="Filter supplied command output with RTK")
+    async def magnitude_rtk_filter(output: str, filter_name: str) -> dict[str, Any]:
+        """Filter caller-supplied complete UTF-8 output with bundled RTK; execute no caller commands or paths."""
+        try:
+            return filter_output(output, filter_name)
+        except RtkFilterError as exc:
+            return _error_payload(exc.code, str(exc))
+
+    @server.tool(title="Preview inline Python AST edits")
+    async def magnitude_ast_preview(
+        source: str, pattern: str, replacement: str | None = None,
+    ) -> dict[str, Any]:
+        """Search supplied Python source text and optionally preview a literal replacement. No files are read or written."""
+        try:
+            return {"status": "ok", **search_python(source, pattern, replacement)}
+        except AstPreviewError as exc:
+            return _error_payload(exc.code, str(exc))
 
     @server.tool(title="Magnitude Chat", meta=PANE_UI_META)
     async def magnitude_open_chat(conversation_id: str | None = None) -> dict[str, Any]:
@@ -117,6 +164,11 @@ def create_server(
             "selected_meta": meta_info,
             "transcript": transcript,
         }
+
+    @server.tool(meta=APP_ONLY_META)
+    async def magnitude_ui_integrations() -> dict[str, Any]:
+        """Read-only integration inventory; does not launch a backend or mutate configuration."""
+        return {"status": "ok", "integrations": integration_inventory(), "live_health_checked": False}
 
     @server.tool(meta=APP_ONLY_META)
     async def magnitude_ui_list_sessions() -> dict[str, Any]:
@@ -206,14 +258,30 @@ def create_server(
         enable_subagents: bool = False,
         max_subagent_depth: int = 2,
         wait_seconds: int = 30,
+        output_mode: OutputMode = "text",
     ) -> dict[str, Any]:
-        """Invoke a local Magnitude model as an Antigravity SDK subagent."""
+        """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
+        json_summary = output_mode == "json_summary"
+        if json_summary and (
+            mode != "chat" or workspace is not None or skills or mcp_servers
+            or allow_shell or allow_web or enable_subagents
+        ):
+            return _error_payload(
+                "invalid_request", "json_summary requires a new chat without workspace, skills, MCP, shell, web, or subagents"
+            )
+        if json_summary:
+            try:
+                client.validate_text_endpoint()
+            except MagnitudeError as exc:
+                return _error_payload(exc.code, exc.detail)
         token, conflict = await tm.try_reserve(label=model or "active-model", exclusive=auto_load)
         if conflict is not None:
             return {"status": "busy", **conflict}
 
         try:
             try:
+                if json_summary:
+                    client.validate_text_endpoint()
                 resolved_model = await client.resolve_model(model, auto_load=auto_load)
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
@@ -234,15 +302,127 @@ def create_server(
                 max_model_calls=max_model_calls,
                 enable_subagents=enable_subagents,
                 max_subagent_depth=max_subagent_depth,
+                output_mode=output_mode,
             )
             try:
-                build_agent_config(req, store.save_dir)
+                if not json_summary:
+                    build_agent_config(req, store.save_dir)
             except ValueError as exc:
                 return _error_payload("invalid_request", str(exc))
 
             return await tm.start_task(
-                req, active_runner, wait_seconds=wait_seconds, reservation_token=token
+                req, _summary_runner if json_summary else active_runner,
+                wait_seconds=wait_seconds, reservation_token=token
             )
+        finally:
+            await tm.release_reservation(token)
+
+    @server.tool()
+    async def magnitude_mcp_agent_review(prompt: str, model: str | None = None, wait_seconds: int = 30) -> dict[str, Any]:
+        """Run explicit MCP Agent security/API/test review and synthesis using inline text."""
+        from magnitude_subagent.mcp_agent_workflows import configured_runtime, run_review, validate_request
+
+        try:
+            validate_request(client, prompt)
+            python = configured_runtime()
+            if not 0 <= wait_seconds <= 30:
+                return _error_payload("invalid_request", "wait_seconds must be 0..30")
+        except MagnitudeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        token, conflict = await tm.try_reserve(label="mcp-agent-review", exclusive=True)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+        try:
+            try:
+                resolved = await client.resolve_model(model, auto_load=False)
+            except MagnitudeError as exc:
+                return _error_payload(exc.code, exc.detail)
+            req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
+
+            async def runner(request: AgentRunRequest, on_progress=None) -> AgentRunResult:
+                return await run_review(request, client, python, on_progress)
+
+            return await tm.start_task(req, runner, wait_seconds=wait_seconds, reservation_token=token, exclusive_task=True)
+        finally:
+            await tm.release_reservation(token)
+
+    @server.tool()
+    async def magnitude_deepagents_plan(prompt: str, model: str | None = None, wait_seconds: int = 30) -> dict[str, Any]:
+        """Run an explicit single-turn Deep Agents plan with virtual scratch only."""
+        from magnitude_subagent.deepagents_adapter import configured_runtime, run_deepagents_plan, validate_request
+
+        try:
+            validate_request(client, prompt)
+            python = configured_runtime()
+            if not 0 <= wait_seconds <= 30:
+                return _error_payload("invalid_request", "wait_seconds must be 0..30")
+        except MagnitudeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        token, conflict = await tm.try_reserve(label="deepagents-plan", exclusive=True)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+        try:
+            try:
+                resolved = await client.resolve_model(model, auto_load=False)
+            except MagnitudeError as exc:
+                return _error_payload(exc.code, exc.detail)
+            req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
+
+            async def runner(request: AgentRunRequest, on_progress=None) -> AgentRunResult:
+                return await run_deepagents_plan(request, client, python, on_progress)
+
+            return await tm.start_task(req, runner, wait_seconds=wait_seconds, reservation_token=token, exclusive_task=True)
+        finally:
+            await tm.release_reservation(token)
+
+    @server.tool()
+    async def magnitude_pal_chat(prompt: str, model: str | None = None, wait_seconds: int = 30) -> dict[str, Any]:
+        """Run explicit local PAL chat, single turn, no workspace or tools. Requires configured sidecar."""
+        from magnitude_subagent.pal_adapter import configured_runtime, run_pal_chat, validate_request
+
+        try:
+            validate_request(client, prompt)
+            source, python = configured_runtime()
+            if not 0 <= wait_seconds <= 30:
+                return _error_payload("invalid_request", "wait_seconds must be 0..30")
+        except MagnitudeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        token, conflict = await tm.try_reserve(label="pal-chat", exclusive=True)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+        try:
+            try:
+                resolved = await client.resolve_model(model, auto_load=False)
+            except MagnitudeError as exc:
+                return _error_payload(exc.code, exc.detail)
+            req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
+
+            async def runner(request: AgentRunRequest, on_progress=None) -> AgentRunResult:
+                return await run_pal_chat(request, client, source, python, on_progress)
+
+            return await tm.start_task(req, runner, wait_seconds=wait_seconds, reservation_token=token, exclusive_task=True)
+        finally:
+            await tm.release_reservation(token)
+
+    @server.tool()
+    async def magnitude_plan_documentation(brief: str, model: str | None = None) -> dict[str, Any]:
+        """Return a typed documentation outline using the planner extra and a Ready local model. Never applies edits."""
+        from magnitude_subagent.typed_planner import make_documentation_plan, require_planner_extra, validate_planner_request
+
+        try:
+            validate_planner_request(client, brief)
+            require_planner_extra()
+        except MagnitudeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        token, conflict = await tm.try_reserve(label="documentation-planner", exclusive=True)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+        try:
+            resolved_model = await client.resolve_model(model, auto_load=False)
+            plan = await make_documentation_plan(client, resolved_model, brief)
+            return {"status": "ok", "model": resolved_model, "plan": plan.model_dump()}
+        except MagnitudeError as exc:
+            return _error_payload(exc.code, exc.detail)
         finally:
             await tm.release_reservation(token)
 

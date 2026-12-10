@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult
+from magnitude_subagent.structured_output import InvalidStructuredOutput
 
 
 @dataclass
@@ -20,6 +21,7 @@ class _ManagedTask:
     model: str
     asyncio_task: asyncio.Task[AgentRunResult]
     conversation_id: str | None = None
+    exclusive: bool = False
     started_at: float = field(default_factory=time.monotonic)
     last_activity_at: float = field(default_factory=time.monotonic)
     status: str = "running"
@@ -106,6 +108,9 @@ class TaskManager:
             if exclusive:
                 return {"active_task_id": token, "active_model": label}
         active = self._active_entries()
+        exclusive_task = next((entry for entry in active if entry.exclusive), None)
+        if exclusive_task is not None:
+            return {"active_task_id": exclusive_task.task_id, "active_model": exclusive_task.model}
         total_in_flight = len(active) + len(self._reservations)
         if total_in_flight >= self.max_concurrent:
             if active:
@@ -181,7 +186,7 @@ class TaskManager:
         self._sync_done_state(entry)
         elapsed = round(time.monotonic() - entry.started_at, 3)
         if entry.status == "completed" and entry.result is not None:
-            return {
+            result = {
                 "status": "completed",
                 "task_id": entry.task_id,
                 "conversation_id": entry.result.conversation_id,
@@ -191,6 +196,10 @@ class TaskManager:
                 "sandbox_active": entry.result.sandbox_active,
                 "elapsed_seconds": entry.result.elapsed_seconds,
             }
+            if entry.result.structured_output is not None:
+                result["structured_output"] = entry.result.structured_output
+                result["json_repaired"] = entry.result.json_repaired
+            return result
         if entry.status == "failed":
             return {
                 "status": "failed",
@@ -224,12 +233,13 @@ class TaskManager:
         runner: Callable[[AgentRunRequest], Awaitable[AgentRunResult]],
         wait_seconds: int = 30,
         reservation_token: str | None = None,
+        exclusive_task: bool = False,
     ) -> dict[str, Any]:
         """Start a subagent run, waiting up to `wait_seconds` before returning `running`."""
         async with self._lock:
             if reservation_token is not None:
                 self._reservations.pop(reservation_token, None)
-            busy = self.is_busy()
+            busy = self.has_active_tasks() if exclusive_task else self.is_busy()
             if busy is not None:
                 return {"status": "busy", **busy}
 
@@ -244,14 +254,21 @@ class TaskManager:
             accepts_progress = "on_progress" in inspect.signature(runner).parameters
 
             async def _wrapped() -> AgentRunResult:
-                if accepts_progress:
-                    return await runner(req, on_progress=_on_progress)  # type: ignore[call-arg]
-                return await runner(req)
+                try:
+                    if accepts_progress:
+                        return await runner(req, on_progress=_on_progress)  # type: ignore[call-arg]
+                    return await runner(req)
+                except InvalidStructuredOutput:
+                    raise
+                except Exception:
+                    if req.output_mode == "json_summary":
+                        raise RuntimeError("structured_turn_failed: structured chat did not complete") from None
+                    raise
 
             async_task = asyncio.create_task(_wrapped(), name=f"magnitude-task-{task_id}")
             entry = _ManagedTask(
                 task_id=task_id, model=req.model, asyncio_task=async_task,
-                conversation_id=req.conversation_id,
+                conversation_id=req.conversation_id, exclusive=exclusive_task,
             )
             entry_holder.append(entry)
             self._tasks[task_id] = entry
