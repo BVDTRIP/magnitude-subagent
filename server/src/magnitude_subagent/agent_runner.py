@@ -101,6 +101,7 @@ class AgentRunResult:
     structured_output: dict[str, str] | None = None
     json_repaired: bool = False
     stop_reason: str | None = None
+    child_results: list[dict[str, Any]] = field(default_factory=list)
 
 
 class SessionStore:
@@ -638,6 +639,7 @@ async def run_agent_turn(
 
     tool_calls_log: list[dict[str, Any]] = []
     calls_by_id: dict[str, dict[str, Any]] = {}
+    child_results: dict[str, dict[str, Any]] = {}
     result_status_by_id: dict[str, str] = {}
     thought_buf = ""
     text_buf = ""
@@ -680,6 +682,8 @@ async def run_agent_turn(
             if getattr(status, "available", None) is not True:
                 raise SandboxUnavailableError("sandbox_unavailable: the SDK did not confirm shell isolation")
         sandbox_active = sandbox_requested
+        conversation = getattr(agent, "conversation", None) if req.enable_subagents else None
+        history_start = len(conversation.history) if conversation is not None else 0
         response = await agent.chat(req.prompt)
         if hasattr(response, "chunks"):
             async for chunk in response.chunks:
@@ -716,6 +720,25 @@ async def run_agent_turn(
                 _emit("tool_call")
         _emit("finalizing")
         text = await response.text()
+        if conversation is not None:
+            # The SDK's conversational stream flattens root and child deltas.
+            # Its history retains trajectory ownership, including on nested turns.
+            text = ""
+            for step in conversation.history[history_start:]:
+                for tool_call in step.tool_calls:
+                    if step.parent_trajectory_id and tool_call.id in calls_by_id:
+                        calls_by_id[tool_call.id]["trajectory_id"] = step.trajectory_id
+                if step.parent_trajectory_id and step.trajectory_id:
+                    child = child_results.setdefault(step.trajectory_id, {
+                        "trajectory_id": step.trajectory_id,
+                        "parent_trajectory_id": step.parent_trajectory_id,
+                        "text": "",
+                        "status": "incomplete",
+                    })
+                    if step.is_complete_response and step.content.strip():
+                        child.update(text=step.content, status="completed")
+                elif step.is_complete_response:
+                    text = step.content
         sdk_stop_reason = getattr(response, "stop_reason", types.StopReason.UNSPECIFIED)
         stop_reason = (
             sdk_stop_reason.value
@@ -756,6 +779,7 @@ async def run_agent_turn(
                 "text": text,
                 "tool_calls": tool_calls_log,
                 "stop_reason": stop_reason,
+                "child_results": list(child_results.values()),
                 "model": req.model,
                 "mode": req.mode,
                 "sandbox_active": sandbox_active,
@@ -769,6 +793,7 @@ async def run_agent_turn(
         text=text,
         tool_calls=tool_calls_log,
         stop_reason=stop_reason,
+        child_results=list(child_results.values()),
         sandbox_active=sandbox_active,
         elapsed_seconds=elapsed,
     )

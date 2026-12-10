@@ -57,6 +57,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_task_status",
         "magnitude_cancel_task",
         "magnitude_open_chat",
+        "magnitude_get_child_result",
         "magnitude_ui_integrations",
         "magnitude_ui_list_sessions",
         "magnitude_ui_get_session",
@@ -836,3 +837,20 @@ async def test_planner_missing_extra_precedes_model_discovery(tmp_path, monkeypa
     assert response["error"] == "planner_unavailable"
     client.resolve_model.assert_not_awaited()
     manager.try_reserve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_child_result_is_addressable_only_within_its_parent(tmp_path):
+    store = SessionStore(tmp_path)
+    child = {"trajectory_id": "child", "parent_trajectory_id": "parent",
+             "text": "child answer", "status": "completed"}
+    store.append_turn("parent", {"child_results": [child]})
+    server = create_server(session_store=store)
+    payload = _extract_payload(await server.call_tool("magnitude_get_child_result", {
+        "conversation_id": "parent", "trajectory_id": "child",
+    }))
+    assert payload["child"] == child
+    unknown = _extract_payload(await server.call_tool("magnitude_get_child_result", {
+        "conversation_id": "other", "trajectory_id": "child",
+    }))
+    assert unknown["error"] == "unknown_child_trajectory"

@@ -198,6 +198,19 @@ def create_server(
             "transcript": store.load_transcript(conversation_id),
         }
 
+    @server.tool()
+    async def magnitude_get_child_result(conversation_id: str, trajectory_id: str) -> dict[str, Any]:
+        """Read a captured child result within its owning root conversation."""
+        try:
+            turns = store.load_transcript(conversation_id)
+        except ValueError:
+            return _error_payload("invalid_conversation", "Invalid root conversation identifier.")
+        for turn in reversed(turns):
+            for child in turn.get("child_results", []):
+                if child["trajectory_id"] == trajectory_id:
+                    return {"status": "ok", "conversation_id": conversation_id, "child": child}
+        return _error_payload("unknown_child_trajectory", "No child result for this root conversation.")
+
     @server.tool(meta=APP_ONLY_META)
     async def magnitude_ui_delete_session(conversation_id: str) -> dict[str, Any]:
         """App-only tool: delete a saved session's metadata and transcript."""

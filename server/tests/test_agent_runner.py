@@ -680,3 +680,57 @@ def test_ast_grep_is_explicitly_enabled_for_workspace_agents(tmp_path, mode, ena
     )
     config, _ = build_agent_config(req, tmp_path / "sessions")
     assert any(tool.__name__ == "ast_grep_python" for tool in config.tools or []) is expected
+
+
+@pytest.mark.asyncio
+async def test_delegation_separates_parent_final_from_child_text(tmp_path):
+    from types import SimpleNamespace
+    from google.antigravity.types import Step, StepStatus, StepType, Text
+
+    history = [
+        Step(trajectory_id="parent", type=StepType.TEXT_RESPONSE, status=StepStatus.DONE,
+             content="previous turn", is_complete_response=True),
+    ]
+
+    class Response:
+        @property
+        async def chunks(self):
+            history.extend([
+                Step(trajectory_id="child", parent_trajectory_id="parent",
+                     type=StepType.TEXT_RESPONSE, status=StepStatus.DONE,
+                     content="child verified value", is_complete_response=True),
+                Step(trajectory_id="parent", type=StepType.TEXT_RESPONSE, status=StepStatus.DONE,
+                     content="parent final", is_complete_response=True),
+            ])
+            yield Text(step_index=1, text="child verified value")
+            yield Text(step_index=2, text="parent final")
+
+        async def text(self):
+            return "child verified valueparent final"
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.conversation_id = "parent"
+            self.conversation = SimpleNamespace(history=history)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt):
+            return Response()
+
+    store = SessionStore(tmp_path / "sessions")
+    req = AgentRunRequest(
+        prompt="delegate", model="m1", base_url="http://127.0.0.1:10100/inference/v1",
+        mode="readonly", workspace=str(tmp_path), enable_subagents=True,
+    )
+    result = await run_agent_turn(req, store, agent_factory=FakeAgent)
+    assert result.text == "parent final"
+    assert result.child_results == [{
+        "trajectory_id": "child", "parent_trajectory_id": "parent",
+        "text": "child verified value", "status": "completed",
+    }]
+    assert store.load_transcript("parent")[-1]["child_results"] == result.child_results
