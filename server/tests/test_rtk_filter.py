@@ -104,3 +104,15 @@ def test_sdk_callable_preserves_original_when_filter_raises(monkeypatch):
     assert result["reason"] == "filter_unavailable_or_failed"
     assert result["output"] == original
     assert result["input_bytes"] == result["output_bytes"]
+
+
+def test_sdk_callable_preserves_original_if_filter_drops_status_or_diagnostics(monkeypatch):
+    from magnitude_subagent import rtk_filter as module
+
+    original = "On branch main\n\tmodified: app.py\nfatal: incomplete scan\n"
+    monkeypatch.setattr(module, "filter_output", lambda output, filter_name: {
+        "status": "ok", "filter": filter_name, "output": "branch main\n",
+    })
+    result = sdk_filter_output(original, filter_name="git-status")
+    assert result["status"] == "unchanged"
+    assert result["output"] == original

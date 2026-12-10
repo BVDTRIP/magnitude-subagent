@@ -49,7 +49,7 @@ def integration_inventory() -> list[dict[str, Any]]:
         package("json-repair", "JSON Repair", "0.64.10", {"json-repair": "0.64.10"},
                 "Opt-in final JSON summary repair.", "No automatic SDK tool-call repair."),
         package("ast-grep", "AST-Grep", "0.51.3", {"ast-grep-py": "0.51.3"},
-                "Inline Python search and preview.", "No filesystem edits or automatic apply."),
+                "Opt-in agent tool for inline Python search and preview.", "No filesystem edits or automatic apply."),
         package("guidance", "Guidance", "0.3.1", {"guidance": "0.3.1", "llguidance": "1.5.0"},
                 "Offline JSON grammar validation.", "Not constrained decoding."),
         package("pydantic-ai", "Pydantic AI", "2.80.0", {"pydantic-ai-slim": "2.80.0"},
@@ -68,12 +68,12 @@ def integration_inventory() -> list[dict[str, Any]]:
             pass
     result.insert(2, {
         "id": "rtk", "name": "RTK OSS", "version": "1.3.0", "state": state,
-        "installed_versions": {}, "scope": "Bundled Windows x64 inline git-status filter.",
+        "installed_versions": {}, "scope": "Opt-in agent tool for inline git-status filtering on Windows x64.",
         "limit": "No automatic SDK output interception; other platforms unavailable.",
     })
     result.extend([
-        probe("bfcl", "BFCL", "2026.3.23", "Repository offline fixture scorer.",
-              "Separate environment; no model benchmark or managed runtime."),
+        probe("bfcl", "BFCL", "2026.3.23", "Versioned local tool-call fixture and offline scorer.",
+              "Explicit local inference CLI for one fixture. No full benchmark coverage."),
         managed("pal", "PAL MCP", "9.8.2", pal_adapter.configured_runtime,
                 "Managed local single-turn chat; MAGNITUDE_PAL_ROOT.",
                 "Configured path presence only; version and contract checked at invocation. No live model or codereview verification."),

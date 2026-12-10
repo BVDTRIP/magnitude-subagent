@@ -15,6 +15,7 @@ from google.antigravity import Agent, LocalOpenAIAgentConfig, types
 from google.antigravity.hooks import policy, post_tool_call
 
 from magnitude_subagent.ast_preview import ast_grep_python
+from magnitude_subagent.rtk_filter import rtk_git_status
 from magnitude_subagent.config_loader import (
     load_allowlisted_mcp_servers,
     resolve_skills_paths,
@@ -87,6 +88,7 @@ class AgentRunRequest:
     conversation_id: str | None = None
     output_mode: OutputMode = "text"
     enable_ast_grep: bool = False
+    enable_rtk: bool = False
     subagent_roles: list[str] | None = None
 
 
@@ -540,8 +542,11 @@ def build_agent_config(
     if req.conversation_id:
         kwargs["conversation_id"] = req.conversation_id
 
-    if req.enable_ast_grep and req.mode in {"readonly", "coding"}:
-        kwargs["tools"] = [ast_grep_python]
+    if req.mode in {"readonly", "coding"}:
+        if req.enable_ast_grep:
+            kwargs.setdefault("tools", []).append(ast_grep_python)
+        if req.enable_rtk:
+            kwargs.setdefault("tools", []).append(rtk_git_status)
 
     child_subagents: list[types.SubagentConfig] = []
     clamped_depth: int | None = None
@@ -775,6 +780,7 @@ async def run_agent_turn(
                 "max_model_calls": req.max_model_calls,
                 "enable_subagents": req.enable_subagents,
                 "enable_ast_grep": req.enable_ast_grep,
+                "enable_rtk": req.enable_rtk,
                 "max_subagent_depth": req.max_subagent_depth,
                 "subagent_roles": req.subagent_roles,
             },

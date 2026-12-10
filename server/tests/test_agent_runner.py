@@ -674,14 +674,15 @@ async def test_requested_sandbox_rejects_before_chat(tmp_path, status):
 @pytest.mark.parametrize(("mode", "enabled", "expected"), [
     ("readonly", True, True), ("readonly", False, False), ("chat", True, False),
 ])
-def test_ast_grep_is_explicitly_enabled_for_workspace_agents(tmp_path, mode, enabled, expected):
+def test_native_tools_are_explicitly_enabled_for_workspace_agents(tmp_path, mode, enabled, expected):
     req = AgentRunRequest(
         prompt="inspect", model="m1", base_url="http://127.0.0.1:10100/inference/v1",
         mode=mode, workspace=str(tmp_path) if mode != "chat" else None,
-        enable_ast_grep=enabled,
+        enable_ast_grep=enabled, enable_rtk=enabled,
     )
     config, _ = build_agent_config(req, tmp_path / "sessions")
-    assert any(tool.__name__ == "ast_grep_python" for tool in config.tools or []) is expected
+    names = {tool.__name__ for tool in config.tools or []}
+    assert names == ({"ast_grep_python", "rtk_git_status"} if expected else set())
 
 
 @pytest.mark.asyncio

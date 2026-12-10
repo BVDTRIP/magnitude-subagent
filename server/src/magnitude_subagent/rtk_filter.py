@@ -144,6 +144,17 @@ def sdk_filter_output(
     except UnicodeEncodeError:
         result["reason"] = "filter_unavailable_or_failed"
         return result
+    original_lines = [line.strip() for line in output.splitlines() if line.strip()]
+    filtered_lines = [line.strip() for line in filtered_text.splitlines() if line.strip()]
+    if (
+        not filtered_lines
+        or filtered_lines[0] not in {original_lines[0], original_lines[0].removeprefix("On ")}
+        or original_lines[1:] != filtered_lines[1:]
+        or output_bytes >= input_bytes
+    ):
+        result["reason"] = "no_lossless_reduction"
+        return result
+
     result.update(
         status="filtered",
         filter=filter_name,
@@ -159,3 +170,8 @@ def _looks_like_git_status(output: str) -> bool:
         return False
     first_line = output.splitlines()[0] if output.splitlines() else ""
     return first_line.startswith(("On branch ", "HEAD detached at ", "HEAD detached from "))
+
+
+def rtk_git_status(output: str) -> dict[str, Any]:
+    """Filter supplied git status text and report before/after UTF-8 bytes."""
+    return sdk_filter_output(output, filter_name="git-status")

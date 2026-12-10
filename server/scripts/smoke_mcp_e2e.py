@@ -28,6 +28,7 @@ TOOL_META = {
     "magnitude_status": {},
     "magnitude_ast_preview": {},
     "magnitude_rtk_filter": {},
+    "magnitude_get_child_result": {},
     "magnitude_validate_json_summary": {},
     "magnitude_plan_documentation": {},
     "magnitude_pal_chat": {},
