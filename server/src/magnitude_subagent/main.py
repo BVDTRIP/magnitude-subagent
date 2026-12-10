@@ -256,6 +256,7 @@ def create_server(
         max_tool_calls: int = 30,
         max_model_calls: int = 20,
         enable_subagents: bool = False,
+        enable_ast_grep: bool = False,
         max_subagent_depth: int = 2,
         wait_seconds: int = 30,
         output_mode: OutputMode = "text",
@@ -265,7 +266,7 @@ def create_server(
         json_summary = output_mode == "json_summary"
         if json_summary and (
             mode != "chat" or workspace is not None or skills or mcp_servers
-            or allow_shell or allow_web or enable_subagents or subagent_roles is not None
+            or allow_shell or allow_web or enable_subagents or enable_ast_grep or subagent_roles is not None
         ):
             return _error_payload(
                 "invalid_request", "json_summary requires a new chat without workspace, skills, MCP, shell, web, or subagents"
@@ -302,6 +303,7 @@ def create_server(
                 max_tool_calls=max_tool_calls,
                 max_model_calls=max_model_calls,
                 enable_subagents=enable_subagents,
+                enable_ast_grep=enable_ast_grep,
                 max_subagent_depth=max_subagent_depth,
                 output_mode=output_mode,
                 subagent_roles=subagent_roles,
@@ -509,6 +511,7 @@ def create_server(
                 max_tool_calls=max_tool_calls_val,
                 max_model_calls=max_model_calls_val,
                 enable_subagents=bool(meta.get("enable_subagents", False)),
+                enable_ast_grep=bool(meta.get("enable_ast_grep", False)),
                 max_subagent_depth=max_depth_val,
                 subagent_roles=meta.get("subagent_roles"),
                 conversation_id=conversation_id,

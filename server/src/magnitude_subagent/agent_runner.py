@@ -14,6 +14,7 @@ from typing import Any, Literal
 from google.antigravity import Agent, LocalOpenAIAgentConfig, types
 from google.antigravity.hooks import policy
 
+from magnitude_subagent.ast_preview import ast_grep_python
 from magnitude_subagent.config_loader import (
     load_allowlisted_mcp_servers,
     resolve_skills_paths,
@@ -85,6 +86,7 @@ class AgentRunRequest:
     max_subagent_depth: int = 2
     conversation_id: str | None = None
     output_mode: OutputMode = "text"
+    enable_ast_grep: bool = False
     subagent_roles: list[str] | None = None
 
 
@@ -536,6 +538,9 @@ def build_agent_config(
     if req.conversation_id:
         kwargs["conversation_id"] = req.conversation_id
 
+    if req.enable_ast_grep and req.mode in {"readonly", "coding"}:
+        kwargs["tools"] = [ast_grep_python]
+
     child_subagents: list[types.SubagentConfig] = []
     clamped_depth: int | None = None
     if req.enable_subagents:
@@ -723,6 +728,7 @@ async def run_agent_turn(
                 "max_tool_calls": req.max_tool_calls,
                 "max_model_calls": req.max_model_calls,
                 "enable_subagents": req.enable_subagents,
+                "enable_ast_grep": req.enable_ast_grep,
                 "max_subagent_depth": req.max_subagent_depth,
                 "subagent_roles": req.subagent_roles,
             },
