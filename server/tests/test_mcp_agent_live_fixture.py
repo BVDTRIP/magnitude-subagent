@@ -16,7 +16,11 @@ from test_mcp_server import _extract_payload
 
 
 @pytest.mark.skipif(not os.environ.get("MAGNITUDE_TEST_MCP_AGENT_ROOT"), reason="Pinned upstream MCP Agent environment not supplied")
-async def test_real_mcp_agent_fanout_fanin(tmp_path, monkeypatch):
+@pytest.mark.parametrize("model", [
+    "fixture-local",
+    "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf",
+])
+async def test_real_mcp_agent_fanout_fanin(tmp_path, monkeypatch, model):
     monkeypatch.setenv("MAGNITUDE_MCP_AGENT_ROOT", os.environ["MAGNITUDE_TEST_MCP_AGENT_ROOT"])
     monkeypatch.setattr("magnitude_subagent.magnitude_client.getproxies", lambda: {})
     requests, errors = [], []
@@ -39,7 +43,7 @@ async def test_real_mcp_agent_fanout_fanin(tmp_path, monkeypatch):
             size = int(next((v for k, v in headers.items() if k.lower() == "content-length"), "0"))
             body = json.loads(await reader.readexactly(size))
             assert first.startswith("POST /v1/chat/completions ")
-            assert body["model"] == "fixture-local"
+            assert body["model"] == model
             assert not body.get("tools")
             messages = body["messages"]
             system = " ".join(str(m.get("content")) for m in messages if m["role"] == "system")
@@ -60,7 +64,7 @@ async def test_real_mcp_agent_fanout_fanin(tmp_path, monkeypatch):
                 raise AssertionError(f"Unknown review stage: {system}")
             requests.append(stage)
             result = {
-                "id": f"fixture-{stage}", "object": "chat.completion", "created": 1, "model": "fixture-local",
+                "id": f"fixture-{stage}", "object": "chat.completion", "created": 1, "model": model,
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
             }
@@ -78,7 +82,7 @@ async def test_real_mcp_agent_fanout_fanin(tmp_path, monkeypatch):
     async with endpoint:
         port = endpoint.sockets[0].getsockname()[1]
         client = MagnitudeClient(base_url=f"http://127.0.0.1:{port}/v1", api_key="")
-        client.resolve_model = AsyncMock(return_value="fixture-local")
+        client.resolve_model = AsyncMock(return_value=model)
         tm = TaskManager(max_concurrent=3, max_idle_seconds=90)
         server = create_server(magnitude_client=client, task_manager=tm, session_store=SessionStore(tmp_path))
         try:

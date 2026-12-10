@@ -110,10 +110,11 @@ async def run(request):
             AgentSpec(name="api", instruction="Review API contracts, correctness and compatibility in the supplied text. Return findings and evidence only.", server_names=[]),
             AgentSpec(name="tests", instruction="Review the supplied text for test coverage and failure paths. Return findings and evidence only.", server_names=[]),
         ]
+        # The factory treats the first colon as a provider separator.
         workflow = create_parallel_llm(
             fan_out=specs,
             fan_in=AgentSpec(name="synthesis", instruction="Synthesize the three reviews into prioritized findings. Do not invent evidence or modify files.", server_names=[]),
-            provider="openai", model=model, request_params=params, context=context,
+            provider="openai", model=f"openai:{model}", request_params=params, context=context,
             name="local-review",
         )
         _STAGE = "model_workflow"
