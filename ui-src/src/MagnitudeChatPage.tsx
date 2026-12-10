@@ -26,6 +26,7 @@ import { createResponseGate } from './responseGate';
 import { themes, defaultThemeSlug } from './astryx-themes';
 import { ChatHeader } from './components/ChatHeader';
 import { IntegrationsPanel } from './components/IntegrationsPanel';
+import { ModelCatalogPanel } from './components/ModelCatalogPanel';
 import { ChatTranscript } from './components/ChatTranscript';
 import { LiveRunBanner } from './components/LiveRunBanner';
 import {
@@ -39,6 +40,7 @@ import {
   newChatDelegationArgs,
   sessionDelegationLabel,
   type ChatDelegation,
+  type ChatPanel,
   resolveInitialColorMode,
   resolveTargetSessionId,
   restoreDraftOnFailure,
@@ -93,7 +95,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
-  const [showIntegrations, setShowIntegrations] = useState(false);
+  const [activePanel, setActivePanel] = useState<ChatPanel>('chat');
   const [newChatDelegation, setNewChatDelegation] = useState<ChatDelegation>('off');
   const loadIntegrations = useCallback(async () => {
     const app = appRef.current;
@@ -211,14 +213,12 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         });
         if (!isCurrent()) return;
         const data = extractResultPayload(res);
-        if (!data) return;
+        if (!data) throw new Error('Empty status response');
 
         if (data.magnitude?.status === 'ok') {
           setMagnitudeStatus('ok');
           setActiveModel(data.magnitude.default_model || '');
-          if (Array.isArray(data.magnitude.installed_models)) {
-            setInstalledModels(data.magnitude.installed_models);
-          }
+          setInstalledModels(Array.isArray(data.magnitude.installed_models) ? data.magnitude.installed_models : []);
         } else if (data.magnitude?.error) {
           setMagnitudeStatus('error');
           setErrorText(data.magnitude.detail || data.magnitude.error);
@@ -250,6 +250,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         }
       } catch (err) {
         if (!isCurrent()) return;
+        setMagnitudeStatus('error');
         setErrorText(`Failed to load sessions: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
@@ -265,9 +266,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         if (data.magnitude?.status === 'ok') {
           setMagnitudeStatus('ok');
           setActiveModel(data.magnitude.default_model || '');
-          if (Array.isArray(data.magnitude.installed_models)) {
-            setInstalledModels(data.magnitude.installed_models);
-          }
+          setInstalledModels(Array.isArray(data.magnitude.installed_models) ? data.magnitude.installed_models : []);
         } else if (data.magnitude?.error) {
           setMagnitudeStatus('error');
           setErrorText(data.magnitude.detail || data.magnitude.error);
@@ -728,8 +727,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               onNewChat={handleNewChat}
               onDeleteSession={handleDeleteSession}
               onRefreshSessions={() => refreshSessions(true)}
-              showIntegrations={showIntegrations}
-              onToggleIntegrations={() => setShowIntegrations(v => !v)}
+              activePanel={activePanel}
+              onSelectPanel={setActivePanel}
             />
           }
           content={
@@ -773,7 +772,13 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                   />
                 )}
 
-                {showIntegrations ? (
+                {activePanel === 'models' ? (
+                  <StackItem size="fill" isScrollable>
+                    <ModelCatalogPanel models={installedModels} status={magnitudeStatus}
+                      activeModel={activeModel} busy={isBusy} onRefresh={() => refreshSessions(true, false)}
+                      onLoad={handleLoadModel} />
+                  </StackItem>
+                ) : activePanel === 'integrations' ? (
                   <StackItem size="fill" isScrollable>
                     <IntegrationsPanel load={loadIntegrations} />
                   </StackItem>

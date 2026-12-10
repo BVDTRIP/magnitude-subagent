@@ -25,10 +25,13 @@ export interface Turn {
   timestamp?: number;
 }
 
+export type ChatPanel = 'chat' | 'integrations' | 'models';
+
 export interface InstalledModel {
   id: string;
   name?: string;
   status?: string;
+  profile?: unknown;
 }
 
 export interface SessionSummary {
