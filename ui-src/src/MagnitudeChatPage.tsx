@@ -25,6 +25,7 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { createResponseGate } from './responseGate';
 import { themes, defaultThemeSlug } from './astryx-themes';
 import { ChatHeader } from './components/ChatHeader';
+import { IntegrationsPanel } from './components/IntegrationsPanel';
 import { ChatTranscript } from './components/ChatTranscript';
 import { LiveRunBanner } from './components/LiveRunBanner';
 import {
@@ -89,6 +90,14 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
+  const [showIntegrations, setShowIntegrations] = useState(false);
+  const loadIntegrations = useCallback(async () => {
+    const app = appRef.current;
+    if (!app) throw new Error('MCP app not connected');
+    const result = await app.callServerTool({name: 'magnitude_ui_integrations', arguments: {}});
+    if (appRef.current !== app) throw new Error('MCP app changed');
+    return extractResultPayload(result);
+  }, []);
 
   const selectedIdRef = useRef<string | null>(null);
   const [selectionGate] = useState(createResponseGate);
@@ -711,6 +720,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               onNewChat={handleNewChat}
               onDeleteSession={handleDeleteSession}
               onRefreshSessions={() => refreshSessions(true)}
+              showIntegrations={showIntegrations}
+              onToggleIntegrations={() => setShowIntegrations(v => !v)}
             />
           }
           content={
@@ -754,6 +765,11 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                   />
                 )}
 
+                {showIntegrations ? (
+                  <StackItem size="fill" isScrollable>
+                    <IntegrationsPanel load={loadIntegrations} />
+                  </StackItem>
+                ) : (
                 <StackItem size="fill" isScrollable ref={chatScrollRef}>
                   <ChatLayout
                     density="compact"
@@ -786,6 +802,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                     />
                   </ChatLayout>
                 </StackItem>
+                )}
               </VStack>
             </LayoutContent>
           }

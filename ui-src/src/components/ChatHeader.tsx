@@ -34,6 +34,8 @@ export interface ChatHeaderProps {
   onNewChat: () => void;
   onDeleteSession: () => void | Promise<void>;
   onRefreshSessions: () => void | Promise<void>;
+  showIntegrations: boolean;
+  onToggleIntegrations: () => void;
 }
 
 /**
@@ -59,6 +61,8 @@ export function ChatHeader({
   onNewChat,
   onDeleteSession,
   onRefreshSessions,
+  showIntegrations,
+  onToggleIntegrations,
 }: ChatHeaderProps) {
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -119,7 +123,8 @@ export function ChatHeader({
             <Heading level={4}>Magnitude Chat</Heading>
           </HStack>
 
-          <HStack gap={1} align="center">
+          <HStack gap={1} align="center" wrap="wrap">
+            <Button label={showIntegrations ? "Back to chat" : "Integrations"} size="sm" variant="ghost" onClick={onToggleIntegrations} />
             <StatusDot variant={statusDotVariant} label={statusDotLabel} isPulsing={isBusy} />
             {modelMenuItems.length > 0 && !isBusy ? (
               <DropdownMenu

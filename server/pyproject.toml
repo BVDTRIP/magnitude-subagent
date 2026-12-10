@@ -9,7 +9,12 @@ dependencies = [
     "httpx>=0.27",
     "json-repair==0.64.10",
     "ast-grep-py==0.51.3",
+    "guidance==0.3.1",
+    "llguidance==1.5.0",
 ]
+
+[project.optional-dependencies]
+planner = ["pydantic-ai-slim[openai]==2.80.0"]
 
 [project.scripts]
 magnitude-subagent = "magnitude_subagent.main:run"
@@ -27,6 +32,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/magnitude_subagent"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/magnitude_subagent/vendor/rtk/rtk.exe" = "magnitude_subagent/vendor/rtk/rtk.exe"
+"src/magnitude_subagent/vendor/rtk/LICENSE" = "magnitude_subagent/vendor/rtk/LICENSE"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

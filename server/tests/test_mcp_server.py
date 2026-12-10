@@ -45,12 +45,19 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
     assert names == {
         "magnitude_status",
         "magnitude_ast_preview",
+        "magnitude_rtk_filter",
+        "magnitude_plan_documentation",
+        "magnitude_pal_chat",
+        "magnitude_deepagents_plan",
+        "magnitude_mcp_agent_review",
+        "magnitude_validate_json_summary",
         "magnitude_load_model",
         "magnitude_invoke_subagent",
         "magnitude_send_message",
         "magnitude_task_status",
         "magnitude_cancel_task",
         "magnitude_open_chat",
+        "magnitude_ui_integrations",
         "magnitude_ui_list_sessions",
         "magnitude_ui_get_session",
         "magnitude_ui_delete_session",
@@ -803,3 +810,29 @@ async def test_inline_ast_tool_has_no_path_or_execution_authority(tmp_path):
     assert (await call('f(f(x))', 'f($X)', 'None'))['error'] == 'overlapping_matches'
     assert sentinel.read_bytes() == original
     runner.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_inline_guidance_tool_never_starts_model(tmp_path):
+    runner = AsyncMock(side_effect=AssertionError("validation must not start a model"))
+    server = create_server(session_store=SessionStore(tmp_path), runner=runner)
+    tool = next(t for t in await server.list_tools() if t.name == "magnitude_validate_json_summary")
+    assert set(tool.input_schema["properties"]) == {"candidate"}
+    assert tool.input_schema["required"] == ["candidate"]
+    result = await server.call_tool(tool.name, {"candidate": '{"summary":"ready"}'})
+    assert _extract_payload(result) == {"status": "ok", "valid": True}
+    runner.assert_not_awaited()
+
+
+async def test_planner_missing_extra_precedes_model_discovery(tmp_path, monkeypatch):
+    from magnitude_subagent import typed_planner
+    monkeypatch.setattr(typed_planner, "find_spec", lambda name: None)
+    monkeypatch.setattr("magnitude_subagent.magnitude_client.getproxies", lambda: {})
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(side_effect=AssertionError("must not discover model"))
+    manager = TaskManager()
+    manager.try_reserve = AsyncMock(wraps=manager.try_reserve)
+    server = create_server(magnitude_client=client, task_manager=manager, session_store=SessionStore(tmp_path))
+    response = _extract_payload(await server.call_tool("magnitude_plan_documentation", {"brief": "Improve README"}))
+    assert response["error"] == "planner_unavailable"
+    client.resolve_model.assert_not_awaited()
+    manager.try_reserve.assert_not_awaited()

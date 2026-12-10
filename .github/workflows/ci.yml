@@ -33,10 +33,10 @@ jobs:
           enable-cache: true
 
       - name: Sync server dependencies
-        run: uv --directory server sync --dev
+        run: uv --directory server sync --locked --dev --extra planner
 
       - name: Run unit test suite (warnings as errors)
-        run: uv --directory server run pytest -v -W error
+        run: uv --directory server run --locked --extra planner pytest -v -W error
 
       - name: Verify CLI doctor (offline)
         run: uv --directory server run --no-sync magnitude-subagent doctor --offline --json

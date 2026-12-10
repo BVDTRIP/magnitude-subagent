@@ -238,3 +238,24 @@ uv --directory server run python scripts/smoke_mcp_e2e.py --live
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+
+### RTK OSS output filtering
+
+magnitude_rtk_filter runs the bundled official RTK v1.3.0 binary on supplied UTF-8 text with the fixed git-status filter. It does not execute or re-run commands, and it cannot recover raw output from the Antigravity SDK; automatic shell-output reduction is not enabled. The packaged binary is the verified Windows x64 artifact; other platforms return unavailable until their upstream artifacts and licenses are packaged and verified.
+
+### Guidance JSON grammar validation
+
+magnitude_validate_json_summary uses the official Guidance JSON-schema grammar matcher to validate inline summary text. This is post-generation validation only; it does not provide constrained decoding or establish backend grammar support.
+
+### Optional typed documentation planner
+
+Install the optional planner extra (`uv --directory server sync --locked --extra planner`) and call magnitude_plan_documentation to receive a Pydantic-AI validated documentation outline from an already Ready local Magnitude model. It has no tools and does not apply edits.
+
+### BFCL offline fixture scorer
+
+See [the isolated upstream evaluator](docs/bfcl-upstream-offline.md). It scores two fixed Python fixture IDs without model inference; it is not a full leaderboard benchmark.
+
+### Integration inventory and offline probes
+
+The Magnitude Chat Integrations panel reports artifact presence, unavailable components, offline-only probes, and blocked capabilities. It is read-only and does not claim live model health. See [integration scope and probes](docs/oss-integration-status.md).
