@@ -9,6 +9,7 @@ import {
   formatConnectError,
   formatLiveRunDescription,
   mergeCompletedTurn,
+  parseChildResults,
   resolveInitialColorMode,
   resolveTargetSessionId,
   restoreDraftOnFailure,
@@ -141,6 +142,12 @@ describe('createPartialTurn', () => {
           { name: 7, args: {} },
           null,
         ],
+        child_results: [{
+          trajectory_id: 'child-1',
+          parent_trajectory_id: 'parent-1',
+          text: 'Subagent progress',
+          status: 'incomplete',
+        }],
       }),
     ).toEqual({
       prompt: 'Summarize the files',
@@ -152,6 +159,12 @@ describe('createPartialTurn', () => {
         { name: 'view_file', args: { path: 'README.md' }, status: 'error' },
         { name: 'search', args: { query: 'docs' }, status: 'complete' },
       ],
+      child_results: [{
+        trajectory_id: 'child-1',
+        parent_trajectory_id: 'parent-1',
+        text: 'Subagent progress',
+        status: 'incomplete',
+      }],
     });
   });
 
@@ -163,7 +176,40 @@ describe('createPartialTurn', () => {
       model: undefined,
       sandbox_active: undefined,
       elapsed_seconds: undefined,
+      child_results: [],
     });
+  });
+});
+
+describe('parseChildResults', () => {
+  it('keeps labeled child results and drops malformed entries', () => {
+    expect(
+      parseChildResults([
+        {
+          trajectory_id: 'child-1',
+          parent_trajectory_id: 'parent-1',
+          text: '**Finished**',
+          status: 'completed',
+          unsafe_html: '<script>ignored</script>',
+        },
+        { trajectory_id: 'child-2', text: 'Stopped early', status: 'incomplete' },
+        { trajectory_id: 'child-3', text: 'Unknown state', status: 'failed' },
+        null,
+      ]),
+    ).toEqual([
+      {
+        trajectory_id: 'child-1',
+        parent_trajectory_id: 'parent-1',
+        text: '**Finished**',
+        status: 'completed',
+      },
+      {
+        trajectory_id: 'child-2',
+        parent_trajectory_id: undefined,
+        text: 'Stopped early',
+        status: 'incomplete',
+      },
+    ]);
   });
 });
 

@@ -4,6 +4,13 @@ export interface ToolCallItem {
   status?: 'complete' | 'running' | 'error';
 }
 
+export interface ChildResultItem {
+  trajectory_id: string;
+  parent_trajectory_id?: string;
+  text: string;
+  status: 'completed' | 'incomplete';
+}
+
 export interface LiveProgress {
   phase?: string;
   tool_calls?: ToolCallItem[];
@@ -18,6 +25,7 @@ export interface Turn {
   prompt: string;
   text: string;
   tool_calls?: ToolCallItem[];
+  child_results?: ChildResultItem[];
   model?: string;
   mode?: string;
   sandbox_active?: boolean;
@@ -193,6 +201,24 @@ export function mergeCompletedTurn(prev: Turn[], turn: Turn): Turn[] {
   return [...prev, turn];
 }
 
+export function parseChildResults(value: unknown): ChildResultItem[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (result): result is Record<string, unknown> =>
+        result !== null && typeof result === 'object' && !Array.isArray(result) &&
+        typeof result.trajectory_id === 'string' && typeof result.text === 'string' &&
+        (result.status === 'completed' || result.status === 'incomplete'),
+    )
+    .map((result) => ({
+      trajectory_id: result.trajectory_id as string,
+      parent_trajectory_id:
+        typeof result.parent_trajectory_id === 'string' ? result.parent_trajectory_id : undefined,
+      text: result.text as string,
+      status: result.status as 'completed' | 'incomplete',
+    }));
+}
+
 export function createPartialTurn(prompt: string | null | undefined, payload: Record<string, unknown>): Turn {
   const toolCalls: NonNullable<Turn['tool_calls']> = Array.isArray(payload.tool_calls)
     ? payload.tool_calls
@@ -217,6 +243,7 @@ export function createPartialTurn(prompt: string | null | undefined, payload: Re
     prompt: prompt || '(delegated prompt)',
     text: typeof payload.text === 'string' ? payload.text : '',
     tool_calls: toolCalls,
+    child_results: parseChildResults(payload.child_results),
     model: typeof payload.model === 'string' ? payload.model : undefined,
     sandbox_active: typeof payload.sandbox_active === 'boolean' ? payload.sandbox_active : undefined,
     elapsed_seconds: typeof payload.elapsed_seconds === 'number' ? payload.elapsed_seconds : undefined,
