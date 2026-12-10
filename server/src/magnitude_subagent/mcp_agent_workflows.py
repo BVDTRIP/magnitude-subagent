@@ -12,7 +12,7 @@ import uuid
 
 from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
-from magnitude_subagent.workflow_process import run_worker
+from magnitude_subagent.workflow_process import WorkerError, run_worker
 
 TIMEOUT_SECONDS = 120
 
@@ -43,6 +43,7 @@ def configured_runtime() -> Path:
 async def run_review(req: AgentRunRequest, client: MagnitudeClient, python: Path, on_progress=None) -> AgentRunResult:
     started = time.monotonic()
     endpoint = validate_request(client, req.prompt)
+    stage = "runtime_setup"
     try:
         async with asyncio.timeout(TIMEOUT_SECONDS):
             with tempfile.TemporaryDirectory(prefix="magnitude-mcp-agent-") as directory:
@@ -53,14 +54,18 @@ async def run_review(req: AgentRunRequest, client: MagnitudeClient, python: Path
                 payload = json.dumps({"endpoint": endpoint, "model": req.model, "prompt": req.prompt}).encode()
                 if on_progress:
                     on_progress({"phase": "mcp_agent_review", "tool_calls": []})
+                stage = "worker_execution"
                 raw = await run_worker(python, Path(__file__).with_name("mcp_agent_worker.py"), payload, home, env)
+                stage = "result_validation"
                 result = json.loads(raw)
                 text = result["text"]
                 if not isinstance(text, str) or not text.strip() or result["tool_calls"] != [] or result["model_calls"] != 4:
                     raise ValueError("Invalid review result")
     except asyncio.CancelledError:
         raise
+    except WorkerError as exc:
+        raise RuntimeError(f"mcp_agent_failed: stage={exc.stage} code={exc.code}") from None
     except Exception:
-        raise RuntimeError("mcp_agent_failed: local review did not complete") from None
+        raise RuntimeError(f"mcp_agent_failed: stage={stage}") from None
     return AgentRunResult(conversation_id="mcp-agent-" + uuid.uuid4().hex, model=req.model, text=text,
                           elapsed_seconds=time.monotonic()-started)

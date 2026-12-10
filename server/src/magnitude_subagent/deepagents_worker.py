@@ -11,9 +11,12 @@ ALLOWED_TOOLS = {"ls", "read_file", "write_file"}
 MAX_MODEL_CALLS = 4
 MAX_TOOL_CALLS = 8
 MAX_RESULT_BYTES = 65536
+_STAGE = "worker_input"
 
 
 def run(request):
+    global _STAGE
+    _STAGE = "endpoint_validation"
     endpoint = urlsplit(request["endpoint"])
     if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port or endpoint.username or endpoint.query or endpoint.fragment:
         raise ValueError("Invalid local endpoint")
@@ -28,9 +31,11 @@ def run(request):
         if event.startswith("subprocess.") or event in ("socket.bind", "socket.sendto", "os.system", "os.exec", "os.spawn", "os.posix_spawn"):
             raise PermissionError("Worker operation blocked")
 
+    _STAGE = "dependency_validation"
     sys.addaudithook(guard)
     if importlib.metadata.version("deepagents") != "0.7.47" or importlib.metadata.version("langchain-openai") != "1.8.8":
         raise RuntimeError("Unexpected isolated package versions")
+    _STAGE = "dependency_import"
     import httpx
     from deepagents import create_deep_agent
     from deepagents.backends import StateBackend
@@ -57,6 +62,7 @@ def run(request):
         if any(tool.get("function", {}).get("name") not in ALLOWED_TOOLS for tool in body.get("tools", [])):
             raise PermissionError("Unexpected model tool")
 
+    _STAGE = "model_setup"
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=30, event_hooks={"request": [request_gate]}) as transport:
         model = ChatOpenAI(
             model=model_name, base_url=request["endpoint"], api_key=os.environ.get("LOCAL_MODEL_KEY") or "local-placeholder",
@@ -80,11 +86,13 @@ def run(request):
         )
         if set(graph.nodes["tools"].bound._tools_by_name) != ALLOWED_TOOLS:
             raise RuntimeError("Unexpected upstream tool inventory")
+        _STAGE = "model_call"
         result = graph.invoke(
             {"messages": [{"role": "user", "content": "Read /brief.txt and produce an implementation plan."}],
              "files": {"/brief.txt": create_file_data(request["prompt"])}},
             {"configurable": {"thread_id": "single-turn"}, "recursion_limit": 24},
         )
+    _STAGE = "result_validation"
     messages = result["messages"]
     last = messages[-1]
     if not isinstance(last, AIMessage) or last.tool_calls or not isinstance(last.content, str) or not last.content.strip():
@@ -96,10 +104,14 @@ def run(request):
 
 
 def main():
+    global _STAGE
+    _STAGE = "worker_input"
     raw = sys.stdin.buffer.read(32769)
     if len(raw) > 32768:
         raise ValueError("Input too large")
-    result = run(json.loads(raw))
+    request = json.loads(raw)
+    result = run(request)
+    _STAGE = "worker_output"
     raw = json.dumps(result, ensure_ascii=True).encode("utf-8")
     if len(raw) > MAX_RESULT_BYTES:
         raise ValueError("Output too large")
@@ -112,4 +124,5 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception:
         # Never disclose provider error bodies or user prompts in worker logs.
+        sys.stdout.buffer.write(json.dumps({"_worker_error": {"stage": _STAGE, "code": "worker_exception"}}).encode("ascii"))
         raise SystemExit(1) from None

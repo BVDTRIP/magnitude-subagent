@@ -8,6 +8,7 @@ from magnitude_subagent.agent_runner import SessionStore
 from magnitude_subagent.main import create_server
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.task_manager import TaskManager
+from magnitude_subagent.workflow_process import WorkerError
 from test_mcp_server import _extract_payload
 
 
@@ -63,3 +64,16 @@ async def test_exclusive_managed_deepagents_task(tmp_path, monkeypatch, client):
         assert tm.has_active_tasks() is None
     finally:
         await tm.shutdown_all()
+
+
+async def test_worker_failure_exposes_stage_without_child_details(tmp_path, monkeypatch, client):
+    async def fail(*args, **kwargs):
+        raise WorkerError("model_call", "worker_exception")
+
+    monkeypatch.setattr(deepagents_adapter, "run_worker", fail)
+    req = deepagents_adapter.AgentRunRequest(prompt="safe fixture", model="fixture",
+                                             base_url=client.base_url, mode="chat", allow_shell=False)
+    with pytest.raises(RuntimeError, match=r"stage=model_call code=worker_exception") as caught:
+        await deepagents_adapter.run_deepagents_plan(req, client, tmp_path / "python")
+    assert "prompt" not in str(caught.value)
+    assert "secret" not in str(caught.value)

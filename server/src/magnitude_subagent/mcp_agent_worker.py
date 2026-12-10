@@ -10,9 +10,12 @@ from urllib.parse import urlsplit
 
 MAX_RESULT_BYTES = 65536
 STAGES = ("security", "api", "tests", "synthesis")
+_STAGE = "worker_input"
 
 
 async def run(request):
+    global _STAGE
+    _STAGE = "endpoint_validation"
     endpoint = urlsplit(request["endpoint"])
     if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port or endpoint.username or endpoint.query or endpoint.fragment:
         raise ValueError("Invalid local endpoint")
@@ -28,9 +31,11 @@ async def run(request):
             raise PermissionError("Worker operation blocked")
 
     # The Windows event loop's self-pipe exists before the hook is installed.
+    _STAGE = "dependency_validation"
     sys.addaudithook(guard)
     if importlib.metadata.version("mcp-agent") != "0.2.6" or importlib.metadata.version("mcp") != "1.30.0" or importlib.metadata.version("openai") != "3.66.0":
         raise RuntimeError("Unexpected isolated package versions")
+    _STAGE = "dependency_import"
     from mcp_agent.app import MCPApp
     from mcp_agent.agents.agent import AgentTasks, InitAggregatorRequest
     from mcp_agent.config import Settings
@@ -87,6 +92,7 @@ async def run(request):
                     raise result
             return results
 
+    _STAGE = "workflow_setup"
     settings = Settings(
         _env_file=None, execution_engine="asyncio",
         usage_telemetry={"enabled": False}, otel={"enabled": False},
@@ -110,17 +116,23 @@ async def run(request):
             provider="openai", model=model, request_params=params, context=context,
             name="local-review",
         )
+        _STAGE = "model_workflow"
         text = await workflow.generate_str(request["prompt"], request_params=params)
+        _STAGE = "result_validation"
         if executor.completed != len(STAGES) or not isinstance(text, str) or not text.strip():
             raise RuntimeError("Incomplete review workflow")
     return {"text": text, "tool_calls": [], "model_calls": executor.completed}
 
 
 def main():
+    global _STAGE
+    _STAGE = "worker_input"
     raw = sys.stdin.buffer.read(32769)
     if len(raw) > 32768:
         raise ValueError("Input too large")
-    result = asyncio.run(run(json.loads(raw)))
+    request = json.loads(raw)
+    result = asyncio.run(run(request))
+    _STAGE = "worker_output"
     data = json.dumps(result, ensure_ascii=True).encode("utf-8")
     if len(data) > MAX_RESULT_BYTES:
         raise ValueError("Output too large")
@@ -132,4 +144,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception:
+        sys.stdout.buffer.write(json.dumps({"_worker_error": {"stage": _STAGE, "code": "worker_exception"}}).encode("ascii"))
         raise SystemExit(1) from None

@@ -174,6 +174,7 @@ def _response(result, expected_model: str) -> str:
 async def run_pal_chat(req: AgentRunRequest, client: MagnitudeClient, source: Path, python: Path, on_progress=None) -> AgentRunResult:
     started = time.monotonic()
     endpoint = validate_request(client, req.prompt)
+    stage = "temporary_workspace"
     try:
         async with asyncio.timeout(TIMEOUT_SECONDS):
             with tempfile.TemporaryDirectory(prefix="magnitude-pal-") as directory:
@@ -181,9 +182,12 @@ async def run_pal_chat(req: AgentRunRequest, client: MagnitudeClient, source: Pa
                 staged = home / "source"
                 if on_progress:
                     on_progress({"phase": "pal_starting", "tool_calls": []})
+                stage = "source_snapshot"
                 await _snapshot(source, staged)
+                stage = "runtime_setup"
                 env = _environment(home, endpoint, req.model, client.api_key)
                 safe_config = {k: v for k, v in env.items() if k != "CUSTOM_API_KEY"}
+                stage = "server_start"
                 params = StdioServerParameters(
                     command=str(python), args=["-I", "-X", "utf8", "-c", BOOTSTRAP, str(staged), json.dumps(safe_config)],
                     cwd=home, env=env,
@@ -192,20 +196,25 @@ async def run_pal_chat(req: AgentRunRequest, client: MagnitudeClient, source: Pa
                 with open(os.devnull, "w", encoding="utf-8") as errlog:
                     async with stdio_client(params, errlog=errlog) as (read, write):
                         async with ClientSession(read, write) as session:
+                            stage = "session_initialize"
                             init = await session.initialize()
+                            stage = "tool_discovery"
                             names = {t.name for t in (await session.list_tools()).tools}
+                            stage = "server_contract"
                             if init.server_info.name != "PAL" or init.server_info.version != PAL_VERSION or names != PAL_TOOLS:
                                 raise RuntimeError("pal_contract_mismatch")
                             if on_progress:
                                 on_progress({"phase": "pal_chat", "tool_calls": []})
+                            stage = "provider_call"
                             result = await session.call_tool("chat", {
                                 "prompt": req.prompt, "model": req.model, "absolute_file_paths": [],
                                 "images": [], "working_directory_absolute_path": str(home),
                             })
+                            stage = "response_validation"
                             content = _response(result, req.model)
     except asyncio.CancelledError:
         raise
     except Exception:
-        raise RuntimeError("pal_failed: local PAL chat did not complete") from None
+        raise RuntimeError(f"pal_failed: stage={stage}") from None
     return AgentRunResult(conversation_id="pal-" + uuid.uuid4().hex, model=req.model,
                           text=content, elapsed_seconds=time.monotonic() - started)
