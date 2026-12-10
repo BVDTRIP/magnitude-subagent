@@ -36,6 +36,9 @@ import {
   extractResultPayload,
   formatConnectError,
   mergeCompletedTurn,
+  newChatDelegationArgs,
+  sessionDelegationLabel,
+  type ChatDelegation,
   resolveInitialColorMode,
   resolveTargetSessionId,
   restoreDraftOnFailure,
@@ -91,6 +94,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
   const [showIntegrations, setShowIntegrations] = useState(false);
+  const [newChatDelegation, setNewChatDelegation] = useState<ChatDelegation>('off');
   const loadIntegrations = useCallback(async () => {
     const app = appRef.current;
     if (!app) throw new Error('MCP app not connected');
@@ -613,6 +617,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                 prompt: message,
                 mode: 'chat',
                 profile: 'lightweight',
+                ...newChatDelegationArgs(newChatDelegation),
                 wait_seconds: 30,
               },
             });
@@ -640,7 +645,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [applyPayload, beginRun, finishRun, switchingModel, updatePendingPrompt, updateSending],
+    [applyPayload, beginRun, finishRun, newChatDelegation, switchingModel, updatePendingPrompt, updateSending],
   );
 
   const handleRetryMismatch = useCallback(async () => {
@@ -715,6 +720,9 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               selectedConversationId={selectedConversationId}
               metaMode={metaMode}
               metaWorkspace={metaWorkspace}
+              newChatDelegation={newChatDelegation}
+              onChangeNewChatDelegation={setNewChatDelegation}
+              sessionDelegation={sessionDelegationLabel(selectedMeta)}
               onSelectModel={handleLoadModel}
               onSelectSession={handleSelectSession}
               onNewChat={handleNewChat}

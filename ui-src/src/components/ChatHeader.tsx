@@ -17,7 +17,7 @@ import {
   TrashIcon,
 } from '@heroicons/react/24/outline';
 
-import { shortModel, type InstalledModel, type SessionSummary } from '../chatState';
+import { chatDelegationChoices, shortModel, type ChatDelegation, type InstalledModel, type SessionSummary } from '../chatState';
 
 export interface ChatHeaderProps {
   magnitudeStatus: 'loading' | 'ok' | 'error';
@@ -29,6 +29,9 @@ export interface ChatHeaderProps {
   selectedConversationId: string | null;
   metaMode: string;
   metaWorkspace: string;
+  newChatDelegation: ChatDelegation;
+  onChangeNewChatDelegation: (choice: ChatDelegation) => void;
+  sessionDelegation: string;
   onSelectModel: (modelId: string) => void | Promise<void>;
   onSelectSession: (conversationId: string) => void | Promise<void>;
   onNewChat: () => void;
@@ -56,6 +59,9 @@ export function ChatHeader({
   selectedConversationId,
   metaMode,
   metaWorkspace,
+  newChatDelegation,
+  onChangeNewChatDelegation,
+  sessionDelegation,
   onSelectModel,
   onSelectSession,
   onNewChat,
@@ -199,6 +205,26 @@ export function ChatHeader({
               onClick={() => void onRefreshSessions()}
             />
           </HStack>
+        </HStack>
+
+        <HStack gap={2} align="center" wrap="wrap">
+          {selectedConversationId ? (
+            <Text size="sm" color="secondary">{sessionDelegation}</Text>
+          ) : (
+            <DropdownMenu
+              button={{
+                label: 'Sub-agents: ' + chatDelegationChoices.find(choice => choice.value === newChatDelegation)?.label,
+                tooltip: 'Select roles for the new chat',
+                size: 'sm',
+                variant: 'secondary',
+                isDisabled: isBusy,
+              }}
+              items={chatDelegationChoices.map(choice => ({
+                label: choice.label,
+                onClick: () => onChangeNewChatDelegation(choice.value),
+              }))}
+            />
+          )}
         </HStack>
 
         {(metaMode || metaWorkspace) && (

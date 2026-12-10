@@ -269,3 +269,35 @@ export function computeNextPollDelayMs(
   }
   return BASE_POLL_DELAY_MS * 2 ** safeErrors;
 }
+
+export type ChatDelegation = 'off' | 'researcher' | 'reviewer' | 'both';
+
+export const chatDelegationChoices: { value: ChatDelegation; label: string }[] = [
+  { value: 'off', label: 'Off' },
+  { value: 'researcher', label: 'Researcher' },
+  { value: 'reviewer', label: 'Reviewer' },
+  { value: 'both', label: 'Researcher + reviewer' },
+];
+
+export function newChatDelegationArgs(choice: ChatDelegation): {
+  enable_subagents: boolean;
+  subagent_roles?: string[];
+} {
+  if (choice === 'off') return { enable_subagents: false };
+  return {
+    enable_subagents: true,
+    subagent_roles: choice === 'both' ? ['researcher', 'reviewer'] : [choice],
+  };
+}
+
+export function sessionDelegationLabel(meta: Record<string, unknown> | null): string {
+  if (meta?.enable_subagents === false) return 'Sub-agents: off';
+  if (meta?.enable_subagents !== true) return 'Sub-agents: session settings';
+  const roles = meta.subagent_roles;
+  if (roles == null) return 'Sub-agents: default roles';
+  if (!Array.isArray(roles) || !roles.length || roles.some(role =>
+    role !== 'researcher' && role !== 'reviewer' && role !== 'coder')) {
+    return 'Sub-agents: invalid session settings';
+  }
+  return 'Sub-agents: ' + roles.join(', ');
+}

@@ -259,12 +259,13 @@ def create_server(
         max_subagent_depth: int = 2,
         wait_seconds: int = 30,
         output_mode: OutputMode = "text",
+        subagent_roles: list[str] | None = None,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
         json_summary = output_mode == "json_summary"
         if json_summary and (
             mode != "chat" or workspace is not None or skills or mcp_servers
-            or allow_shell or allow_web or enable_subagents
+            or allow_shell or allow_web or enable_subagents or subagent_roles is not None
         ):
             return _error_payload(
                 "invalid_request", "json_summary requires a new chat without workspace, skills, MCP, shell, web, or subagents"
@@ -303,6 +304,7 @@ def create_server(
                 enable_subagents=enable_subagents,
                 max_subagent_depth=max_subagent_depth,
                 output_mode=output_mode,
+                subagent_roles=subagent_roles,
             )
             try:
                 if not json_summary:
@@ -508,6 +510,7 @@ def create_server(
                 max_model_calls=max_model_calls_val,
                 enable_subagents=bool(meta.get("enable_subagents", False)),
                 max_subagent_depth=max_depth_val,
+                subagent_roles=meta.get("subagent_roles"),
                 conversation_id=conversation_id,
             )
             try:

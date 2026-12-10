@@ -85,6 +85,7 @@ class AgentRunRequest:
     max_subagent_depth: int = 2
     conversation_id: str | None = None
     output_mode: OutputMode = "text"
+    subagent_roles: list[str] | None = None
 
 
 @dataclass
@@ -277,8 +278,10 @@ def _build_child_subagents(
     allow_web: bool,
     depth_allows_nesting: bool,
     child_behavior: types.AgentBehavior | None = None,
+    roles: list[str] | None = None,
 ) -> list[types.SubagentConfig]:
     """Build specialized child SubagentConfig definitions inheriting the parent model."""
+    child_behavior = child_behavior or types.AgentBehavior.AUTONOMOUS
     ro_tools: list[types.BuiltinTools] = [types.BuiltinTools.FINISH]
     if mode != "chat":
         if has_workspace:
@@ -305,13 +308,22 @@ def _build_child_subagents(
         else ["researcher", "reviewer"]
     )
 
-    if depth_allows_nesting:
+    if roles is not None:
+        if (
+            not isinstance(roles, list)
+            or not roles
+            or any(not isinstance(role, str) or role not in allowed_names for role in roles)
+            or len(set(roles)) != len(roles)
+        ):
+            raise ValueError("subagent_roles must contain unique roles allowed by the parent mode and workspace.")
+        allowed_names = [name for name in allowed_names if name in roles]
+        include_coder = "coder" in allowed_names
+
+    ro_names = [name for name in allowed_names if name != "coder"]
+    ro_nested_allowed = ro_names if depth_allows_nesting and ro_names else None
+    coder_nested_allowed = list(allowed_names) if depth_allows_nesting else None
+    if ro_nested_allowed:
         ro_tools.append(types.BuiltinTools.INVOKE_SUBAGENT)
-        ro_nested_allowed: list[str] | None = ["researcher", "reviewer"]
-        coder_nested_allowed: list[str] | None = list(allowed_names)
-    else:
-        ro_nested_allowed = None
-        coder_nested_allowed = None
 
     subagents: list[types.SubagentConfig] = [
         types.SubagentConfig(
@@ -386,7 +398,7 @@ def _build_child_subagents(
             )
         )
 
-    return subagents
+    return [child for child in subagents if child.name in allowed_names]
 
 
 def _extract_skill_name(skill_md: Path) -> str:
@@ -450,6 +462,8 @@ def build_agent_config(
     save_dir: Path,
 ) -> tuple[LocalOpenAIAgentConfig, bool]:
     """Construct a `LocalOpenAIAgentConfig` enforcing profile, mode, and safety policies."""
+    if req.subagent_roles is not None and not req.enable_subagents:
+        raise ValueError("subagent_roles requires enable_subagents=True.")
     if req.mode == "coding" and not req.workspace:
         raise ValueError("coding mode requires an explicit absolute 'workspace' path.")
 
@@ -505,6 +519,7 @@ def build_agent_config(
             allow_shell=req.allow_shell,
             allow_web=req.allow_web,
             depth_allows_nesting=clamped_depth > 1,
+            roles=req.subagent_roles,
             child_behavior=(
                 types.AgentBehavior.MINIMAL if req.profile == "lightweight" else None
             ),
@@ -682,6 +697,7 @@ async def run_agent_turn(
                 "max_model_calls": req.max_model_calls,
                 "enable_subagents": req.enable_subagents,
                 "max_subagent_depth": req.max_subagent_depth,
+                "subagent_roles": req.subagent_roles,
             },
         )
         session_store.append_turn(
