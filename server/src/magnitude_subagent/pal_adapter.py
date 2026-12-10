@@ -30,6 +30,7 @@ TIMEOUT_SECONDS = 120
 MAX_PROMPT_BYTES = 8192
 MAX_RESPONSE_BYTES = 65536
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
+PINNED_GGUF_MODEL = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
 
 # The isolated source copy cannot load the operator's .env or modify their checkout.
 # The hook is a Python-level restriction, not an OS/native-code sandbox.
@@ -131,7 +132,7 @@ async def _snapshot(source: Path, destination: Path) -> None:
 
 
 def _environment(home: Path, endpoint: str, model: str, key: str | None) -> dict[str, str]:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,255}", model):
+    if model != PINNED_GGUF_MODEL and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,255}", model):
         raise MagnitudeError("pal_model_unsupported", "PAL pilot requires an unambiguous model ID without option suffixes.")
     registry = home / "models.json"
     registry.write_text(json.dumps({"models": [{
