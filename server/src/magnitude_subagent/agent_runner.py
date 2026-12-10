@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from google.antigravity import Agent, LocalOpenAIAgentConfig, types
-from google.antigravity.hooks import policy
+from google.antigravity.hooks import policy, post_tool_call
 
 from magnitude_subagent.ast_preview import ast_grep_python
 from magnitude_subagent.config_loader import (
@@ -637,7 +637,8 @@ async def run_agent_turn(
     config, sandbox_requested = build_agent_config(req, session_store.save_dir)
 
     tool_calls_log: list[dict[str, Any]] = []
-    pending_calls: dict[str, dict[str, Any]] = {}
+    calls_by_id: dict[str, dict[str, Any]] = {}
+    result_status_by_id: dict[str, str] = {}
     thought_buf = ""
     text_buf = ""
     thought_chars = 0
@@ -656,6 +657,21 @@ async def run_agent_turn(
                 "text_preview": text_buf[-240:],
             }
         )
+
+    def record_result(result: types.ToolResult) -> None:
+        if result.id is None:
+            return
+        status = "error" if result.error is not None or result.exception is not None else "complete"
+        result_status_by_id[result.id] = status
+        if result.id in calls_by_id:
+            calls_by_id[result.id]["status"] = status
+
+    @post_tool_call
+    async def observe_tool_result(result: types.ToolResult) -> None:
+        record_result(result)
+        _emit("tool_result")
+
+    config.hooks = [*(config.hooks or ()), observe_tool_result]
 
     _emit("starting")
     async with agent_factory(config=config) as agent:
@@ -676,12 +692,12 @@ async def run_agent_turn(
                     call = {"name": chunk.name, "args": chunk.args}
                     tool_calls_log.append(call)
                     if chunk.id is not None:
-                        pending_calls[chunk.id] = call
+                        calls_by_id[chunk.id] = call
+                        if chunk.id in result_status_by_id:
+                            call["status"] = result_status_by_id[chunk.id]
                     _emit("tool_call")
                 elif isinstance(chunk, types.ToolResult):
-                    call = pending_calls.pop(chunk.id, None) if chunk.id else None
-                    if call is not None:
-                        call["status"] = "error" if chunk.error is not None or chunk.exception is not None else "ok"
+                    record_result(chunk)
                     _emit("tool_result")
                 else:
                     delta = getattr(chunk, "text", None)

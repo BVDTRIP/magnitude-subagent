@@ -230,7 +230,8 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
             yield ToolCall(id="tc1", name="list_directory", args={"path": str(tmp_path)}, step_index=1)
             yield ToolCall(id="tc2", name="list_directory", args={})
             yield ToolResult(id="tc1", name="list_directory", error="internal path")
-            yield ToolResult(id="tc2", name="list_directory", result={"files": []})
+            # The local SDK emits results for built-ins through PostToolCallHook.
+            await self.hook.run(None, ToolResult(id="tc2", name="list_directory", result={"files": []}))
             yield FakeTextChunk("All done!")
 
         async def text(self) -> str:
@@ -239,6 +240,7 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
     class FakeAgent:
         def __init__(self, config):
             self.conversation_id = "conv-live"
+            self.hooks = config.hooks or []
 
         async def __aenter__(self):
             return self
@@ -247,7 +249,9 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
             return False
 
         async def chat(self, prompt: str):
-            return FakeChunkResponse()
+            response = FakeChunkResponse()
+            response.hook = self.hooks[0]
+            return response
 
     events: list[dict] = []
     store = SessionStore(tmp_path / "sessions")
@@ -263,7 +267,7 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
     assert res.stop_reason == "MAX_TOOL_CALLS_EXCEEDED"
     assert res.tool_calls == [
         {"name": "list_directory", "args": {"path": str(tmp_path)}, "status": "error"},
-        {"name": "list_directory", "args": {}, "status": "ok"},
+        {"name": "list_directory", "args": {}, "status": "complete"},
     ]
     phases = [e["phase"] for e in events]
     assert "thinking" in phases
