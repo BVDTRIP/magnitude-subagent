@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import ipaddress
 import importlib.metadata
 import json
 import math
@@ -13,6 +14,8 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 PIN = "2026.3.23"
 CATEGORY = "simple_python"
@@ -24,6 +27,100 @@ ALLOWED_IDS = frozenset({"simple_python_0", "simple_python_1"})
 MAX_BYTES = 16_384
 MAX_EXPRESSION_CHARS = 2048
 TIMEOUT_SECONDS = 120
+PINNED_LOCAL_MODEL = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+DEFAULT_ENDPOINT = "http://127.0.0.1:1234/v1/chat/completions"
+INFERENCE_TIMEOUT_SECONDS = 60
+MAX_RESPONSE_BYTES = 1_048_576
+FIXTURE_PROMPT = "For this benchmark fixture, calculate the triangle area for base 10 and height 5. Return the required function call."
+
+
+def _validate_local_endpoint(endpoint: str) -> str:
+    if type(endpoint) is not str:
+        raise ValueError("Endpoint must be a loopback HTTP chat-completions URL")
+    try:
+        parsed = urlsplit(endpoint)
+        host = parsed.hostname
+        loopback = host in {"localhost", "127.0.0.1", "::1"} or bool(host and ipaddress.ip_address(host).is_loopback)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Endpoint must be a loopback HTTP chat-completions URL") from exc
+    if (parsed.scheme != "http" or not loopback or parsed.username or parsed.password
+            or parsed.path != "/v1/chat/completions" or parsed.query or parsed.fragment
+            or (port is not None and not 1 <= port <= 65535)):
+        raise ValueError("Endpoint must be a loopback HTTP chat-completions URL")
+    return endpoint
+
+
+def _local_http_transport(endpoint: str, body: bytes, timeout: int) -> bytes:
+    request = Request(endpoint, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urlopen(request, timeout=timeout) as response:
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ValueError("Local inference response exceeds size limit")
+    return raw
+
+
+def _strict_json(raw: bytes | str):
+    def reject_constant(value):
+        raise ValueError(f"Invalid JSON constant: {value}")
+    return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=reject_constant)
+
+
+def _infer_local_prediction(endpoint: str = DEFAULT_ENDPOINT, transport=None) -> dict:
+    """Request the sole harmless fixture tool call; returned calls are never executed."""
+    endpoint = _validate_local_endpoint(endpoint)
+    body = {
+        "model": PINNED_LOCAL_MODEL,
+        "auto_load": False,
+        "messages": [
+            {"role": "system", "content": "Select the one provided benchmark function. Do not suggest or request any other operation."},
+            {"role": "user", "content": FIXTURE_PROMPT},
+        ],
+        "tools": [{"type": "function", "function": {
+            "name": "calculate_triangle_area",
+            "description": "Represent the benchmark's harmless triangle-area fixture call.",
+            "parameters": {
+                "type": "object", "properties": {
+                    "base": {"type": "integer", "const": 10},
+                    "height": {"type": "integer", "const": 5},
+                }, "required": ["base", "height"], "additionalProperties": False,
+            },
+        }}],
+        "tool_choice": {"type": "function", "function": {"name": "calculate_triangle_area"}},
+        "temperature": 0,
+    }
+    send = transport or _local_http_transport
+    raw = send(endpoint, json.dumps(body, separators=(",", ":")).encode("utf-8"), INFERENCE_TIMEOUT_SECONDS)
+    if not isinstance(raw, (bytes, str)) or len(raw) > MAX_RESPONSE_BYTES:
+        raise ValueError("Invalid local inference response")
+    response = _strict_json(raw)
+    if not isinstance(response, dict) or not isinstance(response.get("choices"), list) or len(response["choices"]) != 1:
+        raise ValueError("Expected exactly one chat completion choice")
+    choice = response["choices"][0]
+    if not isinstance(choice, dict) or choice.get("finish_reason") not in (None, "tool_calls"):
+        raise ValueError("Expected a tool-call completion")
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("content") not in (None, ""):
+        raise ValueError("Unexpected text response")
+    calls = message.get("tool_calls")
+    if not isinstance(calls, list) or len(calls) != 1:
+        raise ValueError("Expected exactly one function call")
+    call = calls[0]
+    if not isinstance(call, dict) or call.get("type") != "function" or set(call) - {"id", "type", "function"}:
+        raise ValueError("Malformed function call")
+    function = call.get("function")
+    if not isinstance(function, dict) or function.get("name") != "calculate_triangle_area" or set(function) != {"name", "arguments"}:
+        raise ValueError("Unexpected function call")
+    arguments = function["arguments"]
+    if not isinstance(arguments, str):
+        raise ValueError("Function arguments must be JSON text")
+    values = _strict_json(arguments)
+    if not isinstance(values, dict) or set(values) != {"base", "height"}:
+        raise ValueError("Function arguments do not match the fixed fixture")
+    if type(values["base"]) is not int or values["base"] != 10 or type(values["height"]) is not int or values["height"] != 5:
+        raise ValueError("Function arguments do not match the fixed fixture")
+    expression = f"calculate_triangle_area(base={values['base']},height={values['height']})"
+    return {"id": "simple_python_0", "result": _safe_call(expression)}
 
 
 def _unique_pairs(pairs):
@@ -121,6 +218,24 @@ def _read_artifact(root: Path, expected_sha256: str) -> list[dict]:
     return _validated_predictions(raw)
 
 
+def _write_local_prediction(root: Path, endpoint: str) -> str:
+    if not root.is_dir() or root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+        raise ValueError("Artifact root must be a real existing directory")
+    target = root / RESULT_PATH
+    current = root
+    for part in RESULT_PATH.parts:
+        current = current / part
+        if current.exists() and (current.is_symlink() or getattr(current, "is_junction", lambda: False)()):
+            raise ValueError("Linked artifact path is not allowed")
+    if target.exists():
+        raise ValueError("Refusing to overwrite an existing prediction artifact")
+    prediction = _infer_local_prediction(endpoint)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(prediction, ensure_ascii=True) + chr(10)).encode("utf-8")
+    target.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _run(root: Path, expected_sha256: str) -> dict:
     records = _read_artifact(root, expected_sha256)
     if importlib.metadata.version("bfcl-eval") != PIN:
@@ -176,10 +291,22 @@ def _run(root: Path, expected_sha256: str) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact-root", type=Path, required=True)
-    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--sha256")
+    parser.add_argument("--infer-local", action="store_true", help="Generate the fixed harmless fixture using the pinned local Qwen model")
+    parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="Loopback OpenAI-compatible chat-completions URL")
     args = parser.parse_args()
     try:
-        print(json.dumps(_run(args.artifact_root, args.sha256)))
+        if args.infer_local:
+            if args.sha256:
+                parser.error("--sha256 is not used with --infer-local")
+            digest = _write_local_prediction(args.artifact_root, args.endpoint)
+        else:
+            if not args.sha256:
+                parser.error("--sha256 is required unless --infer-local is used")
+            digest = args.sha256
+        result = _run(args.artifact_root, digest)
+        result["artifact_sha256"] = digest
+        print(json.dumps(result))
     except (OSError, ValueError, KeyError, TypeError, ImportError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
     return 0
