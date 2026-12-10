@@ -236,6 +236,16 @@ class TaskManager:
                     failure["child_results"] = entry.result.child_results
                 if entry.result.stop_reason is not None:
                     failure["stop_reason"] = entry.result.stop_reason
+            else:
+                tools = entry.progress.get("tool_calls", [])
+                preview = entry.progress.get("text_preview", "")
+                if preview or tools:
+                    failure.update(
+                        outcome="partial",
+                        text=preview,
+                        text_is_preview=bool(preview),
+                        tool_calls=tools,
+                    )
             return failure
         if entry.status == "cancelled":
             return {

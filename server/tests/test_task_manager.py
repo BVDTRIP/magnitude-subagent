@@ -368,3 +368,20 @@ async def test_budget_stop_reports_partial_output_even_with_nonblank_text():
     assert result["outcome"] == "partial"
     assert result["stop_reason"] == "MAX_MODEL_CALLS_EXCEEDED"
     assert result["text"] == "interrupted draft"
+
+
+@pytest.mark.asyncio
+async def test_failed_stream_retains_bounded_progress_as_partial():
+    tm = TaskManager(max_concurrent=1)
+
+    async def broken_runner(req, on_progress):
+        on_progress({"tool_calls": [{"name": "view_file", "status": "complete"}],
+                     "text_preview": "unfinished reply", "text_chars": 40})
+        raise RuntimeError("stream interrupted")
+
+    result = await tm.start_task(_dummy_req(), broken_runner)
+    assert result["status"] == "failed"
+    assert result["outcome"] == "partial"
+    assert result["text"] == "unfinished reply"
+    assert result["text_is_preview"] is True
+    assert result["tool_calls"] == [{"name": "view_file", "status": "complete"}]

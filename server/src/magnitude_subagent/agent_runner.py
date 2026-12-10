@@ -655,9 +655,9 @@ async def run_agent_turn(
                 "phase": phase,
                 "tool_calls": [dict(call) for call in tool_calls_log],
                 "thought_chars": thought_chars,
-                "thought_preview": thought_buf[-240:],
+                "thought_preview": "" if req.enable_subagents else thought_buf[-240:],
                 "text_chars": text_chars,
-                "text_preview": text_buf[-240:],
+                "text_preview": "" if req.enable_subagents else text_buf[-240:],
             }
         )
 
