@@ -35,6 +35,17 @@ def require_planner_extra() -> None:
 
 
 async def make_documentation_plan(client: MagnitudeClient, model: str, brief: str) -> DocumentationPlan:
+    return await _make_documentation_plan(client, model, brief, allow_tool=False)
+
+
+async def make_documentation_plan_with_word_count(client: MagnitudeClient, model: str, brief: str) -> DocumentationPlan:
+    """Opt-in variant exposing one bounded, deterministic brief word-count tool."""
+    return await _make_documentation_plan(client, model, brief, allow_tool=True)
+
+
+async def _make_documentation_plan(
+    client: MagnitudeClient, model: str, brief: str, *, allow_tool: bool,
+) -> DocumentationPlan:
     base_url = validate_planner_request(client, brief)
     try:
         import httpx
@@ -70,7 +81,7 @@ async def make_documentation_plan(client: MagnitudeClient, model: str, brief: st
                         openai_chat_supports_max_completion_tokens=False,
                     ),
                 ),
-                output_type=NativeOutput(DocumentationPlan, strict=False),
+                output_type=NativeOutput(DocumentationPlan, strict=allow_tool),
                 instructions=(
                     "Return only a documentation outline for the supplied brief: a short goal and one to six "
                     "ordered edits described in plain text. Propose only documentation changes. Do not write "
@@ -78,13 +89,19 @@ async def make_documentation_plan(client: MagnitudeClient, model: str, brief: st
                     "If the brief is outside documentation scope, state that in the goal and suggest "
                     "providing a documentation-only brief as the sole step."
                 ),
-                retries=0,
+                tools=[count_brief_words] if allow_tool else [],
+                retries=1 if allow_tool else 0,
             )
             result = await agent.run(
                 brief,
-                usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
+                usage_limits=UsageLimits(request_limit=2 if allow_tool else 1, tool_calls_limit=1 if allow_tool else 0),
                 model_settings={"max_tokens": 640, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
             )
             return result.output
     except Exception:
         raise MagnitudeError("planner_failed", "The local model did not return a valid documentation outline.") from None
+
+
+def count_brief_words(text: Annotated[str, StringConstraints(strict=True, max_length=MAX_BRIEF_CHARS)]) -> int:
+    """Count words in bounded input; performs no I/O and changes no state."""
+    return len(text.split())
