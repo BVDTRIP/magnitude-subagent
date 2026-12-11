@@ -44,6 +44,10 @@ Delegate tasks from your coding client to a local [Magnitude](https://magnitude.
 
 ## Quickstart
 
+[![Magnitude Subagent MCP server](https://mcprush.com/badge/magnitude-subagent-mcp/card.svg)](https://mcprush.com/to/magnitude-subagent-mcp?ref=badge)
+
+[View the MCPRush listing](https://mcprush.com/bvdtrip/magnitude-subagent-mcp) for a catalog overview, or follow the steps below to install locally.
+
 Start Magnitude with a model in the `Ready` state. You need [uv](https://docs.astral.sh/uv/) and Python 3.11–3.13 for the server. Node.js 20+ and npm are needed only to rebuild the chat UI.
 
 ```bash
