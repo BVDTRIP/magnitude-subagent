@@ -856,3 +856,22 @@ async def test_child_result_is_addressable_only_within_its_parent(tmp_path):
         "conversation_id": "other", "trajectory_id": "child",
     }))
     assert unknown["error"] == "unknown_child_trajectory"
+
+
+async def test_local_qwen_summary_bounds_generation_without_enabling_tools(tmp_path, respx_mock):
+    url = "http://127.0.0.1:10100/inference/v1"
+    model = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+    client = MagnitudeClient(base_url=url)
+    client.resolve_model = AsyncMock(return_value=model)
+    route = respx_mock.post(f"{url}/chat/completions").respond(json={
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": '{"summary":"fixture",}'}}],
+    })
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path))
+    result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "mode": "chat", "model": model, "prompt": "Summarize", "output_mode": "json_summary", "auto_load": False,
+    }))
+    assert result["json_repaired"] is True
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["reasoning_effort"] == "none"
+    assert payload["max_tokens"] == 768
+    assert "tools" not in payload

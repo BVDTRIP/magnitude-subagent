@@ -18,6 +18,7 @@ from magnitude_subagent.structured_output import InvalidStructuredOutput, strict
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:10100/inference/v1"
+QWEN35_4B_GGUF = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -136,6 +137,8 @@ class MagnitudeClient:
             ],
             "stream": False,
         }
+        if base_url == DEFAULT_BASE_URL and model == QWEN35_4B_GGUF:
+            request.update(reasoning_effort="none", max_tokens=768, temperature=0)
         body = bytearray()
         headers = {**self._headers(), "Accept-Encoding": "identity"}
         async with asyncio.timeout(self.structured_timeout), httpx.AsyncClient(
