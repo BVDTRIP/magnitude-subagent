@@ -353,6 +353,32 @@ def create_server(
             await tm.release_reservation(token)
 
     @server.tool()
+    async def magnitude_microsandbox_probe(wait_seconds: int = 30) -> dict[str, Any]:
+        """Run the fixed two-guest isolation probe, not arbitrary commands or model inference."""
+        from magnitude_subagent.microsandbox_adapter import configured_runtime, run_microsandbox_probe
+
+        if not 0 <= wait_seconds <= 30:
+            return _error_payload("invalid_request", "wait_seconds must be 0..30")
+        try:
+            root, python = configured_runtime()
+        except (RuntimeError, OSError):
+            return _error_payload("microsandbox_unavailable", "Pinned runtime and cached image required.")
+        token, conflict = await tm.try_reserve(label="microsandbox-probe", exclusive=True)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+        try:
+            req = AgentRunRequest(prompt="Fixed isolation probe", model="fixed-isolation-probe",
+                                  base_url=client.base_url, mode="chat")
+
+            async def runner(request: AgentRunRequest, on_progress=None) -> AgentRunResult:
+                return await run_microsandbox_probe(root, python, on_progress)
+
+            return await tm.start_task(req, runner, wait_seconds=wait_seconds,
+                                       reservation_token=token, exclusive_task=True)
+        finally:
+            await tm.release_reservation(token)
+
+    @server.tool()
     async def magnitude_mcp_agent_review(prompt: str, model: str | None = None, wait_seconds: int = 30) -> dict[str, Any]:
         """Run explicit MCP Agent security/API/test review and synthesis using inline text."""
         from magnitude_subagent.mcp_agent_workflows import configured_runtime, run_review, validate_request

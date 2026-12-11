@@ -5,7 +5,7 @@ import hashlib
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
-from magnitude_subagent import rtk_filter, pal_adapter, deepagents_adapter, mcp_agent_workflows
+from magnitude_subagent import rtk_filter, pal_adapter, deepagents_adapter, mcp_agent_workflows, microsandbox_adapter
 from magnitude_subagent.magnitude_client import MagnitudeError
 
 
@@ -71,9 +71,14 @@ def integration_inventory() -> list[dict[str, Any]]:
         "installed_versions": {}, "scope": "Opt-in agent tool for inline git-status filtering on Windows x64.",
         "limit": "No automatic SDK output interception; other platforms unavailable.",
     })
+    try:
+        microsandbox_adapter.configured_runtime()
+        microsandbox_state = "present"
+    except (RuntimeError, OSError):
+        microsandbox_state = "blocked"
     result.extend([
         probe("bfcl", "BFCL", "2026.3.23", "Versioned local tool-call fixture and offline scorer.",
-              "Explicit local inference CLI for one fixture. No full benchmark coverage."),
+              "Explicit local inference CLI for three single-turn fixtures. No full benchmark coverage."),
         managed("pal", "PAL MCP", "9.8.2", pal_adapter.configured_runtime,
                 "Managed local single-turn chat; MAGNITUDE_PAL_ROOT.",
                 "Configured path presence only; version and contract checked at invocation. No live model or codereview verification."),
@@ -85,9 +90,9 @@ def integration_inventory() -> list[dict[str, Any]]:
                 "Configured interpreter presence only. No live model, router or optimizer verification."),
         {
             "id": "microsandbox", "name": "Microsandbox", "version": "0.8.4",
-            "state": "blocked", "installed_versions": {},
-            "scope": "No verified MicroVM integration.",
-            "limit": "Isolation unavailable unless a real runtime boundary is verified; no host fallback.",
+            "state": microsandbox_state, "installed_versions": {},
+            "scope": "Opt-in fixed two-guest isolation probe; MAGNITUDE_MICROSANDBOX_ROOT.",
+            "limit": "Runtime presence is not live health or SDK shell isolation. Network enforcement is not verified. No host fallback.",
         },
     ])
     return result

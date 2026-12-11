@@ -7,7 +7,7 @@ from magnitude_subagent.magnitude_client import MagnitudeClient
 
 
 def test_inventory_distinguishes_presence_from_health(monkeypatch):
-    for key in ("PAL", "DEEPAGENTS", "MCP_AGENT"):
+    for key in ("PAL", "DEEPAGENTS", "MCP_AGENT", "MICROSANDBOX"):
         monkeypatch.delenv(f"MAGNITUDE_{key}_ROOT", raising=False)
     monkeypatch.setattr(integrations, "_installed", lambda name: None)
     monkeypatch.setattr(integrations.rtk_filter, "supported_platform", lambda: False)

@@ -33,6 +33,7 @@ TOOL_META = {
     "magnitude_plan_documentation": {},
     "magnitude_pal_chat": {},
     "magnitude_deepagents_plan": {},
+    "magnitude_microsandbox_probe": {},
     "magnitude_mcp_agent_review": {},
     "magnitude_load_model": {},
     "magnitude_invoke_subagent": {"ui": {"resourceUri": APP_URI}},
