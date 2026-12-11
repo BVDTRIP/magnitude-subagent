@@ -9,6 +9,7 @@ import sys
 from urllib.parse import urlsplit
 
 MAX_RESULT_BYTES = 65536
+QWEN35_4B_GGUF = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
 STAGES = ("security", "api", "tests", "synthesis")
 _STAGE = "worker_input"
 
@@ -74,6 +75,12 @@ async def run(request):
             completion = RequestCompletionRequest.model_validate(args[0])
             if completion.config.base_url != request["endpoint"] or completion.payload.get("model") != model or completion.payload.get("tools"):
                 raise RuntimeError("Unexpected provider configuration")
+            if model == QWEN35_4B_GGUF:
+                # The upstream OpenAI factory omits this value for non-OpenAI model IDs.
+                completion = completion.model_copy(update={"payload": {
+                    **completion.payload, "reasoning_effort": "none",
+                }})
+                args = (completion, *args[1:])
             async with lock:
                 if self.completed >= len(STAGES):
                     raise RuntimeError("Workflow activity limit")

@@ -44,6 +44,8 @@ async def test_real_mcp_agent_fanout_fanin(tmp_path, monkeypatch, model):
             body = json.loads(await reader.readexactly(size))
             assert first.startswith("POST /v1/chat/completions ")
             assert body["model"] == model
+            if model.startswith("hf:"):
+                assert body["reasoning_effort"] == "none"
             assert not body.get("tools")
             messages = body["messages"]
             system = " ".join(str(m.get("content")) for m in messages if m["role"] == "system")
