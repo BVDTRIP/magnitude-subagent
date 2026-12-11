@@ -9,10 +9,18 @@ import sys
 from urllib.parse import urlsplit
 
 MAX_RESULT_BYTES = 65536
+QWEN35_4B_GGUF = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
 STAGES = ("security", "api", "tests", "synthesis")
+_STAGE = "worker_input"
+
+
+class ProviderResultError(RuntimeError):
+    """Fixed diagnostic codes for an unusable provider completion."""
 
 
 async def run(request):
+    global _STAGE
+    _STAGE = "endpoint_validation"
     endpoint = urlsplit(request["endpoint"])
     if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port or endpoint.username or endpoint.query or endpoint.fragment:
         raise ValueError("Invalid local endpoint")
@@ -28,9 +36,11 @@ async def run(request):
             raise PermissionError("Worker operation blocked")
 
     # The Windows event loop's self-pipe exists before the hook is installed.
+    _STAGE = "dependency_validation"
     sys.addaudithook(guard)
     if importlib.metadata.version("mcp-agent") != "0.2.6" or importlib.metadata.version("mcp") != "1.30.0" or importlib.metadata.version("openai") != "3.66.0":
         raise RuntimeError("Unexpected isolated package versions")
+    _STAGE = "dependency_import"
     from mcp_agent.app import MCPApp
     from mcp_agent.agents.agent import AgentTasks, InitAggregatorRequest
     from mcp_agent.config import Settings
@@ -69,14 +79,27 @@ async def run(request):
             completion = RequestCompletionRequest.model_validate(args[0])
             if completion.config.base_url != request["endpoint"] or completion.payload.get("model") != model or completion.payload.get("tools"):
                 raise RuntimeError("Unexpected provider configuration")
+            if model == QWEN35_4B_GGUF:
+                # The upstream OpenAI factory omits this value for non-OpenAI model IDs.
+                completion = completion.model_copy(update={"payload": {
+                    **completion.payload, "reasoning_effort": "none",
+                }})
+                args = (completion, *args[1:])
             async with lock:
                 if self.completed >= len(STAGES):
                     raise RuntimeError("Workflow activity limit")
                 result = await super().execute(task, *args, **kwargs)
                 if isinstance(result, BaseException):
                     raise result
-                if not result.choices or result.choices[0].finish_reason != "stop" or result.choices[0].message.tool_calls or not result.choices[0].message.content:
-                    raise RuntimeError("Unexpected provider response")
+                if not result.choices:
+                    raise ProviderResultError("no_choices")
+                choice = result.choices[0]
+                if choice.finish_reason == "length":
+                    raise ProviderResultError("completion_token_limit")
+                if choice.finish_reason != "stop" or choice.message.tool_calls:
+                    raise ProviderResultError("unexpected_completion")
+                if not choice.message.content:
+                    raise ProviderResultError("empty_completion")
                 self.completed += 1
                 return result
 
@@ -87,6 +110,7 @@ async def run(request):
                     raise result
             return results
 
+    _STAGE = "workflow_setup"
     settings = Settings(
         _env_file=None, execution_engine="asyncio",
         usage_telemetry={"enabled": False}, otel={"enabled": False},
@@ -98,29 +122,39 @@ async def run(request):
         context = app.context
         executor = LocalSerialExecutor()
         context.executor = executor
-        params = RequestParams(model=model, maxTokens=512, max_iterations=1, use_history=False, parallel_tool_calls=False)
+        params = RequestParams(
+            model=model, maxTokens=768 if model == QWEN35_4B_GGUF else 512,
+            max_iterations=1, use_history=False, parallel_tool_calls=False,
+        )
         specs = [
-            AgentSpec(name="security", instruction="Review the supplied text for security defects. Return findings and evidence only.", server_names=[]),
-            AgentSpec(name="api", instruction="Review API contracts, correctness and compatibility in the supplied text. Return findings and evidence only.", server_names=[]),
-            AgentSpec(name="tests", instruction="Review the supplied text for test coverage and failure paths. Return findings and evidence only.", server_names=[]),
+            AgentSpec(name="security", instruction="Review the supplied text for security defects. Return findings and evidence in at most 60 words.", server_names=[]),
+            AgentSpec(name="api", instruction="Review API contracts, correctness and compatibility in the supplied text. Return findings and evidence in at most 60 words.", server_names=[]),
+            AgentSpec(name="tests", instruction="Review the supplied text for test coverage and failure paths. Return findings and evidence in at most 60 words.", server_names=[]),
         ]
+        # The factory treats the first colon as a provider separator.
         workflow = create_parallel_llm(
             fan_out=specs,
-            fan_in=AgentSpec(name="synthesis", instruction="Synthesize the three reviews into prioritized findings. Do not invent evidence or modify files.", server_names=[]),
-            provider="openai", model=model, request_params=params, context=context,
+            fan_in=AgentSpec(name="synthesis", instruction="Synthesize the three reviews into prioritized findings. Use at most 100 words. Do not invent evidence or modify files.", server_names=[]),
+            provider="openai", model=f"openai:{model}", request_params=params, context=context,
             name="local-review",
         )
+        _STAGE = "model_workflow"
         text = await workflow.generate_str(request["prompt"], request_params=params)
+        _STAGE = "result_validation"
         if executor.completed != len(STAGES) or not isinstance(text, str) or not text.strip():
             raise RuntimeError("Incomplete review workflow")
     return {"text": text, "tool_calls": [], "model_calls": executor.completed}
 
 
 def main():
+    global _STAGE
+    _STAGE = "worker_input"
     raw = sys.stdin.buffer.read(32769)
     if len(raw) > 32768:
         raise ValueError("Input too large")
-    result = asyncio.run(run(json.loads(raw)))
+    request = json.loads(raw)
+    result = asyncio.run(run(request))
+    _STAGE = "worker_output"
     data = json.dumps(result, ensure_ascii=True).encode("utf-8")
     if len(data) > MAX_RESULT_BYTES:
         raise ValueError("Output too large")
@@ -131,5 +165,7 @@ def main():
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except Exception:
+    except Exception as exc:
+        code = str(exc) if isinstance(exc, ProviderResultError) else "worker_exception"
+        sys.stdout.buffer.write(json.dumps({"_worker_error": {"stage": _STAGE, "code": code}}).encode("ascii"))
         raise SystemExit(1) from None

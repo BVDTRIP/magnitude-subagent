@@ -11,6 +11,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
+
 from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult
 from magnitude_subagent.structured_output import InvalidStructuredOutput
 
@@ -179,8 +181,15 @@ class TaskManager:
                 entry.status = "failed"
                 entry.error = f"{type(exc).__name__}: {exc}"
             else:
-                entry.status = "completed"
                 entry.result = t.result()
+                if entry.result.stop_reason is not None:
+                    entry.status = "failed"
+                    entry.error = "budget_exhausted"
+                elif entry.result.text.strip() or entry.result.structured_output is not None:
+                    entry.status = "completed"
+                else:
+                    entry.status = "failed"
+                    entry.error = "empty_final_response"
 
     def _format_entry(self, entry: _ManagedTask) -> dict[str, Any]:
         self._sync_done_state(entry)
@@ -196,18 +205,48 @@ class TaskManager:
                 "sandbox_active": entry.result.sandbox_active,
                 "elapsed_seconds": entry.result.elapsed_seconds,
             }
+            if entry.result.usage:
+                result["usage"] = entry.result.usage
+            if entry.result.child_results:
+                result["child_results"] = entry.result.child_results
             if entry.result.structured_output is not None:
                 result["structured_output"] = entry.result.structured_output
                 result["json_repaired"] = entry.result.json_repaired
             return result
         if entry.status == "failed":
-            return {
+            failure = {
                 "status": "failed",
                 "task_id": entry.task_id,
                 "model": entry.model,
                 "error": entry.error or "Unknown error",
                 "elapsed_seconds": elapsed,
             }
+            if entry.result is not None:
+                failure.update(
+                    conversation_id=entry.result.conversation_id,
+                    text=entry.result.text,
+                    tool_calls=entry.result.tool_calls,
+                    sandbox_active=entry.result.sandbox_active,
+                    elapsed_seconds=entry.result.elapsed_seconds,
+                    outcome="partial" if entry.result.text.strip() or entry.result.tool_calls else "failed",
+                )
+                if entry.result.usage:
+                    failure["usage"] = entry.result.usage
+                if entry.result.child_results:
+                    failure["child_results"] = entry.result.child_results
+                if entry.result.stop_reason is not None:
+                    failure["stop_reason"] = entry.result.stop_reason
+            else:
+                tools = entry.progress.get("tool_calls", [])
+                preview = entry.progress.get("text_preview", "")
+                if preview or tools:
+                    failure.update(
+                        outcome="partial",
+                        text=preview,
+                        text_is_preview=bool(preview),
+                        tool_calls=tools,
+                    )
+            return failure
         if entry.status == "cancelled":
             return {
                 "status": "cancelled",
@@ -259,6 +298,10 @@ class TaskManager:
                         return await runner(req, on_progress=_on_progress)  # type: ignore[call-arg]
                     return await runner(req)
                 except InvalidStructuredOutput:
+                    raise
+                except (TimeoutError, httpx.TimeoutException):
+                    if req.output_mode == "json_summary":
+                        raise RuntimeError("structured_turn_failed: structured chat deadline exceeded") from None
                     raise
                 except Exception:
                     if req.output_mode == "json_summary":

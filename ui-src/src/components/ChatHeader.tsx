@@ -17,7 +17,8 @@ import {
   TrashIcon,
 } from '@heroicons/react/24/outline';
 
-import { shortModel, type InstalledModel, type SessionSummary } from '../chatState';
+import { chatDelegationChoices, shortModel, type ChatDelegation, type ChatPanel, type InstalledModel, type SessionSummary } from '../chatState';
+import { modelLoadAllowed, modelStatusLabel } from '../modelCatalog';
 
 export interface ChatHeaderProps {
   magnitudeStatus: 'loading' | 'ok' | 'error';
@@ -29,13 +30,16 @@ export interface ChatHeaderProps {
   selectedConversationId: string | null;
   metaMode: string;
   metaWorkspace: string;
+  newChatDelegation: ChatDelegation;
+  onChangeNewChatDelegation: (choice: ChatDelegation) => void;
+  sessionDelegation: string;
   onSelectModel: (modelId: string) => void | Promise<void>;
   onSelectSession: (conversationId: string) => void | Promise<void>;
   onNewChat: () => void;
   onDeleteSession: () => void | Promise<void>;
   onRefreshSessions: () => void | Promise<void>;
-  showIntegrations: boolean;
-  onToggleIntegrations: () => void;
+  activePanel: ChatPanel;
+  onSelectPanel: (panel: ChatPanel) => void;
 }
 
 /**
@@ -56,13 +60,16 @@ export function ChatHeader({
   selectedConversationId,
   metaMode,
   metaWorkspace,
+  newChatDelegation,
+  onChangeNewChatDelegation,
+  sessionDelegation,
   onSelectModel,
   onSelectSession,
   onNewChat,
   onDeleteSession,
   onRefreshSessions,
-  showIntegrations,
-  onToggleIntegrations,
+  activePanel,
+  onSelectPanel,
 }: ChatHeaderProps) {
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -71,7 +78,7 @@ export function ChatHeader({
     magnitudeStatus === 'ok' ? 'success' : magnitudeStatus === 'error' ? 'error' : 'neutral';
   const statusDotLabel =
     magnitudeStatus === 'ok'
-      ? 'Magnitude ready'
+      ? 'Magnitude online'
       : magnitudeStatus === 'error'
         ? 'Magnitude error'
         : 'Magnitude loading';
@@ -91,9 +98,9 @@ export function ChatHeader({
   }));
 
   const modelMenuItems = installedModels
-    .filter((m) => m.id && m.status !== 'Unknown')
+    .filter(modelLoadAllowed)
     .map((m) => ({
-      label: `${m.name || shortModel(m.id)} (${m.status || 'Installed'})`,
+      label: `${m.name || shortModel(m.id)} (${modelStatusLabel(m)})`,
       onClick: () => {
         void onSelectModel(m.id);
       },
@@ -124,9 +131,10 @@ export function ChatHeader({
           </HStack>
 
           <HStack gap={1} align="center" wrap="wrap">
-            <Button label={showIntegrations ? "Back to chat" : "Integrations"} size="sm" variant="ghost" onClick={onToggleIntegrations} />
+            <Button label={activePanel === "models" ? "Back to chat" : "Models"} size="sm" variant="ghost" onClick={() => onSelectPanel(activePanel === "models" ? "chat" : "models")} />
+            <Button label={activePanel === "integrations" ? "Back to chat" : "Integrations"} size="sm" variant="ghost" onClick={() => onSelectPanel(activePanel === "integrations" ? "chat" : "integrations")} />
             <StatusDot variant={statusDotVariant} label={statusDotLabel} isPulsing={isBusy} />
-            {modelMenuItems.length > 0 && !isBusy ? (
+            {magnitudeStatus === 'ok' && modelMenuItems.length > 0 && !isBusy ? (
               <DropdownMenu
                 button={{
                   label: switchingModel ? 'Loading...' : shortModel(activeModel),
@@ -199,6 +207,26 @@ export function ChatHeader({
               onClick={() => void onRefreshSessions()}
             />
           </HStack>
+        </HStack>
+
+        <HStack gap={2} align="center" wrap="wrap">
+          {selectedConversationId ? (
+            <Text size="sm" color="secondary">{sessionDelegation}</Text>
+          ) : (
+            <DropdownMenu
+              button={{
+                label: 'Sub-agents: ' + chatDelegationChoices.find(choice => choice.value === newChatDelegation)?.label,
+                tooltip: 'Select roles for the new chat',
+                size: 'sm',
+                variant: 'secondary',
+                isDisabled: isBusy,
+              }}
+              items={chatDelegationChoices.map(choice => ({
+                label: choice.label,
+                onClick: () => onChangeNewChatDelegation(choice.value),
+              }))}
+            />
+          )}
         </HStack>
 
         {(metaMode || metaWorkspace) && (

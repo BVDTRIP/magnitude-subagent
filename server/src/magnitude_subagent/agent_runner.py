@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 from google.antigravity import Agent, LocalOpenAIAgentConfig, types
-from google.antigravity.hooks import policy
+from google.antigravity.hooks import policy, post_tool_call
 
+from magnitude_subagent.ast_preview import ast_grep_python
+from magnitude_subagent.rtk_filter import rtk_git_status
 from magnitude_subagent.config_loader import (
     load_allowlisted_mcp_servers,
     resolve_skills_paths,
@@ -24,6 +26,7 @@ AgentMode = Literal["coding", "readonly", "chat"]
 AgentProfile = Literal["lightweight", "full"]
 OutputMode = Literal["text", "json_summary"]
 
+MAX_CAPTURED_CHILD_TEXT_CHARS = 16_384
 DEFAULT_SESSIONS_DIR = Path.home() / ".gemini" / "antigravity" / "magnitude-subagent" / "sessions"
 
 _DESTRUCTIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -85,6 +88,10 @@ class AgentRunRequest:
     max_subagent_depth: int = 2
     conversation_id: str | None = None
     output_mode: OutputMode = "text"
+    constrain_summary: bool = False
+    enable_ast_grep: bool = False
+    enable_rtk: bool = False
+    subagent_roles: list[str] | None = None
 
 
 @dataclass
@@ -97,6 +104,9 @@ class AgentRunResult:
     elapsed_seconds: float = 0.0
     structured_output: dict[str, str] | None = None
     json_repaired: bool = False
+    stop_reason: str | None = None
+    child_results: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] | None = None
 
 
 class SessionStore:
@@ -276,8 +286,10 @@ def _build_child_subagents(
     allow_web: bool,
     depth_allows_nesting: bool,
     child_behavior: types.AgentBehavior | None = None,
+    roles: list[str] | None = None,
 ) -> list[types.SubagentConfig]:
     """Build specialized child SubagentConfig definitions inheriting the parent model."""
+    child_behavior = child_behavior or types.AgentBehavior.AUTONOMOUS
     ro_tools: list[types.BuiltinTools] = [types.BuiltinTools.FINISH]
     if mode != "chat":
         if has_workspace:
@@ -304,13 +316,23 @@ def _build_child_subagents(
         else ["researcher", "reviewer"]
     )
 
-    if depth_allows_nesting:
+    if roles is not None:
+        allowed_names.extend(["planner", "qa"])
+        if (
+            not isinstance(roles, list)
+            or not roles
+            or any(not isinstance(role, str) or role not in allowed_names for role in roles)
+            or len(set(roles)) != len(roles)
+        ):
+            raise ValueError("subagent_roles must contain unique roles allowed by the parent mode and workspace.")
+        allowed_names = [name for name in allowed_names if name in roles]
+        include_coder = "coder" in allowed_names
+
+    ro_names = [name for name in allowed_names if name != "coder"]
+    ro_nested_allowed = ro_names if depth_allows_nesting and ro_names else None
+    coder_nested_allowed = list(allowed_names) if depth_allows_nesting else None
+    if ro_nested_allowed:
         ro_tools.append(types.BuiltinTools.INVOKE_SUBAGENT)
-        ro_nested_allowed: list[str] | None = ["researcher", "reviewer"]
-        coder_nested_allowed: list[str] | None = list(allowed_names)
-    else:
-        ro_nested_allowed = None
-        coder_nested_allowed = None
 
     subagents: list[types.SubagentConfig] = [
         types.SubagentConfig(
@@ -347,6 +369,32 @@ def _build_child_subagents(
             ),
         ),
     ]
+
+    for name, description, instructions in (
+        (
+            "planner",
+            "Read-only implementation planner focused on sequencing and verification.",
+            "Create an implementation plan with ordered steps, affected files, dependencies, "
+            "and checks for each step. Identify assumptions and leave all files unchanged.",
+        ),
+        (
+            "qa",
+            "Read-only QA agent focused on acceptance criteria and verification evidence.",
+            "Check the acceptance criteria against the available evidence. Report which checks "
+            "passed, failed, or were not run. Identify missing tests without editing files.",
+        ),
+    ):
+        if name in allowed_names:
+            subagents.append(types.SubagentConfig(
+                name=name,
+                description=description,
+                system_instructions=instructions,
+                capabilities=types.SubagentCapabilities(
+                    agent_behavior=child_behavior,
+                    enabled_tools=list(ro_tools),
+                    allowed_subagents=list(ro_nested_allowed) if ro_nested_allowed is not None else None,
+                ),
+            ))
 
     if include_coder:
         coder_tools: list[types.BuiltinTools] = [
@@ -385,7 +433,7 @@ def _build_child_subagents(
             )
         )
 
-    return subagents
+    return [child for child in subagents if child.name in allowed_names]
 
 
 def _extract_skill_name(skill_md: Path) -> str:
@@ -444,11 +492,25 @@ def _format_lightweight_skills_hint(skills_paths: list[str]) -> str:
     )
 
 
+def _delegation_guidance(allowed_names: list[str]) -> str:
+    names = ", ".join(allowed_names)
+    return (
+        f"Preconfigured subagent types: {names}. Do not redefine these types. "
+        "Use invoke_subagent with the exact TypeName, a distinct Role label, and a concrete Prompt. "
+        "When asked to delegate, delegate instead of doing it yourself. "
+        "The SDK sends a completion notification automatically; do not poll repeatedly, "
+        "send redundant status requests, or read subagent transcripts for results. "
+        "Only report a child result after receiving it; otherwise report that it is incomplete."
+    )
+
+
 def build_agent_config(
     req: AgentRunRequest,
     save_dir: Path,
 ) -> tuple[LocalOpenAIAgentConfig, bool]:
     """Construct a `LocalOpenAIAgentConfig` enforcing profile, mode, and safety policies."""
+    if req.subagent_roles is not None and not req.enable_subagents:
+        raise ValueError("subagent_roles requires enable_subagents=True.")
     if req.mode == "coding" and not req.workspace:
         raise ValueError("coding mode requires an explicit absolute 'workspace' path.")
 
@@ -481,6 +543,10 @@ def build_agent_config(
     if mcp_servers:
         kwargs["mcp_servers"] = mcp_servers
     effective_instructions = req.system_instructions
+    if mcp_servers:
+        names = ", ".join(server.name for server in mcp_servers)
+        hint = f"Configured MCP server names are case-sensitive: {names}. Use these exact names when calling MCP tools."
+        effective_instructions = f"{effective_instructions}\n\n{hint}" if effective_instructions else hint
     if req.profile == "lightweight" and skills_paths:
         skills_hint = _format_lightweight_skills_hint(skills_paths)
         if skills_hint:
@@ -494,6 +560,12 @@ def build_agent_config(
     if req.conversation_id:
         kwargs["conversation_id"] = req.conversation_id
 
+    if req.mode in {"readonly", "coding"}:
+        if req.enable_ast_grep:
+            kwargs.setdefault("tools", []).append(ast_grep_python)
+        if req.enable_rtk:
+            kwargs.setdefault("tools", []).append(rtk_git_status)
+
     child_subagents: list[types.SubagentConfig] = []
     clamped_depth: int | None = None
     if req.enable_subagents:
@@ -504,11 +576,22 @@ def build_agent_config(
             allow_shell=req.allow_shell,
             allow_web=req.allow_web,
             depth_allows_nesting=clamped_depth > 1,
+            roles=req.subagent_roles,
             child_behavior=(
                 types.AgentBehavior.MINIMAL if req.profile == "lightweight" else None
             ),
         )
         kwargs["subagents"] = child_subagents
+        delegation_hint = _delegation_guidance([child.name for child in child_subagents])
+        kwargs["system_instructions"] = (
+            f"{effective_instructions}\n\n{delegation_hint}" if effective_instructions else delegation_hint
+        )
+        for child in child_subagents:
+            allowed = child.capabilities.allowed_subagents if child.capabilities else None
+            if allowed:
+                child.system_instructions = (
+                    f"{child.system_instructions}\n\n{_delegation_guidance(allowed)}"
+                )
 
     config = LocalOpenAIAgentConfig(**kwargs)
     if req.profile == "lightweight":
@@ -589,6 +672,9 @@ async def run_agent_turn(
     config, sandbox_requested = build_agent_config(req, session_store.save_dir)
 
     tool_calls_log: list[dict[str, Any]] = []
+    calls_by_id: dict[str, dict[str, Any]] = {}
+    child_results: dict[str, dict[str, Any]] = {}
+    result_status_by_id: dict[str, str] = {}
     thought_buf = ""
     text_buf = ""
     thought_chars = 0
@@ -600,13 +686,28 @@ async def run_agent_turn(
         on_progress(
             {
                 "phase": phase,
-                "tool_calls": list(tool_calls_log),
+                "tool_calls": [dict(call) for call in tool_calls_log],
                 "thought_chars": thought_chars,
-                "thought_preview": thought_buf[-240:],
+                "thought_preview": "" if req.enable_subagents else thought_buf[-240:],
                 "text_chars": text_chars,
-                "text_preview": text_buf[-240:],
+                "text_preview": "" if req.enable_subagents else text_buf[-240:],
             }
         )
+
+    def record_result(result: types.ToolResult) -> None:
+        if result.id is None:
+            return
+        status = "error" if result.error is not None or result.exception is not None else "complete"
+        result_status_by_id[result.id] = status
+        if result.id in calls_by_id:
+            calls_by_id[result.id]["status"] = status
+
+    @post_tool_call
+    async def observe_tool_result(result: types.ToolResult) -> None:
+        record_result(result)
+        _emit("tool_result")
+
+    config.hooks = [*(config.hooks or ()), observe_tool_result]
 
     _emit("starting")
     async with agent_factory(config=config) as agent:
@@ -615,6 +716,8 @@ async def run_agent_turn(
             if getattr(status, "available", None) is not True:
                 raise SandboxUnavailableError("sandbox_unavailable: the SDK did not confirm shell isolation")
         sandbox_active = sandbox_requested
+        conversation = getattr(agent, "conversation", None) if req.enable_subagents else None
+        history_start = len(conversation.history) if conversation is not None else 0
         response = await agent.chat(req.prompt)
         if hasattr(response, "chunks"):
             async for chunk in response.chunks:
@@ -624,17 +727,17 @@ async def run_agent_turn(
                     thought_buf = (thought_buf + delta)[-600:]
                     _emit("thinking")
                 elif isinstance(chunk, types.ToolCall):
-                    tool_calls_log.append(
-                        {
-                            "name": getattr(chunk, "name", str(chunk)),
-                            "args": getattr(chunk, "args", {}),
-                        }
-                    )
+                    call = {"name": chunk.name, "args": chunk.args}
+                    if chunk.server_name:
+                        call["server_name"] = chunk.server_name
+                    tool_calls_log.append(call)
+                    if chunk.id is not None:
+                        calls_by_id[chunk.id] = call
+                        if chunk.id in result_status_by_id:
+                            call["status"] = result_status_by_id[chunk.id]
                     _emit("tool_call")
                 elif isinstance(chunk, types.ToolResult):
-                    has_err = bool(getattr(chunk, "error", None) or getattr(chunk, "exception", None))
-                    if has_err and tool_calls_log:
-                        tool_calls_log[-1]["status"] = "error"
+                    record_result(chunk)
                     _emit("tool_result")
                 else:
                     delta = getattr(chunk, "text", None)
@@ -653,6 +756,42 @@ async def run_agent_turn(
                 _emit("tool_call")
         _emit("finalizing")
         text = await response.text()
+        if conversation is not None:
+            # The SDK's conversational stream flattens root and child deltas.
+            # Its history retains trajectory ownership, including on nested turns.
+            text = ""
+            for step in conversation.history[history_start:]:
+                for tool_call in step.tool_calls:
+                    if step.parent_trajectory_id and tool_call.id in calls_by_id:
+                        calls_by_id[tool_call.id]["trajectory_id"] = step.trajectory_id
+                if step.parent_trajectory_id and step.trajectory_id:
+                    child = child_results.setdefault(step.trajectory_id, {
+                        "trajectory_id": step.trajectory_id,
+                        "parent_trajectory_id": step.parent_trajectory_id,
+                        "text": "",
+                        "status": "incomplete",
+                    })
+                    if step.is_complete_response and step.content.strip():
+                        child.update(text=step.content[:MAX_CAPTURED_CHILD_TEXT_CHARS], status="completed")
+                        if len(step.content) > MAX_CAPTURED_CHILD_TEXT_CHARS:
+                            child["text_truncated"] = True
+                        else:
+                            child.pop("text_truncated", None)
+                elif step.is_complete_response:
+                    text = step.content
+        usage_metadata = getattr(response, "usage_metadata", None)
+        usage = (
+            usage_metadata.model_dump(exclude_none=True, mode="json")
+            if isinstance(usage_metadata, types.UsageMetadata)
+            else None
+        )
+        sdk_stop_reason = getattr(response, "stop_reason", types.StopReason.UNSPECIFIED)
+        stop_reason = (
+            sdk_stop_reason.value
+            if isinstance(sdk_stop_reason, types.StopReason)
+            and sdk_stop_reason != types.StopReason.UNSPECIFIED
+            else None
+        )
         conv_id = str(getattr(agent, "conversation_id", None) or req.conversation_id or "")
 
     elapsed = round(time.monotonic() - started, 3)
@@ -674,7 +813,10 @@ async def run_agent_turn(
                 "max_tool_calls": req.max_tool_calls,
                 "max_model_calls": req.max_model_calls,
                 "enable_subagents": req.enable_subagents,
+                "enable_ast_grep": req.enable_ast_grep,
+                "enable_rtk": req.enable_rtk,
                 "max_subagent_depth": req.max_subagent_depth,
+                "subagent_roles": req.subagent_roles,
             },
         )
         session_store.append_turn(
@@ -683,6 +825,9 @@ async def run_agent_turn(
                 "prompt": req.prompt,
                 "text": text,
                 "tool_calls": tool_calls_log,
+                "stop_reason": stop_reason,
+                "usage": usage,
+                "child_results": list(child_results.values()),
                 "model": req.model,
                 "mode": req.mode,
                 "sandbox_active": sandbox_active,
@@ -695,6 +840,9 @@ async def run_agent_turn(
         model=req.model,
         text=text,
         tool_calls=tool_calls_log,
+        stop_reason=stop_reason,
+        usage=usage,
+        child_results=list(child_results.values()),
         sandbox_active=sandbox_active,
         elapsed_seconds=elapsed,
     )

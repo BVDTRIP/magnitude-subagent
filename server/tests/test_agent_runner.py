@@ -216,17 +216,23 @@ async def test_run_agent_turn_persists_metadata_and_collects_tool_calls(tmp_path
 
 @pytest.mark.asyncio
 async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
-    from google.antigravity.types import Thought, ToolCall
+    from google.antigravity.types import StopReason, Thought, ToolCall, ToolResult, UsageMetadata
 
     class FakeTextChunk:
         def __init__(self, text: str):
             self.text = text
 
     class FakeChunkResponse:
+        stop_reason = StopReason.MAX_TOOL_CALLS_EXCEEDED
+        usage_metadata = UsageMetadata(prompt_token_count=12, candidates_token_count=3)
         @property
         async def chunks(self):
             yield Thought(text="Let me inspect the files first.", step_index=0)
             yield ToolCall(id="tc1", name="list_directory", args={"path": str(tmp_path)}, step_index=1)
+            yield ToolCall(id="tc2", name="list_directory", args={})
+            yield ToolResult(id="tc1", name="list_directory", error="internal path")
+            # The local SDK emits results for built-ins through PostToolCallHook.
+            await self.hook.run(None, ToolResult(id="tc2", name="list_directory", result={"files": []}))
             yield FakeTextChunk("All done!")
 
         async def text(self) -> str:
@@ -235,6 +241,7 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
     class FakeAgent:
         def __init__(self, config):
             self.conversation_id = "conv-live"
+            self.hooks = config.hooks or []
 
         async def __aenter__(self):
             return self
@@ -243,7 +250,9 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
             return False
 
         async def chat(self, prompt: str):
-            return FakeChunkResponse()
+            response = FakeChunkResponse()
+            response.hook = self.hooks[0]
+            return response
 
     events: list[dict] = []
     store = SessionStore(tmp_path / "sessions")
@@ -256,7 +265,12 @@ async def test_run_agent_turn_emits_live_progress_from_chunks(tmp_path):
     )
     res = await run_agent_turn(req, store, agent_factory=FakeAgent, on_progress=events.append)
     assert res.text == "All done!"
-    assert res.tool_calls == [{"name": "list_directory", "args": {"path": str(tmp_path)}}]
+    assert res.stop_reason == "MAX_TOOL_CALLS_EXCEEDED"
+    assert res.usage == {"prompt_token_count": 12, "candidates_token_count": 3}
+    assert res.tool_calls == [
+        {"name": "list_directory", "args": {"path": str(tmp_path)}, "status": "error"},
+        {"name": "list_directory", "args": {}, "status": "complete"},
+    ]
     phases = [e["phase"] for e in events]
     assert "thinking" in phases
     assert "tool_call" in phases
@@ -351,6 +365,25 @@ async def test_run_agent_turn_reads_agent_sandbox_status(tmp_path):
     )
     res = await run_agent_turn(req, store, agent_factory=FakeAgent)
     assert res.sandbox_active is True
+
+
+def test_delegation_guidance_uses_preconfigured_roles_without_polling(tmp_path):
+    req = AgentRunRequest(
+        prompt="delegate", model="m1", base_url="http://127.0.0.1:10100/inference/v1",
+        mode="readonly", workspace=str(tmp_path), enable_subagents=True,
+        subagent_roles=["researcher", "reviewer"], max_subagent_depth=2,
+        system_instructions="Read only.",
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert cfg.system_instructions.startswith("Read only.")
+    for instructions in [cfg.system_instructions, *(s.system_instructions for s in cfg.subagents)]:
+        assert "TypeName" in instructions
+        assert "researcher, reviewer" in instructions
+        assert "Do not redefine" in instructions
+        assert "completion notification" in instructions
+        assert "do not poll" in instructions
+    assert "coder" not in cfg.system_instructions
+    assert "delegate instead of doing it yourself" in cfg.subagents[0].system_instructions
 
 
 def test_subagents_disabled_by_default(tmp_path):
@@ -655,3 +688,93 @@ async def test_requested_sandbox_rejects_before_chat(tmp_path, status):
         await run_agent_turn(req, store, agent_factory=AgentWithoutVerifiedSandbox)
     assert calls == ["closed"]
     assert store.list_sessions() == []
+
+
+@pytest.mark.parametrize(("mode", "enabled", "expected"), [
+    ("readonly", True, True), ("readonly", False, False), ("chat", True, False),
+])
+def test_native_tools_are_explicitly_enabled_for_workspace_agents(tmp_path, mode, enabled, expected):
+    req = AgentRunRequest(
+        prompt="inspect", model="m1", base_url="http://127.0.0.1:10100/inference/v1",
+        mode=mode, workspace=str(tmp_path) if mode != "chat" else None,
+        enable_ast_grep=enabled, enable_rtk=enabled,
+    )
+    config, _ = build_agent_config(req, tmp_path / "sessions")
+    names = {tool.__name__ for tool in config.tools or []}
+    assert names == ({"ast_grep_python", "rtk_git_status"} if expected else set())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("large_child", [False, True])
+async def test_delegation_separates_parent_final_from_child_text(tmp_path, large_child):
+    from types import SimpleNamespace
+    from google.antigravity.types import Step, StepStatus, StepType, Text
+
+    child_text = "child verified value" + ("x" * 20_000 if large_child else "")
+    history = [
+        Step(trajectory_id="parent", type=StepType.TEXT_RESPONSE, status=StepStatus.DONE,
+             content="previous turn", is_complete_response=True),
+    ]
+
+    class Response:
+        @property
+        async def chunks(self):
+            history.extend([
+                Step(trajectory_id="child", parent_trajectory_id="parent",
+                     type=StepType.TEXT_RESPONSE, status=StepStatus.DONE,
+                     content=child_text, is_complete_response=True),
+                Step(trajectory_id="parent", type=StepType.TEXT_RESPONSE, status=StepStatus.DONE,
+                     content="parent final", is_complete_response=True),
+            ])
+            yield Text(step_index=1, text="child verified value")
+            yield Text(step_index=2, text="parent final")
+
+        async def text(self):
+            return "child verified valueparent final"
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.conversation_id = "parent"
+            self.conversation = SimpleNamespace(history=history)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt):
+            return Response()
+
+    store = SessionStore(tmp_path / "sessions")
+    req = AgentRunRequest(
+        prompt="delegate", model="m1", base_url="http://127.0.0.1:10100/inference/v1",
+        mode="readonly", workspace=str(tmp_path), enable_subagents=True,
+    )
+    result = await run_agent_turn(req, store, agent_factory=FakeAgent)
+    assert result.text == "parent final"
+    assert result.child_results == [{
+        "trajectory_id": "child", "parent_trajectory_id": "parent",
+        "text": child_text[:16_384], "status": "completed",
+        **({"text_truncated": True} if large_child else {}),
+    }]
+    assert store.load_transcript("parent")[-1]["child_results"] == result.child_results
+
+
+def test_mcp_server_name_hint_uses_allowlisted_casing_without_credentials(tmp_path, monkeypatch):
+    from google.antigravity.types import McpStreamableHttpServer
+
+    server = McpStreamableHttpServer(
+        name="gitnexus", url="https://example.test/mcp", headers={"Authorization": "Bearer private-fixture"},
+    )
+    monkeypatch.setattr("magnitude_subagent.agent_runner.load_allowlisted_mcp_servers", lambda _: [server])
+    req = AgentRunRequest(
+        prompt="inspect", model="m1", base_url="http://127.0.0.1:10100/inference/v1",
+        mode="readonly", workspace=str(tmp_path), mcp_servers=["gitnexus"],
+        system_instructions="Read only.",
+    )
+    config, _ = build_agent_config(req, tmp_path / "sessions")
+    assert "Read only." in config.system_instructions
+    assert "gitnexus" in config.system_instructions
+    assert "case-sensitive" in config.system_instructions
+    assert "private-fixture" not in config.system_instructions

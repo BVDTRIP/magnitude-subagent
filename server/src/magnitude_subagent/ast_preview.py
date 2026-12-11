@@ -69,3 +69,17 @@ def search_python(source: str, pattern: str, replacement: str | None = None) -> 
         preview = ''.join([*parts, source[end:]])
 
     return {'matches': [{'start': start, 'end': end} for start, end in spans], 'preview': preview}
+
+
+def ast_grep_python(source: str, pattern: str, replacement: str | None = None) -> dict:
+    """Search supplied Python source structurally and optionally preview literal replacements.
+
+    Args:
+        source: Inline Python source from an authorized workspace read, up to 8 KiB.
+        pattern: An AST-Grep Python pattern, for example f($ARG).
+        replacement: Optional literal replacement text used only in the preview.
+    """
+    try:
+        return search_python(source, pattern, replacement)
+    except AstPreviewError as exc:
+        return {'status': 'error', 'code': exc.code, 'message': str(exc)}

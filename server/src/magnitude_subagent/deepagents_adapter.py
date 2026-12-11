@@ -12,7 +12,7 @@ import uuid
 
 from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
-from magnitude_subagent.workflow_process import run_worker
+from magnitude_subagent.workflow_process import WorkerError, run_worker
 
 TIMEOUT_SECONDS = 120
 TOOLS = {"ls", "read_file", "write_file"}
@@ -46,6 +46,7 @@ def configured_runtime() -> Path:
 async def run_deepagents_plan(req: AgentRunRequest, client: MagnitudeClient, python: Path, on_progress=None) -> AgentRunResult:
     started = time.monotonic()
     endpoint = validate_request(client, req.prompt)
+    stage = "runtime_setup"
     try:
         async with asyncio.timeout(TIMEOUT_SECONDS):
             with tempfile.TemporaryDirectory(prefix="magnitude-deepagents-") as directory:
@@ -57,7 +58,9 @@ async def run_deepagents_plan(req: AgentRunRequest, client: MagnitudeClient, pyt
                 payload = json.dumps({"endpoint": endpoint, "model": req.model, "prompt": req.prompt}).encode()
                 if on_progress:
                     on_progress({"phase": "deepagents_planning", "tool_calls": []})
+                stage = "worker_execution"
                 raw = await run_worker(python, Path(__file__).with_name("deepagents_worker.py"), payload, home, env)
+                stage = "result_validation"
                 result = json.loads(raw)
                 text = result["text"]
                 calls = result["tool_calls"]
@@ -67,7 +70,9 @@ async def run_deepagents_plan(req: AgentRunRequest, client: MagnitudeClient, pyt
                     raise ValueError("Invalid worker trace")
     except asyncio.CancelledError:
         raise
+    except WorkerError as exc:
+        raise RuntimeError(f"deepagents_failed: stage={exc.stage} code={exc.code}") from None
     except Exception:
-        raise RuntimeError("deepagents_failed: local plan did not complete") from None
+        raise RuntimeError(f"deepagents_failed: stage={stage}") from None
     return AgentRunResult(conversation_id="deepagents-" + uuid.uuid4().hex, model=req.model, text=text,
                           tool_calls=calls, elapsed_seconds=time.monotonic()-started)

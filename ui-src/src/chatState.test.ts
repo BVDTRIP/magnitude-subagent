@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
   isTerminalCancellationResult,
   classifyToolPayloadOutcome,
+  createPartialTurn,
   computeNextPollDelayMs,
   deriveComposerStatus,
   extractResultPayload,
   formatConnectError,
   formatLiveRunDescription,
   mergeCompletedTurn,
+  parseChildResults,
   resolveInitialColorMode,
   resolveTargetSessionId,
   restoreDraftOnFailure,
@@ -125,6 +127,89 @@ describe('classifyToolPayloadOutcome', () => {
     expect(classifyToolPayloadOutcome(null)).toBe('unknown');
     expect(classifyToolPayloadOutcome({})).toBe('unknown');
     expect(classifyToolPayloadOutcome({ status: 'queued' })).toBe('unknown');
+  });
+});
+
+describe('createPartialTurn', () => {
+  it('keeps partial text and valid tool calls, marking unspecified calls as errors', () => {
+    expect(
+      createPartialTurn('Summarize the files', {
+        text: 'I found two files before the task failed.',
+        model: 'local-model',
+        tool_calls: [
+          { name: 'view_file', args: { path: 'README.md' } },
+          { name: 'search', status: 'complete', args: { query: 'docs' } },
+          { name: 7, args: {} },
+          null,
+        ],
+        child_results: [{
+          trajectory_id: 'child-1',
+          parent_trajectory_id: 'parent-1',
+          text: 'Subagent progress',
+          status: 'incomplete',
+        }],
+      }),
+    ).toEqual({
+      prompt: 'Summarize the files',
+      text: 'I found two files before the task failed.',
+      model: 'local-model',
+      sandbox_active: undefined,
+      elapsed_seconds: undefined,
+      tool_calls: [
+        { name: 'view_file', args: { path: 'README.md' }, status: 'error' },
+        { name: 'search', args: { query: 'docs' }, status: 'complete' },
+      ],
+      child_results: [{
+        trajectory_id: 'child-1',
+        parent_trajectory_id: 'parent-1',
+        text: 'Subagent progress',
+        status: 'incomplete',
+      }],
+    });
+  });
+
+  it('uses safe defaults for malformed partial payload fields', () => {
+    expect(createPartialTurn(null, { text: { html: '<script>' }, tool_calls: 'invalid' })).toEqual({
+      prompt: '(delegated prompt)',
+      text: '',
+      tool_calls: [],
+      model: undefined,
+      sandbox_active: undefined,
+      elapsed_seconds: undefined,
+      child_results: [],
+    });
+  });
+});
+
+describe('parseChildResults', () => {
+  it('keeps labeled child results and drops malformed entries', () => {
+    expect(
+      parseChildResults([
+        {
+          trajectory_id: 'child-1',
+          parent_trajectory_id: 'parent-1',
+          text: '**Finished**',
+          status: 'completed',
+          unsafe_html: '<script>ignored</script>',
+        },
+        { trajectory_id: 'child-2', text: 'Stopped early', status: 'incomplete' },
+        { trajectory_id: 'child-3', text: 'Unknown state', status: 'failed' },
+        null,
+      ]),
+    ).toEqual([
+      {
+        trajectory_id: 'child-1',
+        parent_trajectory_id: 'parent-1',
+        text: '**Finished**',
+        status: 'completed',
+      },
+      {
+        trajectory_id: 'child-2',
+        parent_trajectory_id: undefined,
+        text: 'Stopped early',
+        status: 'incomplete',
+      },
+    ]);
   });
 });
 

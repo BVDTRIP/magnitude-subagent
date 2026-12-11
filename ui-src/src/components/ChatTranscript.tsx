@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 
 import { Button } from '@astryxdesign/core/Button';
+import { Collapsible } from '@astryxdesign/core/Collapsible';
 import {
   ChatMessage,
   ChatMessageBubble,
@@ -10,6 +11,7 @@ import {
 } from '@astryxdesign/core/Chat';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Icon } from '@astryxdesign/core/Icon';
+import { List, ListItem } from '@astryxdesign/core/List';
 import { HStack } from '@astryxdesign/core/Layout';
 import { Markdown } from '@astryxdesign/core/Markdown';
 import { Spinner } from '@astryxdesign/core/Spinner';
@@ -21,7 +23,7 @@ import {
   ClipboardDocumentIcon,
 } from '@heroicons/react/24/outline';
 
-import { shortModel, type Turn } from '../chatState';
+import { parseChildResults, shortModel, type Turn } from '../chatState';
 import { toAstryxToolCalls } from './toolCalls';
 
 export interface ChatTranscriptProps {
@@ -121,6 +123,7 @@ export function ChatTranscript({
     >
       {transcript.map((turn, idx) => {
         const tools = Array.isArray(turn.tool_calls) ? turn.tool_calls : [];
+        const childResults = parseChildResults(turn.child_results);
         const footerText = formatTurnMetadataFooter(turn);
         const turnKey = `${selectedConversationId || 's'}-${idx}`;
         const copyText = turn.text || '';
@@ -179,6 +182,27 @@ export function ChatTranscript({
               >
                 <Markdown density="compact">{copyText}</Markdown>
               </ChatMessageBubble>
+              {childResults.length > 0 && (
+                <Collapsible
+                  trigger={<Text type="supporting">Subagent results ({childResults.length})</Text>}
+                  defaultIsOpen={false}
+                >
+                  <List density="compact" listStyle="decimal">
+                    {childResults.map((result, resultIdx) => (
+                      <ListItem
+                        key={`${result.trajectory_id}-${resultIdx}`}
+                        label={
+                          <Text type="supporting" color="secondary">
+                            {result.trajectory_id} · {result.status}
+                            {result.parent_trajectory_id ? ` · parent ${result.parent_trajectory_id}` : ''}
+                          </Text>
+                        }
+                        description={<Markdown density="compact">{result.text}</Markdown>}
+                      />
+                    ))}
+                  </List>
+                </Collapsible>
+              )}
             </ChatMessage>
           </Fragment>
         );

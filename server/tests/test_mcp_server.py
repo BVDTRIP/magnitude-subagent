@@ -49,6 +49,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_plan_documentation",
         "magnitude_pal_chat",
         "magnitude_deepagents_plan",
+        "magnitude_microsandbox_probe",
         "magnitude_mcp_agent_review",
         "magnitude_validate_json_summary",
         "magnitude_load_model",
@@ -57,6 +58,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_task_status",
         "magnitude_cancel_task",
         "magnitude_open_chat",
+        "magnitude_get_child_result",
         "magnitude_ui_integrations",
         "magnitude_ui_list_sessions",
         "magnitude_ui_get_session",
@@ -749,6 +751,8 @@ async def test_json_summary_transport_bounds(tmp_path, respx_mock, case):
             assert result["status"] == "failed"
             code = "invalid_structured_output" if case == "oversized" else "structured_turn_failed"
             assert code in result["error"]
+            if case == "timeout":
+                assert "deadline exceeded" in result["error"]
         if case != "redirect":
             assert started.is_set() and closed.is_set()
         assert len(respx_mock.calls) == 1
@@ -836,3 +840,71 @@ async def test_planner_missing_extra_precedes_model_discovery(tmp_path, monkeypa
     assert response["error"] == "planner_unavailable"
     client.resolve_model.assert_not_awaited()
     manager.try_reserve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_child_result_is_addressable_only_within_its_parent(tmp_path):
+    store = SessionStore(tmp_path)
+    child = {"trajectory_id": "child", "parent_trajectory_id": "parent",
+             "text": "child answer", "status": "completed"}
+    store.append_turn("parent", {"child_results": [child]})
+    server = create_server(session_store=store)
+    payload = _extract_payload(await server.call_tool("magnitude_get_child_result", {
+        "conversation_id": "parent", "trajectory_id": "child",
+    }))
+    assert payload["child"] == child
+    unknown = _extract_payload(await server.call_tool("magnitude_get_child_result", {
+        "conversation_id": "other", "trajectory_id": "child",
+    }))
+    assert unknown["error"] == "unknown_child_trajectory"
+
+
+async def test_local_qwen_summary_bounds_generation_without_enabling_tools(tmp_path, respx_mock):
+    url = "http://127.0.0.1:10100/inference/v1"
+    model = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+    client = MagnitudeClient(base_url=url)
+    client.resolve_model = AsyncMock(return_value=model)
+    route = respx_mock.post(f"{url}/chat/completions").respond(json={
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": '{"summary":"fixture",}'}}],
+    })
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path))
+    result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "mode": "chat", "model": model, "prompt": "Summarize", "output_mode": "json_summary", "auto_load": False,
+    }))
+    assert result["json_repaired"] is True
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["reasoning_effort"] == "none"
+    assert payload["max_tokens"] == 768
+    assert "tools" not in payload
+
+
+@pytest.mark.parametrize("candidate,expected", [
+    ('{"summary":"fixture"}', "completed"),
+    ('{"summary":"fixture",}', "failed"),
+    ('{"summary":"fixture","extra":true}', "failed"),
+])
+async def test_constrained_summary_sends_schema_and_rejects_nonconforming_output(
+    tmp_path, respx_mock, candidate, expected,
+):
+    url = "http://127.0.0.1:10100/inference/v1"
+    model = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+    client = MagnitudeClient(base_url=url)
+    client.resolve_model = AsyncMock(return_value=model)
+    route = respx_mock.post(f"{url}/chat/completions").respond(json={
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": candidate}}],
+    })
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path))
+    result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "mode": "chat", "model": model, "prompt": "Summarize", "output_mode": "json_summary",
+        "constrain_summary": True, "auto_load": False,
+    }))
+    assert result["status"] == expected
+    request = json.loads(route.calls.last.request.content)
+    descriptor = request["response_format"]["json_schema"]
+    assert request["response_format"]["type"] == "json_schema"
+    assert descriptor["strict"] is True
+    assert descriptor["schema"]["required"] == ["summary"]
+    assert "tools" not in request
+    if expected == "completed":
+        assert result["structured_output"] == {"summary": "fixture"}
+        assert result["json_repaired"] is False

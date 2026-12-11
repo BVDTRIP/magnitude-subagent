@@ -28,7 +28,7 @@ from magnitude_subagent.rtk_filter import RtkFilterError, filter_output
 from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
-from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, parse_json_summary
+from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
 
@@ -83,7 +83,14 @@ def create_server(
         )
         if req.system_instructions:
             instruction = f"{req.system_instructions}\n\n{instruction}"
-        text = await client.complete_text(req.model, req.prompt, instruction)
+        if req.constrain_summary:
+            from magnitude_subagent.guidance_validation import validate_json_summary
+
+            text = await client.complete_text(req.model, req.prompt, instruction, constrain_summary=True)
+            if validate_json_summary(text).get("valid") is not True:
+                raise InvalidStructuredOutput()
+        else:
+            text = await client.complete_text(req.model, req.prompt, instruction)
         output, repaired = parse_json_summary(text)
         return AgentRunResult(
             conversation_id="", model=req.model, text=text,
@@ -198,6 +205,19 @@ def create_server(
             "transcript": store.load_transcript(conversation_id),
         }
 
+    @server.tool()
+    async def magnitude_get_child_result(conversation_id: str, trajectory_id: str) -> dict[str, Any]:
+        """Read a captured child result within its owning root conversation."""
+        try:
+            turns = store.load_transcript(conversation_id)
+        except ValueError:
+            return _error_payload("invalid_conversation", "Invalid root conversation identifier.")
+        for turn in reversed(turns):
+            for child in turn.get("child_results", []):
+                if child["trajectory_id"] == trajectory_id:
+                    return {"status": "ok", "conversation_id": conversation_id, "child": child}
+        return _error_payload("unknown_child_trajectory", "No child result for this root conversation.")
+
     @server.tool(meta=APP_ONLY_META)
     async def magnitude_ui_delete_session(conversation_id: str) -> dict[str, Any]:
         """App-only tool: delete a saved session's metadata and transcript."""
@@ -256,15 +276,21 @@ def create_server(
         max_tool_calls: int = 30,
         max_model_calls: int = 20,
         enable_subagents: bool = False,
+        enable_ast_grep: bool = False,
+        enable_rtk: bool = False,
         max_subagent_depth: int = 2,
         wait_seconds: int = 30,
         output_mode: OutputMode = "text",
+        constrain_summary: bool = False,
+        subagent_roles: list[str] | None = None,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
         json_summary = output_mode == "json_summary"
+        if constrain_summary and not json_summary:
+            return _error_payload("invalid_request", "constrain_summary requires json_summary.")
         if json_summary and (
             mode != "chat" or workspace is not None or skills or mcp_servers
-            or allow_shell or allow_web or enable_subagents
+            or allow_shell or allow_web or enable_subagents or enable_ast_grep or enable_rtk or subagent_roles is not None
         ):
             return _error_payload(
                 "invalid_request", "json_summary requires a new chat without workspace, skills, MCP, shell, web, or subagents"
@@ -283,6 +309,11 @@ def create_server(
                 if json_summary:
                     client.validate_text_endpoint()
                 resolved_model = await client.resolve_model(model, auto_load=auto_load)
+                if constrain_summary and not client.supports_summary_constraint(resolved_model):
+                    return _error_payload(
+                        "unsupported_summary_constraint",
+                        "Provider schema was verified only on local Magnitude with the pinned Qwen GGUF.",
+                    )
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
 
@@ -301,8 +332,12 @@ def create_server(
                 max_tool_calls=max_tool_calls,
                 max_model_calls=max_model_calls,
                 enable_subagents=enable_subagents,
+                enable_ast_grep=enable_ast_grep,
+                enable_rtk=enable_rtk,
                 max_subagent_depth=max_subagent_depth,
                 output_mode=output_mode,
+                constrain_summary=constrain_summary,
+                subagent_roles=subagent_roles,
             )
             try:
                 if not json_summary:
@@ -314,6 +349,32 @@ def create_server(
                 req, _summary_runner if json_summary else active_runner,
                 wait_seconds=wait_seconds, reservation_token=token
             )
+        finally:
+            await tm.release_reservation(token)
+
+    @server.tool()
+    async def magnitude_microsandbox_probe(wait_seconds: int = 30) -> dict[str, Any]:
+        """Run the fixed two-guest isolation probe, not arbitrary commands or model inference."""
+        from magnitude_subagent.microsandbox_adapter import configured_runtime, run_microsandbox_probe
+
+        if not 0 <= wait_seconds <= 30:
+            return _error_payload("invalid_request", "wait_seconds must be 0..30")
+        try:
+            root, python = configured_runtime()
+        except (RuntimeError, OSError):
+            return _error_payload("microsandbox_unavailable", "Pinned runtime and cached image required.")
+        token, conflict = await tm.try_reserve(label="microsandbox-probe", exclusive=True)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+        try:
+            req = AgentRunRequest(prompt="Fixed isolation probe", model="fixed-isolation-probe",
+                                  base_url=client.base_url, mode="chat")
+
+            async def runner(request: AgentRunRequest, on_progress=None) -> AgentRunResult:
+                return await run_microsandbox_probe(root, python, on_progress)
+
+            return await tm.start_task(req, runner, wait_seconds=wait_seconds,
+                                       reservation_token=token, exclusive_task=True)
         finally:
             await tm.release_reservation(token)
 
@@ -405,9 +466,14 @@ def create_server(
             await tm.release_reservation(token)
 
     @server.tool()
-    async def magnitude_plan_documentation(brief: str, model: str | None = None) -> dict[str, Any]:
+    async def magnitude_plan_documentation(
+        brief: str, model: str | None = None, use_word_count: bool = False,
+    ) -> dict[str, Any]:
         """Return a typed documentation outline using the planner extra and a Ready local model. Never applies edits."""
-        from magnitude_subagent.typed_planner import make_documentation_plan, require_planner_extra, validate_planner_request
+        from magnitude_subagent.typed_planner import (
+            make_documentation_plan, make_documentation_plan_with_word_count,
+            require_planner_extra, validate_planner_request,
+        )
 
         try:
             validate_planner_request(client, brief)
@@ -419,6 +485,9 @@ def create_server(
             return {"status": "busy", **conflict}
         try:
             resolved_model = await client.resolve_model(model, auto_load=False)
+            if use_word_count:
+                plan, count = await make_documentation_plan_with_word_count(client, resolved_model, brief)
+                return {"status": "ok", "model": resolved_model, "plan": plan.model_dump(), "brief_word_count": count}
             plan = await make_documentation_plan(client, resolved_model, brief)
             return {"status": "ok", "model": resolved_model, "plan": plan.model_dump()}
         except MagnitudeError as exc:
@@ -507,7 +576,10 @@ def create_server(
                 max_tool_calls=max_tool_calls_val,
                 max_model_calls=max_model_calls_val,
                 enable_subagents=bool(meta.get("enable_subagents", False)),
+                enable_ast_grep=bool(meta.get("enable_ast_grep", False)),
+                enable_rtk=bool(meta.get("enable_rtk", False)),
                 max_subagent_depth=max_depth_val,
+                subagent_roles=meta.get("subagent_roles"),
                 conversation_id=conversation_id,
             )
             try:
