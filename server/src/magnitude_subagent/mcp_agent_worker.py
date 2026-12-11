@@ -14,6 +14,10 @@ STAGES = ("security", "api", "tests", "synthesis")
 _STAGE = "worker_input"
 
 
+class ProviderResultError(RuntimeError):
+    """Fixed diagnostic codes for an unusable provider completion."""
+
+
 async def run(request):
     global _STAGE
     _STAGE = "endpoint_validation"
@@ -87,8 +91,15 @@ async def run(request):
                 result = await super().execute(task, *args, **kwargs)
                 if isinstance(result, BaseException):
                     raise result
-                if not result.choices or result.choices[0].finish_reason != "stop" or result.choices[0].message.tool_calls or not result.choices[0].message.content:
-                    raise RuntimeError("Unexpected provider response")
+                if not result.choices:
+                    raise ProviderResultError("no_choices")
+                choice = result.choices[0]
+                if choice.finish_reason == "length":
+                    raise ProviderResultError("completion_token_limit")
+                if choice.finish_reason != "stop" or choice.message.tool_calls:
+                    raise ProviderResultError("unexpected_completion")
+                if not choice.message.content:
+                    raise ProviderResultError("empty_completion")
                 self.completed += 1
                 return result
 
@@ -111,16 +122,19 @@ async def run(request):
         context = app.context
         executor = LocalSerialExecutor()
         context.executor = executor
-        params = RequestParams(model=model, maxTokens=512, max_iterations=1, use_history=False, parallel_tool_calls=False)
+        params = RequestParams(
+            model=model, maxTokens=768 if model == QWEN35_4B_GGUF else 512,
+            max_iterations=1, use_history=False, parallel_tool_calls=False,
+        )
         specs = [
-            AgentSpec(name="security", instruction="Review the supplied text for security defects. Return findings and evidence only.", server_names=[]),
-            AgentSpec(name="api", instruction="Review API contracts, correctness and compatibility in the supplied text. Return findings and evidence only.", server_names=[]),
-            AgentSpec(name="tests", instruction="Review the supplied text for test coverage and failure paths. Return findings and evidence only.", server_names=[]),
+            AgentSpec(name="security", instruction="Review the supplied text for security defects. Return findings and evidence in at most 60 words.", server_names=[]),
+            AgentSpec(name="api", instruction="Review API contracts, correctness and compatibility in the supplied text. Return findings and evidence in at most 60 words.", server_names=[]),
+            AgentSpec(name="tests", instruction="Review the supplied text for test coverage and failure paths. Return findings and evidence in at most 60 words.", server_names=[]),
         ]
         # The factory treats the first colon as a provider separator.
         workflow = create_parallel_llm(
             fan_out=specs,
-            fan_in=AgentSpec(name="synthesis", instruction="Synthesize the three reviews into prioritized findings. Do not invent evidence or modify files.", server_names=[]),
+            fan_in=AgentSpec(name="synthesis", instruction="Synthesize the three reviews into prioritized findings. Use at most 100 words. Do not invent evidence or modify files.", server_names=[]),
             provider="openai", model=f"openai:{model}", request_params=params, context=context,
             name="local-review",
         )
@@ -151,6 +165,7 @@ def main():
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except Exception:
-        sys.stdout.buffer.write(json.dumps({"_worker_error": {"stage": _STAGE, "code": "worker_exception"}}).encode("ascii"))
+    except Exception as exc:
+        code = str(exc) if isinstance(exc, ProviderResultError) else "worker_exception"
+        sys.stdout.buffer.write(json.dumps({"_worker_error": {"stage": _STAGE, "code": code}}).encode("ascii"))
         raise SystemExit(1) from None
