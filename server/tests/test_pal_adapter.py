@@ -48,13 +48,14 @@ def test_pinned_gguf_identifier_is_preserved_in_custom_registry(tmp_path):
     env = pal_adapter._environment(tmp_path, "http://127.0.0.1:10100/v1", model_id, None)
     registry = json.loads((tmp_path / "models.json").read_text())
     assert registry["models"][0]["model_name"] == model_id
+    assert registry["models"][0]["aliases"] == [pal_adapter.PINNED_GGUF_MODEL_ALIAS]
     assert env["CUSTOM_MODEL_NAME"] == model_id
     assert env["DEFAULT_MODEL"] == model_id
     with pytest.raises(MagnitudeError, match="pal_model_unsupported"):
         pal_adapter._environment(tmp_path, "http://127.0.0.1:10100/v1", "hf:other/model.gguf", None)
 
 
-async def test_pinned_gguf_identifier_is_sent_verbatim_without_fallback(tmp_path, monkeypatch, local_client):
+async def test_pinned_gguf_uses_only_registered_alias_at_pal_boundary(tmp_path, monkeypatch, local_client):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from mcp.types import CallToolResult, TextContent
@@ -84,7 +85,7 @@ async def test_pinned_gguf_identifier_is_sent_verbatim_without_fallback(tmp_path
             assert name == "chat"
             seen.append(args["model"])
             body = {"status": "success", "content": "fixture", "metadata": {
-                "provider_used": "custom", "model_used": model_id, "tool_name": "chat"}}
+                "provider_used": "custom", "model_used": pal_adapter.PINNED_GGUF_MODEL_ALIAS, "tool_name": "chat"}}
             return CallToolResult(content=[TextContent(type="text", text=json.dumps(body))])
 
     monkeypatch.setattr(pal_adapter, "stdio_client", transport)
@@ -93,7 +94,7 @@ async def test_pinned_gguf_identifier_is_sent_verbatim_without_fallback(tmp_path
                                       base_url=local_client.base_url, mode="chat", allow_shell=False)
     result = await pal_adapter.run_pal_chat(req, local_client, tmp_path, tmp_path / "python")
     assert result.model == model_id
-    assert seen == [model_id]
+    assert seen == [pal_adapter.PINNED_GGUF_MODEL_ALIAS]
 
 
 async def test_pal_provider_failure_exposes_stage_without_error_details(tmp_path, monkeypatch, local_client):

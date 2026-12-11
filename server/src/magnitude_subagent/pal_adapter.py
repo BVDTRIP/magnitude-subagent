@@ -31,6 +31,11 @@ MAX_PROMPT_BYTES = 8192
 MAX_RESPONSE_BYTES = 65536
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 PINNED_GGUF_MODEL = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+PINNED_GGUF_MODEL_ALIAS = "magnitude-qwen35-4b-mtp-ud-q4-k-xl"
+SAFE_FAILURE_REASONS = {
+    "pal_invalid_response", "pal_response_limit", "pal_upstream_failed",
+    "pal_response_identity_mismatch", "pal_empty_response", "pal_tool_error",
+}
 
 # The isolated source copy cannot load the operator's .env or modify their checkout.
 # The hook is a Python-level restriction, not an OS/native-code sandbox.
@@ -135,12 +140,17 @@ def _environment(home: Path, endpoint: str, model: str, key: str | None) -> dict
     if model != PINNED_GGUF_MODEL and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,255}", model):
         raise MagnitudeError("pal_model_unsupported", "PAL pilot requires an unambiguous model ID without option suffixes.")
     registry = home / "models.json"
-    registry.write_text(json.dumps({"models": [{
+    entry = {
         "model_name": model, "friendly_name": model, "context_window": 8192,
         "max_output_tokens": 1024, "supports_function_calling": False,
         "supports_images": False, "supports_json_mode": False,
         "supports_extended_thinking": False, "allow_code_generation": False,
-    }]}), encoding="utf-8")
+    }
+    if model == PINNED_GGUF_MODEL:
+        # PAL parses every colon as its model:option syntax before resolving
+        # models, so use a colon-free registry alias at its MCP boundary.
+        entry["aliases"] = [PINNED_GGUF_MODEL_ALIAS]
+    registry.write_text(json.dumps({"models": [entry]}), encoding="utf-8")
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE") if k in os.environ}
     env.update(HOME=str(home), USERPROFILE=str(home), TMP=str(home), TEMP=str(home),
                CUSTOM_API_URL=endpoint, CUSTOM_API_KEY=key or "",
@@ -151,7 +161,9 @@ def _environment(home: Path, endpoint: str, model: str, key: str | None) -> dict
 
 
 def _response(result, expected_model: str) -> str:
-    if result.is_error or len(result.content) != 1 or result.content[0].type != "text":
+    if result.is_error:
+        raise RuntimeError("pal_tool_error")
+    if len(result.content) != 1 or result.content[0].type != "text":
         raise RuntimeError("pal_invalid_response")
     raw = result.content[0].text
     if len(raw.encode("utf-8")) > MAX_RESPONSE_BYTES:
@@ -206,15 +218,18 @@ async def run_pal_chat(req: AgentRunRequest, client: MagnitudeClient, source: Pa
                             if on_progress:
                                 on_progress({"phase": "pal_chat", "tool_calls": []})
                             stage = "provider_call"
+                            pal_model = PINNED_GGUF_MODEL_ALIAS if req.model == PINNED_GGUF_MODEL else req.model
                             result = await session.call_tool("chat", {
-                                "prompt": req.prompt, "model": req.model, "absolute_file_paths": [],
+                                "prompt": req.prompt, "model": pal_model, "absolute_file_paths": [],
                                 "images": [], "working_directory_absolute_path": str(home),
                             })
                             stage = "response_validation"
-                            content = _response(result, req.model)
+                            content = _response(result, pal_model)
     except asyncio.CancelledError:
         raise
-    except Exception:
-        raise RuntimeError(f"pal_failed: stage={stage}") from None
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, RuntimeError) and stage == "response_validation" else ""
+        suffix = f" reason={reason}" if reason in SAFE_FAILURE_REASONS else ""
+        raise RuntimeError(f"pal_failed: stage={stage}{suffix}") from None
     return AgentRunResult(conversation_id="pal-" + uuid.uuid4().hex, model=req.model,
                           text=content, elapsed_seconds=time.monotonic() - started)
