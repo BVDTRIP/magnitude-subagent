@@ -531,6 +531,10 @@ def build_agent_config(
     if mcp_servers:
         kwargs["mcp_servers"] = mcp_servers
     effective_instructions = req.system_instructions
+    if mcp_servers:
+        names = ", ".join(server.name for server in mcp_servers)
+        hint = f"Configured MCP server names are case-sensitive: {names}. Use these exact names when calling MCP tools."
+        effective_instructions = f"{effective_instructions}\n\n{hint}" if effective_instructions else hint
     if req.profile == "lightweight" and skills_paths:
         skills_hint = _format_lightweight_skills_hint(skills_paths)
         if skills_hint:
@@ -702,6 +706,8 @@ async def run_agent_turn(
                     _emit("thinking")
                 elif isinstance(chunk, types.ToolCall):
                     call = {"name": chunk.name, "args": chunk.args}
+                    if chunk.server_name:
+                        call["server_name"] = chunk.server_name
                     tool_calls_log.append(call)
                     if chunk.id is not None:
                         calls_by_id[chunk.id] = call

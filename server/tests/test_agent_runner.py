@@ -740,3 +740,22 @@ async def test_delegation_separates_parent_final_from_child_text(tmp_path, large
         **({"text_truncated": True} if large_child else {}),
     }]
     assert store.load_transcript("parent")[-1]["child_results"] == result.child_results
+
+
+def test_mcp_server_name_hint_uses_allowlisted_casing_without_credentials(tmp_path, monkeypatch):
+    from google.antigravity.types import McpStreamableHttpServer
+
+    server = McpStreamableHttpServer(
+        name="gitnexus", url="https://example.test/mcp", headers={"Authorization": "Bearer private-fixture"},
+    )
+    monkeypatch.setattr("magnitude_subagent.agent_runner.load_allowlisted_mcp_servers", lambda _: [server])
+    req = AgentRunRequest(
+        prompt="inspect", model="m1", base_url="http://127.0.0.1:10100/inference/v1",
+        mode="readonly", workspace=str(tmp_path), mcp_servers=["gitnexus"],
+        system_instructions="Read only.",
+    )
+    config, _ = build_agent_config(req, tmp_path / "sessions")
+    assert "Read only." in config.system_instructions
+    assert "gitnexus" in config.system_instructions
+    assert "case-sensitive" in config.system_instructions
+    assert "private-fixture" not in config.system_instructions
