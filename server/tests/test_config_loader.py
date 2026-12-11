@@ -404,3 +404,15 @@ def test_skills_none_discovers_multi_harness_workspace_dirs_deduped(tmp_path):
 
 
 
+
+
+def test_explicit_http_header_wins_independent_of_case(monkeypatch, tmp_path):
+    monkeypatch.delenv("MAGNITUDE_UNUSED_TEST_BEARER", raising=False)
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {"example": {
+        "url": "https://example.test/mcp",
+        "headers": {"authorization": "Bearer fixture"},
+        "bearer_token_env_var": "MAGNITUDE_UNUSED_TEST_BEARER",
+    }}}), encoding="utf-8")
+    [server] = load_allowlisted_mcp_servers(["example"], mcp_config_paths=[config])
+    assert server.headers == {"authorization": "Bearer fixture"}

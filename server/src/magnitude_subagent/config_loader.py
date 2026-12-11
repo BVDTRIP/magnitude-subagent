@@ -212,16 +212,19 @@ def _to_sdk_mcp_server(
     if isinstance(url, str) and url:
         headers = dict(spec.get("headers")) if isinstance(spec.get("headers"), dict) else {}
         if spec.get("bearer_token_env_var") or spec.get("env_http_headers"):
-            if urlsplit(url).scheme.lower() != "https":
+            parsed = urlsplit(url)
+            if parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None:
                 raise ValueError(f"MCP server '{name}' environment-backed headers require HTTPS.")
+            header_names = {header.lower() for header in headers}
             bearer_env = spec.get("bearer_token_env_var")
-            if bearer_env:
+            if bearer_env and "authorization" not in header_names:
                 if not isinstance(bearer_env, str):
                     raise ValueError(f"MCP server '{name}' has an invalid bearer_token_env_var.")
                 token = os.environ.get(bearer_env)
                 if not token:
                     raise ValueError(f"MCP server '{name}' requires environment variable '{bearer_env}'.")
-                headers.setdefault("Authorization", f"Bearer {token}")
+                headers["Authorization"] = f"Bearer {token}"
+                header_names.add("authorization")
             env_headers = spec.get("env_http_headers")
             if env_headers:
                 if not isinstance(env_headers, dict):
@@ -229,10 +232,13 @@ def _to_sdk_mcp_server(
                 for header, env_name in env_headers.items():
                     if not isinstance(header, str) or not isinstance(env_name, str):
                         raise ValueError(f"MCP server '{name}' has invalid env_http_headers.")
+                    if header.lower() in header_names:
+                        continue
                     value = os.environ.get(env_name)
                     if not value:
                         raise ValueError(f"MCP server '{name}' requires environment variable '{env_name}'.")
-                    headers.setdefault(header, value)
+                    headers[header] = value
+                    header_names.add(header.lower())
         kwargs: dict[str, Any] = {"name": name, "url": url}
         if headers:
             kwargs["headers"] = headers
