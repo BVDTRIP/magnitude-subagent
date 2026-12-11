@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tomllib
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from google.antigravity import types
 
@@ -208,7 +210,29 @@ def _to_sdk_mcp_server(
 ) -> types.McpStdioServer | types.McpStreamableHttpServer:
     url = spec.get("url") or spec.get("serverUrl")
     if isinstance(url, str) and url:
-        headers = spec.get("headers") if isinstance(spec.get("headers"), dict) else None
+        headers = dict(spec.get("headers")) if isinstance(spec.get("headers"), dict) else {}
+        if spec.get("bearer_token_env_var") or spec.get("env_http_headers"):
+            if urlsplit(url).scheme.lower() != "https":
+                raise ValueError(f"MCP server '{name}' environment-backed headers require HTTPS.")
+            bearer_env = spec.get("bearer_token_env_var")
+            if bearer_env:
+                if not isinstance(bearer_env, str):
+                    raise ValueError(f"MCP server '{name}' has an invalid bearer_token_env_var.")
+                token = os.environ.get(bearer_env)
+                if not token:
+                    raise ValueError(f"MCP server '{name}' requires environment variable '{bearer_env}'.")
+                headers.setdefault("Authorization", f"Bearer {token}")
+            env_headers = spec.get("env_http_headers")
+            if env_headers:
+                if not isinstance(env_headers, dict):
+                    raise ValueError(f"MCP server '{name}' has invalid env_http_headers.")
+                for header, env_name in env_headers.items():
+                    if not isinstance(header, str) or not isinstance(env_name, str):
+                        raise ValueError(f"MCP server '{name}' has invalid env_http_headers.")
+                    value = os.environ.get(env_name)
+                    if not value:
+                        raise ValueError(f"MCP server '{name}' requires environment variable '{env_name}'.")
+                    headers.setdefault(header, value)
         kwargs: dict[str, Any] = {"name": name, "url": url}
         if headers:
             kwargs["headers"] = headers
