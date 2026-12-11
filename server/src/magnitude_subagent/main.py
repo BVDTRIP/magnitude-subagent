@@ -440,9 +440,14 @@ def create_server(
             await tm.release_reservation(token)
 
     @server.tool()
-    async def magnitude_plan_documentation(brief: str, model: str | None = None) -> dict[str, Any]:
+    async def magnitude_plan_documentation(
+        brief: str, model: str | None = None, use_word_count: bool = False,
+    ) -> dict[str, Any]:
         """Return a typed documentation outline using the planner extra and a Ready local model. Never applies edits."""
-        from magnitude_subagent.typed_planner import make_documentation_plan, require_planner_extra, validate_planner_request
+        from magnitude_subagent.typed_planner import (
+            make_documentation_plan, make_documentation_plan_with_word_count,
+            require_planner_extra, validate_planner_request,
+        )
 
         try:
             validate_planner_request(client, brief)
@@ -454,6 +459,9 @@ def create_server(
             return {"status": "busy", **conflict}
         try:
             resolved_model = await client.resolve_model(model, auto_load=False)
+            if use_word_count:
+                plan, count = await make_documentation_plan_with_word_count(client, resolved_model, brief)
+                return {"status": "ok", "model": resolved_model, "plan": plan.model_dump(), "brief_word_count": count}
             plan = await make_documentation_plan(client, resolved_model, brief)
             return {"status": "ok", "model": resolved_model, "plan": plan.model_dump()}
         except MagnitudeError as exc:

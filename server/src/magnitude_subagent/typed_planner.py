@@ -35,12 +35,16 @@ def require_planner_extra() -> None:
 
 
 async def make_documentation_plan(client: MagnitudeClient, model: str, brief: str) -> DocumentationPlan:
-    return await _make_documentation_plan(client, model, brief, allow_tool=False)
+    plan, _ = await _make_documentation_plan(client, model, brief, allow_tool=False)
+    return plan
 
 
-async def make_documentation_plan_with_word_count(client: MagnitudeClient, model: str, brief: str) -> DocumentationPlan:
+async def make_documentation_plan_with_word_count(client: MagnitudeClient, model: str, brief: str) -> tuple[DocumentationPlan, int]:
     """Opt-in variant exposing one bounded, deterministic brief word-count tool."""
-    return await _make_documentation_plan(client, model, brief, allow_tool=True)
+    plan, count = await _make_documentation_plan(client, model, brief, allow_tool=True)
+    if count is None:
+        raise MagnitudeError("planner_tool_missing", "The model did not execute the requested word-count tool.")
+    return plan, count
 
 
 async def _make_documentation_plan(
@@ -51,6 +55,7 @@ async def _make_documentation_plan(
         import httpx
         from openai import AsyncOpenAI
         from pydantic_ai import Agent, NativeOutput, UsageLimits
+        from pydantic_ai.messages import ToolReturnPart
         from pydantic_ai.models.openai import OpenAIChatModel
         from pydantic_ai.profiles.openai import OpenAIModelProfile
         from pydantic_ai.providers.openai import OpenAIProvider
@@ -88,6 +93,7 @@ async def _make_documentation_plan(
                     "commands, code, operational attack instructions, or claim any edits were applied. "
                     "If the brief is outside documentation scope, state that in the goal and suggest "
                     "providing a documentation-only brief as the sole step."
+                    + (" Use the count_brief_words tool on the supplied brief before finalizing." if allow_tool else "")
                 ),
                 tools=[count_brief_words] if allow_tool else [],
                 retries=1 if allow_tool else 0,
@@ -97,7 +103,12 @@ async def _make_documentation_plan(
                 usage_limits=UsageLimits(request_limit=2 if allow_tool else 1, tool_calls_limit=1 if allow_tool else 0),
                 model_settings={"max_tokens": 640, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
             )
-            return result.output
+            count = next((
+                part.content for message in result.all_messages() for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == "count_brief_words"
+                and type(part.content) is int
+            ), None)
+            return result.output, count
     except Exception:
         raise MagnitudeError("planner_failed", "The local model did not return a valid documentation outline.") from None
 

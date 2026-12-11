@@ -93,7 +93,8 @@ async def test_opt_in_planner_uses_strict_schema_and_bounded_pure_data_tool(monk
 
     monkeypatch.setattr(httpx, "AsyncClient", MockAsyncClient)
     client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1", api_key="")
-    plan = await make_documentation_plan_with_word_count(client, "ready", "Clarify the README")
+    plan, count = await make_documentation_plan_with_word_count(client, "ready", "Clarify the README")
+    assert count == 3
     assert plan.model_dump() == {"goal": "Improve README", "steps": ["Clarify settings"]}
     assert len(requests) == 2
 
