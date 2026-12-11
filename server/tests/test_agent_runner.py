@@ -367,6 +367,25 @@ async def test_run_agent_turn_reads_agent_sandbox_status(tmp_path):
     assert res.sandbox_active is True
 
 
+def test_delegation_guidance_uses_preconfigured_roles_without_polling(tmp_path):
+    req = AgentRunRequest(
+        prompt="delegate", model="m1", base_url="http://127.0.0.1:10100/inference/v1",
+        mode="readonly", workspace=str(tmp_path), enable_subagents=True,
+        subagent_roles=["researcher", "reviewer"], max_subagent_depth=2,
+        system_instructions="Read only.",
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    assert cfg.system_instructions.startswith("Read only.")
+    for instructions in [cfg.system_instructions, *(s.system_instructions for s in cfg.subagents)]:
+        assert "TypeName" in instructions
+        assert "researcher, reviewer" in instructions
+        assert "Do not redefine" in instructions
+        assert "completion notification" in instructions
+        assert "do not poll" in instructions
+    assert "coder" not in cfg.system_instructions
+    assert "delegate instead of doing it yourself" in cfg.subagents[0].system_instructions
+
+
 def test_subagents_disabled_by_default(tmp_path):
     req = AgentRunRequest(
         prompt="fix bug",

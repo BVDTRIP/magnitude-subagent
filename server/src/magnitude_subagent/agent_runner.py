@@ -492,6 +492,18 @@ def _format_lightweight_skills_hint(skills_paths: list[str]) -> str:
     )
 
 
+def _delegation_guidance(allowed_names: list[str]) -> str:
+    names = ", ".join(allowed_names)
+    return (
+        f"Preconfigured subagent types: {names}. Do not redefine these types. "
+        "Use invoke_subagent with the exact TypeName, a distinct Role label, and a concrete Prompt. "
+        "When asked to delegate, delegate instead of doing it yourself. "
+        "The SDK sends a completion notification automatically; do not poll repeatedly, "
+        "send redundant status requests, or read subagent transcripts for results. "
+        "Only report a child result after receiving it; otherwise report that it is incomplete."
+    )
+
+
 def build_agent_config(
     req: AgentRunRequest,
     save_dir: Path,
@@ -570,6 +582,16 @@ def build_agent_config(
             ),
         )
         kwargs["subagents"] = child_subagents
+        delegation_hint = _delegation_guidance([child.name for child in child_subagents])
+        kwargs["system_instructions"] = (
+            f"{effective_instructions}\n\n{delegation_hint}" if effective_instructions else delegation_hint
+        )
+        for child in child_subagents:
+            allowed = child.capabilities.allowed_subagents if child.capabilities else None
+            if allowed:
+                child.system_instructions = (
+                    f"{child.system_instructions}\n\n{_delegation_guidance(allowed)}"
+                )
 
     config = LocalOpenAIAgentConfig(**kwargs)
     if req.profile == "lightweight":
