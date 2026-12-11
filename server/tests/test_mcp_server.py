@@ -875,3 +875,35 @@ async def test_local_qwen_summary_bounds_generation_without_enabling_tools(tmp_p
     assert payload["reasoning_effort"] == "none"
     assert payload["max_tokens"] == 768
     assert "tools" not in payload
+
+
+@pytest.mark.parametrize("candidate,expected", [
+    ('{"summary":"fixture"}', "completed"),
+    ('{"summary":"fixture",}', "failed"),
+    ('{"summary":"fixture","extra":true}', "failed"),
+])
+async def test_constrained_summary_sends_schema_and_rejects_nonconforming_output(
+    tmp_path, respx_mock, candidate, expected,
+):
+    url = "http://127.0.0.1:10100/inference/v1"
+    model = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+    client = MagnitudeClient(base_url=url)
+    client.resolve_model = AsyncMock(return_value=model)
+    route = respx_mock.post(f"{url}/chat/completions").respond(json={
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": candidate}}],
+    })
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path))
+    result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "mode": "chat", "model": model, "prompt": "Summarize", "output_mode": "json_summary",
+        "constrain_summary": True, "auto_load": False,
+    }))
+    assert result["status"] == expected
+    request = json.loads(route.calls.last.request.content)
+    descriptor = request["response_format"]["json_schema"]
+    assert request["response_format"]["type"] == "json_schema"
+    assert descriptor["strict"] is True
+    assert descriptor["schema"]["required"] == ["summary"]
+    assert "tools" not in request
+    if expected == "completed":
+        assert result["structured_output"] == {"summary": "fixture"}
+        assert result["json_repaired"] is False

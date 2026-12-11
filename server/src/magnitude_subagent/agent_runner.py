@@ -88,6 +88,7 @@ class AgentRunRequest:
     max_subagent_depth: int = 2
     conversation_id: str | None = None
     output_mode: OutputMode = "text"
+    constrain_summary: bool = False
     enable_ast_grep: bool = False
     enable_rtk: bool = False
     subagent_roles: list[str] | None = None

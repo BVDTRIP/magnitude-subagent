@@ -14,7 +14,7 @@ from urllib.request import getproxies
 import httpx
 
 from magnitude_subagent.model_catalog import MagnitudeModelInfo, cli_profile, merge_catalog
-from magnitude_subagent.structured_output import InvalidStructuredOutput, strict_json_loads
+from magnitude_subagent.structured_output import SUMMARY_SCHEMA, InvalidStructuredOutput, strict_json_loads
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:10100/inference/v1"
@@ -126,7 +126,10 @@ class MagnitudeClient:
             raise MagnitudeError("structured_proxy_blocked", "Structured chat is unavailable with an applicable proxy configured.")
         return base_url
 
-    async def complete_text(self, model: str, prompt: str, instruction: str) -> str:
+    def supports_summary_constraint(self, model: str) -> bool:
+        return self.base_url == DEFAULT_BASE_URL and model == QWEN35_4B_GGUF
+
+    async def complete_text(self, model: str, prompt: str, instruction: str, *, constrain_summary: bool = False) -> str:
         """One bounded text-only completion; no SDK, tool definitions, or dispatch."""
         base_url = self.validate_text_endpoint()
         request = {
@@ -139,6 +142,13 @@ class MagnitudeClient:
         }
         if base_url == DEFAULT_BASE_URL and model == QWEN35_4B_GGUF:
             request.update(reasoning_effort="none", max_tokens=768, temperature=0)
+        if constrain_summary:
+            if not self.supports_summary_constraint(model):
+                raise MagnitudeError("unsupported_summary_constraint", "Provider schema was verified only on local Magnitude with the pinned Qwen GGUF.")
+            request["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "magnitude_summary", "strict": True, "schema": SUMMARY_SCHEMA},
+            }
         body = bytearray()
         headers = {**self._headers(), "Accept-Encoding": "identity"}
         async with asyncio.timeout(self.structured_timeout), httpx.AsyncClient(

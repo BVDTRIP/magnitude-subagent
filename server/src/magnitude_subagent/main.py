@@ -28,7 +28,7 @@ from magnitude_subagent.rtk_filter import RtkFilterError, filter_output
 from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
-from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, parse_json_summary
+from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
 
@@ -83,7 +83,14 @@ def create_server(
         )
         if req.system_instructions:
             instruction = f"{req.system_instructions}\n\n{instruction}"
-        text = await client.complete_text(req.model, req.prompt, instruction)
+        if req.constrain_summary:
+            from magnitude_subagent.guidance_validation import validate_json_summary
+
+            text = await client.complete_text(req.model, req.prompt, instruction, constrain_summary=True)
+            if validate_json_summary(text).get("valid") is not True:
+                raise InvalidStructuredOutput()
+        else:
+            text = await client.complete_text(req.model, req.prompt, instruction)
         output, repaired = parse_json_summary(text)
         return AgentRunResult(
             conversation_id="", model=req.model, text=text,
@@ -274,10 +281,13 @@ def create_server(
         max_subagent_depth: int = 2,
         wait_seconds: int = 30,
         output_mode: OutputMode = "text",
+        constrain_summary: bool = False,
         subagent_roles: list[str] | None = None,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
         json_summary = output_mode == "json_summary"
+        if constrain_summary and not json_summary:
+            return _error_payload("invalid_request", "constrain_summary requires json_summary.")
         if json_summary and (
             mode != "chat" or workspace is not None or skills or mcp_servers
             or allow_shell or allow_web or enable_subagents or enable_ast_grep or enable_rtk or subagent_roles is not None
@@ -299,6 +309,11 @@ def create_server(
                 if json_summary:
                     client.validate_text_endpoint()
                 resolved_model = await client.resolve_model(model, auto_load=auto_load)
+                if constrain_summary and not client.supports_summary_constraint(resolved_model):
+                    return _error_payload(
+                        "unsupported_summary_constraint",
+                        "Provider schema was verified only on local Magnitude with the pinned Qwen GGUF.",
+                    )
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
 
@@ -321,6 +336,7 @@ def create_server(
                 enable_rtk=enable_rtk,
                 max_subagent_depth=max_subagent_depth,
                 output_mode=output_mode,
+                constrain_summary=constrain_summary,
                 subagent_roles=subagent_roles,
             )
             try:
