@@ -3,7 +3,7 @@
 import json
 from functools import lru_cache
 
-from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, strict_json_loads
+from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, SUMMARY_SCHEMA, strict_json_loads
 
 
 MAX_INPUT_BYTES = 16_384
@@ -14,14 +14,7 @@ def _summary_grammar():
     from guidance import json as guidance_json
 
     return guidance_json(
-        schema={
-            "type": "object",
-            "properties": {
-                "summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_CHARS},
-            },
-            "required": ["summary"],
-            "additionalProperties": False,
-        },
+        schema=SUMMARY_SCHEMA,
         whitespace_flexible=True,
     ).ll_grammar()
 

@@ -8,6 +8,7 @@ import platform
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 MAX_INPUT_BYTES = 64 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -84,3 +85,93 @@ def filter_output(output: str, filter_name: str) -> dict:
     except UnicodeDecodeError as exc:
         raise RtkFilterError("filter_failed", "RTK returned non-UTF-8 output; original output remains unchanged") from exc
     return {"status": "ok", "filter": filter_name, "output": filtered}
+
+
+def sdk_filter_output(
+    output: object,
+    *,
+    filter_name: str | None = None,
+    error: object = None,
+) -> dict[str, Any]:
+    """Optionally filter already-produced SDK result text; never inspect or run a command.
+
+    The SDK post-tool hook is observation-only. Callers may pass its result data here,
+    but only an explicitly selected git-status filter and recognizable plain-text
+    ``git status`` output are eligible. Every skip or failure returns the original
+    output unchanged alongside UTF-8 byte metrics when they can be measured.
+    """
+    input_bytes: int | None = None
+    if isinstance(output, str):
+        try:
+            input_bytes = len(output.encode("utf-8"))
+        except UnicodeEncodeError:
+            pass
+
+    result: dict[str, Any] = {
+        "status": "unchanged",
+        "output": output,
+        "input_bytes": input_bytes,
+        "output_bytes": input_bytes,
+    }
+    if error is not None:
+        result.update(reason="tool_error", error=error)
+        return result
+    if not isinstance(output, str) or input_bytes is None:
+        result["reason"] = "non_text_output"
+        return result
+    if filter_name != "git-status":
+        result["reason"] = "filter_not_selected"
+        return result
+    if not _looks_like_git_status(output):
+        result["reason"] = "unrecognized_output"
+        return result
+
+    try:
+        filtered = filter_output(output, filter_name)
+    except Exception:
+        result["reason"] = "filter_unavailable_or_failed"
+        return result
+
+    if not isinstance(filtered, dict):
+        result["reason"] = "filter_unavailable_or_failed"
+        return result
+    filtered_text = filtered.get("output")
+    if filtered.get("status") != "ok" or not isinstance(filtered_text, str):
+        result["reason"] = "filter_unavailable_or_failed"
+        return result
+    try:
+        output_bytes = len(filtered_text.encode("utf-8"))
+    except UnicodeEncodeError:
+        result["reason"] = "filter_unavailable_or_failed"
+        return result
+    original_lines = [line.strip() for line in output.splitlines() if line.strip()]
+    filtered_lines = [line.strip() for line in filtered_text.splitlines() if line.strip()]
+    if (
+        not filtered_lines
+        or filtered_lines[0] not in {original_lines[0], original_lines[0].removeprefix("On ")}
+        or original_lines[1:] != filtered_lines[1:]
+        or output_bytes >= input_bytes
+    ):
+        result["reason"] = "no_lossless_reduction"
+        return result
+
+    result.update(
+        status="filtered",
+        filter=filter_name,
+        output=filtered_text,
+        output_bytes=output_bytes,
+    )
+    return result
+
+
+def _looks_like_git_status(output: str) -> bool:
+    """Accept only ordinary human-readable git-status headers, never arbitrary text."""
+    if not output or any(ord(char) < 32 and char not in "\r\n\t" for char in output):
+        return False
+    first_line = output.splitlines()[0] if output.splitlines() else ""
+    return first_line.startswith(("On branch ", "HEAD detached at ", "HEAD detached from "))
+
+
+def rtk_git_status(output: str) -> dict[str, Any]:
+    """Filter supplied git status text and report before/after UTF-8 bytes."""
+    return sdk_filter_output(output, filter_name="git-status")

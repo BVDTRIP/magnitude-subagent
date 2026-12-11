@@ -4,6 +4,13 @@ export interface ToolCallItem {
   status?: 'complete' | 'running' | 'error';
 }
 
+export interface ChildResultItem {
+  trajectory_id: string;
+  parent_trajectory_id?: string;
+  text: string;
+  status: 'completed' | 'incomplete';
+}
+
 export interface LiveProgress {
   phase?: string;
   tool_calls?: ToolCallItem[];
@@ -18,6 +25,7 @@ export interface Turn {
   prompt: string;
   text: string;
   tool_calls?: ToolCallItem[];
+  child_results?: ChildResultItem[];
   model?: string;
   mode?: string;
   sandbox_active?: boolean;
@@ -25,10 +33,13 @@ export interface Turn {
   timestamp?: number;
 }
 
+export type ChatPanel = 'chat' | 'integrations' | 'models';
+
 export interface InstalledModel {
   id: string;
   name?: string;
   status?: string;
+  profile?: unknown;
 }
 
 export interface SessionSummary {
@@ -190,6 +201,55 @@ export function mergeCompletedTurn(prev: Turn[], turn: Turn): Turn[] {
   return [...prev, turn];
 }
 
+export function parseChildResults(value: unknown): ChildResultItem[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (result): result is Record<string, unknown> =>
+        result !== null && typeof result === 'object' && !Array.isArray(result) &&
+        typeof result.trajectory_id === 'string' && typeof result.text === 'string' &&
+        (result.status === 'completed' || result.status === 'incomplete'),
+    )
+    .map((result) => ({
+      trajectory_id: result.trajectory_id as string,
+      parent_trajectory_id:
+        typeof result.parent_trajectory_id === 'string' ? result.parent_trajectory_id : undefined,
+      text: result.text as string,
+      status: result.status as 'completed' | 'incomplete',
+    }));
+}
+
+export function createPartialTurn(prompt: string | null | undefined, payload: Record<string, unknown>): Turn {
+  const toolCalls: NonNullable<Turn['tool_calls']> = Array.isArray(payload.tool_calls)
+    ? payload.tool_calls
+        .filter(
+          (call): call is Record<string, unknown> =>
+            call !== null && typeof call === 'object' && !Array.isArray(call) && typeof call.name === 'string',
+        )
+        .map((call) => ({
+          name: call.name as string,
+          args:
+            call.args !== null && typeof call.args === 'object' && !Array.isArray(call.args)
+              ? (call.args as Record<string, unknown>)
+              : undefined,
+          status:
+            call.status === 'complete' || call.status === 'running' || call.status === 'error'
+              ? call.status
+              : 'error' as const,
+        }))
+    : [];
+
+  return {
+    prompt: prompt || '(delegated prompt)',
+    text: typeof payload.text === 'string' ? payload.text : '',
+    tool_calls: toolCalls,
+    child_results: parseChildResults(payload.child_results),
+    model: typeof payload.model === 'string' ? payload.model : undefined,
+    sandbox_active: typeof payload.sandbox_active === 'boolean' ? payload.sandbox_active : undefined,
+    elapsed_seconds: typeof payload.elapsed_seconds === 'number' ? payload.elapsed_seconds : undefined,
+  };
+}
+
 export function classifyToolPayloadOutcome(
   data: Record<string, any> | null,
 ): ToolPayloadOutcome {
@@ -268,4 +328,38 @@ export function computeNextPollDelayMs(
     return null;
   }
   return BASE_POLL_DELAY_MS * 2 ** safeErrors;
+}
+
+export type ChatDelegation = 'off' | 'researcher' | 'planner' | 'reviewer' | 'qa' | 'both';
+
+export const chatDelegationChoices: { value: ChatDelegation; label: string }[] = [
+  { value: 'off', label: 'Off' },
+  { value: 'researcher', label: 'Researcher' },
+  { value: 'planner', label: 'Planner' },
+  { value: 'reviewer', label: 'Reviewer' },
+  { value: 'qa', label: 'QA' },
+  { value: 'both', label: 'Researcher + reviewer' },
+];
+
+export function newChatDelegationArgs(choice: ChatDelegation): {
+  enable_subagents: boolean;
+  subagent_roles?: string[];
+} {
+  if (choice === 'off') return { enable_subagents: false };
+  return {
+    enable_subagents: true,
+    subagent_roles: choice === 'both' ? ['researcher', 'reviewer'] : [choice],
+  };
+}
+
+export function sessionDelegationLabel(meta: Record<string, unknown> | null): string {
+  if (meta?.enable_subagents === false) return 'Sub-agents: off';
+  if (meta?.enable_subagents !== true) return 'Sub-agents: session settings';
+  const roles = meta.subagent_roles;
+  if (roles == null) return 'Sub-agents: default roles';
+  if (!Array.isArray(roles) || !roles.length || roles.some(role =>
+    !['researcher', 'planner', 'reviewer', 'qa', 'coder'].includes(role))) {
+    return 'Sub-agents: invalid session settings';
+  }
+  return 'Sub-agents: ' + roles.join(', ');
 }

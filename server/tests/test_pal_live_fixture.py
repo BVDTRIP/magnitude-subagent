@@ -11,8 +11,10 @@ import pytest
 from magnitude_subagent.agent_runner import SessionStore
 from magnitude_subagent.main import create_server
 from magnitude_subagent.magnitude_client import MagnitudeClient
+from magnitude_subagent import pal_adapter
 from magnitude_subagent.task_manager import TaskManager
 from test_mcp_server import _extract_payload
+from magnitude_subagent.pal_adapter import PINNED_GGUF_MODEL
 
 
 @pytest.mark.skipif(not os.environ.get("MAGNITUDE_TEST_PAL_ROOT"), reason="Pinned upstream PAL environment not supplied")
@@ -24,6 +26,15 @@ async def test_real_pal_managed_chat_and_cancellation(tmp_path, monkeypatch):
     received = asyncio.Event()
     disconnected = asyncio.Event()
     hold = False
+    pal_result = []
+    original_response = pal_adapter._response
+
+    def inspect_response(result, expected_model):
+        body = json.loads(result.content[0].text) if result.content else {}
+        pal_result.append({key: body.get(key) for key in ("status", "metadata", "error")})
+        return original_response(result, expected_model)
+
+    monkeypatch.setattr(pal_adapter, "_response", inspect_response)
 
     async def fixture(reader, writer):
         try:
@@ -34,7 +45,7 @@ async def test_real_pal_managed_chat_and_cancellation(tmp_path, monkeypatch):
             body = json.loads(await reader.readexactly(size))
             requests.append(body)
             assert first.startswith("POST /v1/chat/completions ")
-            assert body["model"] == "fixture-local"
+            assert body["model"] == PINNED_GGUF_MODEL
             assert not body.get("tools")
             received.set()
             if hold:
@@ -46,7 +57,7 @@ async def test_real_pal_managed_chat_and_cancellation(tmp_path, monkeypatch):
                 disconnected.set()
                 return
             result = {
-                "id": "fixture", "object": "chat.completion", "created": 1, "model": "fixture-local",
+                "id": "fixture", "object": "chat.completion", "created": 1, "model": PINNED_GGUF_MODEL,
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "PAL fixture reply, no inference."}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
             }
@@ -68,14 +79,14 @@ async def test_real_pal_managed_chat_and_cancellation(tmp_path, monkeypatch):
     async with endpoint:
         port = endpoint.sockets[0].getsockname()[1]
         client = MagnitudeClient(base_url=f"http://127.0.0.1:{port}/v1", api_key="")
-        client.resolve_model = AsyncMock(return_value="fixture-local")
+        client.resolve_model = AsyncMock(return_value=PINNED_GGUF_MODEL)
         tm = TaskManager(max_concurrent=3, max_idle_seconds=60)
         server = create_server(magnitude_client=client, task_manager=tm, session_store=SessionStore(tmp_path))
         try:
             first = _extract_payload(await server.call_tool("magnitude_pal_chat", {"prompt": "Give a short answer.", "wait_seconds": 0}))
             assert first["status"] == "running"
             result = await tm.get_status(first["task_id"], wait_seconds=30)
-            assert result["status"] == "completed", result
+            assert result["status"] == "completed", {"task": result, "pal_result": pal_result}
             assert "PAL fixture reply, no inference." in result["text"]
             assert len(requests) == 1 and not errors
             hold = True

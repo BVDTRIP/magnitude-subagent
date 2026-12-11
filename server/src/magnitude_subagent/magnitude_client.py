@@ -6,16 +6,19 @@ import asyncio
 import json
 import os
 import time
-from typing import Any, TypedDict
+from copy import deepcopy
+from typing import Any
 from urllib.parse import urlparse
 from urllib.request import getproxies
 
 import httpx
 
-from magnitude_subagent.structured_output import InvalidStructuredOutput, strict_json_loads
+from magnitude_subagent.model_catalog import MagnitudeModelInfo, cli_profile, merge_catalog
+from magnitude_subagent.structured_output import SUMMARY_SCHEMA, InvalidStructuredOutput, strict_json_loads
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:10100/inference/v1"
+QWEN35_4B_GGUF = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -47,12 +50,6 @@ class MagnitudeError(Exception):
         self.detail = detail
 
 
-class MagnitudeModelInfo(TypedDict, total=False):
-    id: str
-    name: str
-    status: str
-
-
 def _extract_residency_status(entry: dict[str, Any]) -> str:
     """Extract residency status ('Ready', 'Unloaded', 'Stopped', etc.) from Magnitude CLI JSON."""
     acq = entry.get("acquisitionState")
@@ -60,6 +57,8 @@ def _extract_residency_status(entry: dict[str, Any]) -> str:
         res = acq.get("residencyState")
         if isinstance(res, dict) and isinstance(res.get("_tag"), str):
             return res["_tag"]
+        if acq.get("_tag") == "Unavailable":
+            return "Unavailable"
     if isinstance(entry.get("status"), str):
         return entry["status"]
     return "Unknown"
@@ -74,6 +73,7 @@ def _normalize_cli_model(entry: dict[str, Any]) -> MagnitudeModelInfo:
         "id": model_id,
         "name": name,
         "status": _extract_residency_status(entry),
+        "profile": {"cli": cli_profile(entry)},
     }
 
 
@@ -84,13 +84,14 @@ class MagnitudeClient:
         self,
         base_url: str | None = None,
         api_key: str | None = None,
-        timeout: float = 10.0,
+        timeout: float | None = None,
         cli_cache_ttl: float = 10.0,
     ) -> None:
         raw_url = base_url or os.environ.get("MAGNITUDE_BASE_URL") or DEFAULT_BASE_URL
         self.base_url = _validate_base_url(raw_url)
         self.api_key = api_key if api_key is not None else os.environ.get("MAGNITUDE_API_KEY")
-        self.timeout = timeout
+        self.timeout = 10.0 if timeout is None else timeout
+        self.structured_timeout = 30.0 if timeout is None else timeout
         self.cli_cache_ttl = max(0.0, float(cli_cache_ttl))
         self._cli_cache: tuple[float, list[MagnitudeModelInfo]] | None = None
 
@@ -125,7 +126,10 @@ class MagnitudeClient:
             raise MagnitudeError("structured_proxy_blocked", "Structured chat is unavailable with an applicable proxy configured.")
         return base_url
 
-    async def complete_text(self, model: str, prompt: str, instruction: str) -> str:
+    def supports_summary_constraint(self, model: str) -> bool:
+        return self.base_url == DEFAULT_BASE_URL and model == QWEN35_4B_GGUF
+
+    async def complete_text(self, model: str, prompt: str, instruction: str, *, constrain_summary: bool = False) -> str:
         """One bounded text-only completion; no SDK, tool definitions, or dispatch."""
         base_url = self.validate_text_endpoint()
         request = {
@@ -136,10 +140,19 @@ class MagnitudeClient:
             ],
             "stream": False,
         }
+        if base_url == DEFAULT_BASE_URL and model == QWEN35_4B_GGUF:
+            request.update(reasoning_effort="none", max_tokens=768, temperature=0)
+        if constrain_summary:
+            if not self.supports_summary_constraint(model):
+                raise MagnitudeError("unsupported_summary_constraint", "Provider schema was verified only on local Magnitude with the pinned Qwen GGUF.")
+            request["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "magnitude_summary", "strict": True, "schema": SUMMARY_SCHEMA},
+            }
         body = bytearray()
         headers = {**self._headers(), "Accept-Encoding": "identity"}
-        async with asyncio.timeout(self.timeout), httpx.AsyncClient(
-            timeout=self.timeout, headers=headers, follow_redirects=False,
+        async with asyncio.timeout(self.structured_timeout), httpx.AsyncClient(
+            timeout=self.structured_timeout, headers=headers, follow_redirects=False,
         ) as client:
             async with client.stream("POST", f"{base_url}/chat/completions", json=request) as response:
                 response.raise_for_status()
@@ -166,8 +179,8 @@ class MagnitudeClient:
         except (ValueError, KeyError, TypeError, RecursionError):
             raise InvalidStructuredOutput() from None
 
-    async def _get_http_models(self) -> list[str]:
-        """Query Magnitude HTTP `/models` (confirms reachability and lists servable IDs)."""
+    async def _get_http_catalog(self) -> dict[str, dict[str, Any]]:
+        """Query the native HTTP model catalog, preserving exact model IDs."""
         try:
             async with httpx.AsyncClient(timeout=self.timeout, headers=self._headers()) as client:
                 resp = await client.get(f"{self.base_url}/models")
@@ -185,14 +198,21 @@ class MagnitudeClient:
             ) from exc
 
         data = payload.get("data", []) if isinstance(payload, dict) else []
-        return [str(item["id"]) for item in data if isinstance(item, dict) and "id" in item]
+        if not isinstance(data, list):
+            raise MagnitudeError("magnitude_invalid_response", "Magnitude /models data must be a list.")
+        return {item["id"]: item for item in data if isinstance(item, dict)
+                and isinstance(item.get("id"), str) and item["id"]}
+
+    async def _get_http_models(self) -> list[str]:
+        """Return the IDs reported by the HTTP endpoint, not residency."""
+        return list(await self._get_http_catalog())
 
     async def _list_cli_models(self) -> list[MagnitudeModelInfo] | None:
         """Query `magnitude models list --json` and normalize to compact MagnitudeModelInfo."""
         if self.cli_cache_ttl > 0 and self._cli_cache is not None:
             cached_at, cached_models = self._cli_cache
             if (time.monotonic() - cached_at) < self.cli_cache_ttl:
-                return [dict(m) for m in cached_models]
+                return deepcopy(cached_models)
         try:
             proc = await asyncio.create_subprocess_exec(
                 "magnitude",
@@ -235,7 +255,7 @@ class MagnitudeClient:
         ]
         if self.cli_cache_ttl > 0:
             self._cli_cache = (time.monotonic(), models)
-        return [dict(m) for m in models]
+        return deepcopy(models)
 
     @staticmethod
     async def _stop_cli_process(proc: asyncio.subprocess.Process) -> None:
@@ -247,18 +267,17 @@ class MagnitudeClient:
 
     async def get_active_models(self) -> list[str]:
         """Verify reachability and return only models confirmed Ready by the CLI."""
-        await self._get_http_models()
+        http_ids = set(await self._get_http_models())
         cli_models = await self._list_cli_models() if self.uses_local_cli else None
-        return [model["id"] for model in cli_models or [] if model.get("status") == "Ready"]
+        return [model["id"] for model in cli_models or []
+                if model.get("status") == "Ready" and model.get("id") in http_ids]
 
     async def get_status(self) -> dict[str, Any]:
         """Return Magnitude reachability, Ready models, and compact installed catalog."""
-        http_models = await self._get_http_models()
+        http_models = await self._get_http_catalog()
         cli_models = await self._list_cli_models() if self.uses_local_cli else None
-        if cli_models is not None:
-            active = [m["id"] for m in cli_models if m.get("status") == "Ready" and m.get("id")]
-        else:
-            active = []
+        active = [m["id"] for m in cli_models or []
+                  if m.get("status") == "Ready" and m.get("id") in http_models]
 
         result: dict[str, Any] = {
             "status": "ok",
@@ -267,10 +286,7 @@ class MagnitudeClient:
             "model_readiness": "verified" if cli_models is not None else "unknown",
             "default_model": active[0] if active else None,
         }
-        result["installed_models"] = (
-            cli_models if cli_models is not None
-            else [{"id": model_id, "status": "Unknown"} for model_id in http_models]
-        )
+        result["installed_models"] = merge_catalog(cli_models, http_models)
         return result
 
     async def load_model(self, model_id: str, timeout: float = 120.0) -> dict[str, Any]:

@@ -43,6 +43,96 @@ def test_registry_and_credentials(tmp_path, monkeypatch):
         pal_adapter._environment(tmp_path, "http://127.0.0.1:10100/v1", "ready:option", None)
 
 
+def test_pinned_gguf_identifier_is_preserved_in_custom_registry(tmp_path):
+    model_id = pal_adapter.PINNED_GGUF_MODEL
+    env = pal_adapter._environment(tmp_path, "http://127.0.0.1:10100/v1", model_id, None)
+    registry = json.loads((tmp_path / "models.json").read_text())
+    assert registry["models"][0]["model_name"] == model_id
+    assert registry["models"][0]["aliases"] == [pal_adapter.PINNED_GGUF_MODEL_ALIAS]
+    assert env["CUSTOM_MODEL_NAME"] == model_id
+    assert env["DEFAULT_MODEL"] == model_id
+    with pytest.raises(MagnitudeError, match="pal_model_unsupported"):
+        pal_adapter._environment(tmp_path, "http://127.0.0.1:10100/v1", "hf:other/model.gguf", None)
+
+
+async def test_pinned_gguf_uses_only_registered_alias_at_pal_boundary(tmp_path, monkeypatch, local_client):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from mcp.types import CallToolResult, TextContent
+
+    model_id = pal_adapter.PINNED_GGUF_MODEL
+    seen = []
+    monkeypatch.setattr(pal_adapter, "_snapshot", AsyncMock())
+
+    @asynccontextmanager
+    async def transport(params, errlog=None):
+        yield object(), object()
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def initialize(self):
+            return SimpleNamespace(server_info=SimpleNamespace(name="PAL", version=pal_adapter.PAL_VERSION))
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[SimpleNamespace(name=name) for name in pal_adapter.PAL_TOOLS])
+
+        async def call_tool(self, name, args):
+            assert name == "chat"
+            seen.append(args["model"])
+            body = {"status": "success", "content": "fixture", "metadata": {
+                "provider_used": "custom", "model_used": pal_adapter.PINNED_GGUF_MODEL_ALIAS, "tool_name": "chat"}}
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps(body))])
+
+    monkeypatch.setattr(pal_adapter, "stdio_client", transport)
+    monkeypatch.setattr(pal_adapter, "ClientSession", lambda *args: Session())
+    req = pal_adapter.AgentRunRequest(prompt="offline fixture", model=model_id,
+                                      base_url=local_client.base_url, mode="chat", allow_shell=False)
+    result = await pal_adapter.run_pal_chat(req, local_client, tmp_path, tmp_path / "python")
+    assert result.model == model_id
+    assert seen == [pal_adapter.PINNED_GGUF_MODEL_ALIAS]
+
+
+async def test_pal_provider_failure_exposes_stage_without_error_details(tmp_path, monkeypatch, local_client):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pal_adapter, "_snapshot", AsyncMock())
+
+    @asynccontextmanager
+    async def transport(params, errlog=None):
+        yield object(), object()
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def initialize(self):
+            return SimpleNamespace(server_info=SimpleNamespace(name="PAL", version=pal_adapter.PAL_VERSION))
+
+        async def list_tools(self):
+            return SimpleNamespace(tools=[SimpleNamespace(name=name) for name in pal_adapter.PAL_TOOLS])
+
+        async def call_tool(self, name, args):
+            raise RuntimeError("provider body prompt=private api_key=secret-value")
+
+    monkeypatch.setattr(pal_adapter, "stdio_client", transport)
+    monkeypatch.setattr(pal_adapter, "ClientSession", lambda *args: Session())
+    req = pal_adapter.AgentRunRequest(prompt="safe fixture", model="fixture",
+                                      base_url=local_client.base_url, mode="chat", allow_shell=False)
+    with pytest.raises(RuntimeError, match="stage=provider_call") as caught:
+        await pal_adapter.run_pal_chat(req, local_client, tmp_path, tmp_path / "python")
+    assert "private" not in str(caught.value)
+    assert "secret-value" not in str(caught.value)
+
+
 async def test_missing_runtime_precedes_model_discovery(tmp_path, monkeypatch, local_client):
     monkeypatch.delenv("MAGNITUDE_PAL_ROOT", raising=False)
     local_client.resolve_model = AsyncMock(side_effect=AssertionError("no discovery"))

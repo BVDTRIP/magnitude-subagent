@@ -9,6 +9,12 @@ from json_repair import repair_json
 
 MAX_OUTPUT_CHARS = 4096
 MAX_SUMMARY_CHARS = 1000
+SUMMARY_SCHEMA = {
+    "type": "object",
+    "properties": {"summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_CHARS}},
+    "required": ["summary"],
+    "additionalProperties": False,
+}
 
 
 class InvalidStructuredOutput(ValueError):

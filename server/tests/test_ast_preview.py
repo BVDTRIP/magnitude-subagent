@@ -61,3 +61,19 @@ def test_overlapping_matches_only_rejected_for_preview(api):
     with pytest.raises(api.AstPreviewError) as error:
         api.search_python('f(f(x))', 'f($X)', 'x')
     assert error.value.code == 'overlapping_matches'
+
+
+async def test_sdk_structural_preview_reports_results_and_rejects_bad_patterns():
+    from google.antigravity.tools.tool_runner import ToolRunner
+    from magnitude_subagent.ast_preview import ast_grep_python
+
+    runner = ToolRunner([ast_grep_python])
+    result = await runner.execute(
+        'ast_grep_python', source='f(1)\n# f(2)', pattern='f($ARG)', replacement='g(1)'
+    )
+    assert result == {
+        'matches': [{'start': 0, 'end': 4}],
+        'preview': 'g(1)\n# f(2)',
+    }
+    error = await runner.execute('ast_grep_python', source='f(1)', pattern=' ')
+    assert error == {'status': 'error', 'code': 'invalid_pattern', 'message': 'pattern must not be blank'}

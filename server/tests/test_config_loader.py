@@ -247,6 +247,45 @@ url = "http://localhost:9000/mcp"
         )
 
 
+def test_codex_https_env_auth_is_resolved_only_for_selected_server(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        '''
+[mcp_servers.remote]
+url = "https://mcp.example.com/mcp"
+bearer_token_env_var = "REMOTE_TOKEN"
+env_http_headers = { X_API_Key = "REMOTE_KEY" }
+http_headers = { Authorization = "Custom explicit auth" }
+
+[mcp_servers.insecure]
+url = "http://mcp.example.com/mcp"
+bearer_token_env_var = "REMOTE_TOKEN"
+''',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REMOTE_TOKEN", "secret-token")
+    monkeypatch.setenv("REMOTE_KEY", "secret-key")
+
+    [server] = load_allowlisted_mcp_servers(["remote"], mcp_config_paths=[cfg])
+    assert server.headers == {
+        "Authorization": "Custom explicit auth",
+        "X_API_Key": "secret-key",
+    }
+    with pytest.raises(ValueError, match="require HTTPS"):
+        load_allowlisted_mcp_servers(["insecure"], mcp_config_paths=[cfg])
+
+
+def test_codex_https_env_auth_requires_configured_environment_variable(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        '[mcp_servers.remote]\nurl = "https://mcp.example.com/mcp"\nbearer_token_env_var = "MISSING_TOKEN"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MISSING_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="MISSING_TOKEN"):
+        load_allowlisted_mcp_servers(["remote"], mcp_config_paths=[cfg])
+
+
 def test_mcp_allowlist_loads_opencode_json_mcp_key(tmp_path, capsys):
     opencode_cfg = tmp_path / "opencode.json"
     opencode_cfg.write_text(
@@ -365,3 +404,15 @@ def test_skills_none_discovers_multi_harness_workspace_dirs_deduped(tmp_path):
 
 
 
+
+
+def test_explicit_http_header_wins_independent_of_case(monkeypatch, tmp_path):
+    monkeypatch.delenv("MAGNITUDE_UNUSED_TEST_BEARER", raising=False)
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {"example": {
+        "url": "https://example.test/mcp",
+        "headers": {"authorization": "Bearer fixture"},
+        "bearer_token_env_var": "MAGNITUDE_UNUSED_TEST_BEARER",
+    }}}), encoding="utf-8")
+    [server] = load_allowlisted_mcp_servers(["example"], mcp_config_paths=[config])
+    assert server.headers == {"authorization": "Bearer fixture"}
