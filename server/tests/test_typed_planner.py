@@ -96,6 +96,7 @@ async def test_opt_in_planner_uses_strict_schema_and_bounded_pure_data_tool(monk
         assert "tools" not in body
         assert body["response_format"]["json_schema"]["strict"] is True
         assert "Verified word count from the local tool: 3" in body["messages"][-1]["content"]
+        assert "does not set an output length" in body["messages"][-1]["content"]
         return httpx.Response(200, json={
             "id": "planner-final", "object": "chat.completion", "created": 0, "model": "ready",
             "choices": [{"index": 0, "finish_reason": "stop", "message": {

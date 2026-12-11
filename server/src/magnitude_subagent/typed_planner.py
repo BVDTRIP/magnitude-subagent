@@ -121,7 +121,7 @@ async def _make_documentation_plan(
                     raise MagnitudeError("planner_tool_missing", "The model did not execute the requested word-count tool.")
                 final_prompt = (
                     f"Documentation brief (verbatim):\n{brief}\n\n"
-                    f"Verified word count from the local tool: {count}. Use this value when planning."
+                    f"Verified word count from the local tool: {count}. This describes the brief and does not set an output length."
                 )
             else:
                 final_prompt = brief
