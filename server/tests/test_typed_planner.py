@@ -54,7 +54,8 @@ async def test_planner_uses_real_native_output_without_tools(monkeypatch, steps)
 
 
 async def test_opt_in_planner_uses_strict_schema_and_bounded_pure_data_tool(monkeypatch):
-    pytest.importorskip("pydantic_ai")
+    pydantic_ai = pytest.importorskip("pydantic_ai")
+    monkeypatch.setattr(pydantic_ai, "BANNER_ENABLED", True)
     import httpx
 
     monkeypatch.setattr("magnitude_subagent.magnitude_client.getproxies", lambda: {})
@@ -63,12 +64,13 @@ async def test_opt_in_planner_uses_strict_schema_and_bounded_pure_data_tool(monk
     def reply(request):
         body = json.loads(request.content)
         requests.append(body)
-        assert body["response_format"]["json_schema"]["strict"] is True
-        assert body["tools"][0]["function"]["name"] == "count_brief_words"
-        schema = body["tools"][0]["function"]["parameters"]
-        assert schema["additionalProperties"] is False
-        assert schema["properties"]["text"]["maxLength"] == 4_000
         if len(requests) == 1:
+            assert "response_format" not in body
+            assert body["tools"][0]["function"]["name"] == "count_brief_words"
+            assert body["tools"][0]["function"]["strict"] is True
+            schema = body["tools"][0]["function"]["parameters"]
+            assert schema["additionalProperties"] is False
+            assert schema["properties"]["text"]["maxLength"] == 4_000
             return httpx.Response(200, json={
                 "id": "planner-tool", "object": "chat.completion", "created": 0, "model": "ready",
                 "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
@@ -79,7 +81,21 @@ async def test_opt_in_planner_uses_strict_schema_and_bounded_pure_data_tool(monk
                     }],
                 }}],
             })
-        assert any(m.get("role") == "tool" and m.get("content") == "3" for m in body["messages"])
+        if len(requests) == 2:
+            assert "response_format" not in body
+            tool_message = next(m for m in body["messages"] if m.get("role") == "tool")
+            assert tool_message["content"] == "3"
+            tool_call = next(tc for m in body["messages"] for tc in m.get("tool_calls", []))
+            assert json.loads(tool_call["function"]["arguments"])["text"] == "Clarify the README"
+            return httpx.Response(200, json={
+                "id": "planner-tool-finished", "object": "chat.completion", "created": 0, "model": "ready",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": "Counted the supplied brief.",
+                }}],
+            })
+        assert "tools" not in body
+        assert body["response_format"]["json_schema"]["strict"] is True
+        assert "Verified word count from the local tool: 3" in body["messages"][-1]["content"]
         return httpx.Response(200, json={
             "id": "planner-final", "object": "chat.completion", "created": 0, "model": "ready",
             "choices": [{"index": 0, "finish_reason": "stop", "message": {
@@ -96,7 +112,8 @@ async def test_opt_in_planner_uses_strict_schema_and_bounded_pure_data_tool(monk
     plan, count = await make_documentation_plan_with_word_count(client, "ready", "Clarify the README")
     assert count == 3
     assert plan.model_dump() == {"goal": "Improve README", "steps": ["Clarify settings"]}
-    assert len(requests) == 2
+    assert len(requests) == 3
+    assert pydantic_ai.BANNER_ENABLED is False
 
 
 async def test_opt_in_planner_rejects_invalid_tool_arguments_without_unbounded_retry(monkeypatch):
@@ -109,6 +126,8 @@ async def test_opt_in_planner_rejects_invalid_tool_arguments_without_unbounded_r
     def reply(request):
         body = json.loads(request.content)
         requests.append(body)
+        assert "response_format" not in body
+        assert body["tools"]
         return httpx.Response(200, json={
             "id": f"planner-invalid-{len(requests)}", "object": "chat.completion", "created": 0, "model": "ready",
             "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {

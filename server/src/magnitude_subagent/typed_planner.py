@@ -52,6 +52,7 @@ async def _make_documentation_plan(
 ) -> DocumentationPlan:
     base_url = validate_planner_request(client, brief)
     try:
+        import pydantic_ai
         import httpx
         from openai import AsyncOpenAI
         from pydantic_ai import Agent, NativeOutput, UsageLimits
@@ -64,6 +65,10 @@ async def _make_documentation_plan(
             raise MagnitudeError("planner_unavailable", "The planner extra is missing or incomplete.") from None
         raise MagnitudeError("planner_unavailable", "Install the optional planner extra to use documentation planning.") from None
 
+    # Pydantic AI exposes this supported switch for host applications that own stdout/stderr.
+    # Avoid changing process environment, which can race with unrelated async tasks.
+    pydantic_ai.BANNER_ENABLED = False
+
     async def local_request(request: httpx.Request) -> None:
         # Never pass cloud configuration or fallback credentials to Magnitude.
         for name in ("OpenAI-Organization", "OpenAI-Project", "Authorization"):
@@ -72,43 +77,67 @@ async def _make_documentation_plan(
             request.headers["Authorization"] = f"Bearer {client.api_key}"
 
     try:
-        # ponytail: one bounded call; retry policy can wait for live compatibility evidence.
         async with asyncio.timeout(client.timeout), httpx.AsyncClient(
             timeout=client.timeout, trust_env=False, follow_redirects=False,
             event_hooks={"request": [local_request]},
         ) as transport:
             openai = AsyncOpenAI(base_url=base_url, api_key="local-placeholder", max_retries=0, http_client=transport)
-            agent = Agent(
-                OpenAIChatModel(
-                    model, provider=OpenAIProvider(openai_client=openai),
-                    profile=OpenAIModelProfile(
-                        supports_json_schema_output=True, supports_tools=False,
-                        openai_chat_supports_max_completion_tokens=False,
-                    ),
+            llm = OpenAIChatModel(
+                model, provider=OpenAIProvider(openai_client=openai),
+                profile=OpenAIModelProfile(
+                    supports_json_schema_output=True, supports_tools=allow_tool,
+                    openai_chat_supports_max_completion_tokens=False,
                 ),
+            )
+            model_settings = {"max_tokens": 640, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+            instructions = (
+                "Return only a documentation outline for the supplied brief: a short goal and one to six "
+                "ordered edits described in plain text. Propose only documentation changes. Do not write "
+                "commands, code, operational attack instructions, or claim any edits were applied. "
+                "If the brief is outside documentation scope, state that in the goal and suggest "
+                "providing a documentation-only brief as the sole step."
+            )
+
+            count = None
+            if allow_tool:
+                # Keep function tools and native JSON output on separate requests: many local
+                # OpenAI-compatible servers reject requests containing both fields.
+                tool_agent = Agent(
+                    llm,
+                    instructions="Call count_brief_words exactly once with the supplied brief unchanged, then finish.",
+                    tools=[count_brief_words], retries=1,
+                )
+                tool_result = await tool_agent.run(
+                    brief,
+                    usage_limits=UsageLimits(request_limit=3, tool_calls_limit=1),
+                    model_settings=model_settings,
+                )
+                count = next((
+                    part.content for message in tool_result.all_messages() for part in message.parts
+                    if isinstance(part, ToolReturnPart) and part.tool_name == "count_brief_words"
+                    and type(part.content) is int
+                ), None)
+                if count is None:
+                    raise MagnitudeError("planner_tool_missing", "The model did not execute the requested word-count tool.")
+                final_prompt = (
+                    f"Documentation brief (verbatim):\n{brief}\n\n"
+                    f"Verified word count from the local tool: {count}. Use this value when planning."
+                )
+            else:
+                final_prompt = brief
+
+            plan_agent = Agent(
+                llm,
                 output_type=NativeOutput(DocumentationPlan, strict=allow_tool),
-                instructions=(
-                    "Return only a documentation outline for the supplied brief: a short goal and one to six "
-                    "ordered edits described in plain text. Propose only documentation changes. Do not write "
-                    "commands, code, operational attack instructions, or claim any edits were applied. "
-                    "If the brief is outside documentation scope, state that in the goal and suggest "
-                    "providing a documentation-only brief as the sole step."
-                    + (" Use the count_brief_words tool on the supplied brief before finalizing." if allow_tool else "")
-                ),
-                tools=[count_brief_words] if allow_tool else [],
-                retries=1 if allow_tool else 0,
+                instructions=instructions,
+                retries=0,
             )
-            result = await agent.run(
-                brief,
-                usage_limits=UsageLimits(request_limit=2 if allow_tool else 1, tool_calls_limit=1 if allow_tool else 0),
-                model_settings={"max_tokens": 640, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
+            result = await plan_agent.run(
+                final_prompt,
+                usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
+                model_settings=model_settings,
             )
-            count = next((
-                part.content for message in result.all_messages() for part in message.parts
-                if isinstance(part, ToolReturnPart) and part.tool_name == "count_brief_words"
-                and type(part.content) is int
-            ), None)
-            return result.output, count
+            return result.output, count if allow_tool else None
     except Exception:
         raise MagnitudeError("planner_failed", "The local model did not return a valid documentation outline.") from None
 
