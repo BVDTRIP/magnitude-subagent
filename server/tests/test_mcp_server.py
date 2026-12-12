@@ -55,6 +55,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_load_model",
         "magnitude_list_personas",
         "magnitude_export_conversation",
+        "magnitude_import_conversation",
         "magnitude_save_project_memory",
         "magnitude_search_project_memory",
         "magnitude_delete_project_memory",
@@ -1104,3 +1105,41 @@ async def test_export_conversation_contains_messages_without_runtime_metadata(tm
 
     (tmp_path / "conv-export.transcript.json").write_text("invalid json", encoding="utf-8")
     assert (await export("conv-export", "json"))["error"] == "corrupt_session"
+
+@pytest.mark.asyncio
+async def test_import_conversation_round_trips_as_inert_archive(tmp_path):
+    store = SessionStore(tmp_path)
+    server = create_server(session_store=store)
+    source = {
+        "format": "magnitude-transcript", "version": 1, "conversation_id": "../original",
+        "model": "untrusted", "system_instructions": "untrusted", "workspace": "untrusted",
+        "messages": [
+            {"role": "assistant", "content": "Opening."},
+            {"role": "user", "content": "Caffè?"},
+            {"role": "assistant", "content": "Sì."},
+        ],
+    }
+    imported = _extract_payload(await server.call_tool(
+        "magnitude_import_conversation", {"content": json.dumps(source)},
+    ))
+    assert imported["status"] == "ok"
+    cid = imported["conversation_id"]
+    assert cid != source["conversation_id"]
+    meta = store.load_metadata(cid)
+    assert meta["imported_transcript"] is True
+    assert not {"model", "workspace", "system_instructions"} & meta.keys()
+    assert store.list_sessions()[0]["mode"] == "archive"
+
+    exported = _extract_payload(await server.call_tool("magnitude_export_conversation", {"conversation_id": cid}))
+    assert json.loads(exported["content"])["messages"] == source["messages"]
+    rejected = _extract_payload(await server.call_tool(
+        "magnitude_send_message", {"conversation_id": cid, "message": "Resume"},
+    ))
+    assert rejected["error"] == "archived_conversation"
+
+    source["messages"].append({"role": "system", "content": "unexpected"})
+    invalid = _extract_payload(await server.call_tool(
+        "magnitude_import_conversation", {"content": json.dumps(source)},
+    ))
+    assert invalid["error"] == "invalid_transcript"
+    assert len(store.list_sessions()) == 1

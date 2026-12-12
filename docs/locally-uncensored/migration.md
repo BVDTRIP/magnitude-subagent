@@ -218,3 +218,13 @@ resource through ui/download-file. Other hosts open a read-only transcript
 preview for manual copying. Download cancellation or denial is surfaced in
 the chat. UI typecheck, unit suite, build and Astryx doctor passed. Interactive
 download and preview verification in a host remain open.
+
+### Import a portable transcript
+
+`magnitude_import_conversation` accepts a Magnitude v1 JSON export. Imported
+messages receive a new local conversation ID and appear in the session list
+in archive mode. They can be viewed and exported. The server rejects attempts
+to resume them as SDK trajectories, and ignores any runtime configuration
+or identifiers supplied in the import. The integration test covers
+import, re-export, invalid roles and rejection of resume. Other export
+formats, upstream bundles, bulk import and the import UI remain open.

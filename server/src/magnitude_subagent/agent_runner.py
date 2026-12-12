@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from google.antigravity import Agent, LocalOpenAIAgentConfig, types
 from google.antigravity.hooks import policy, post_tool_call
@@ -187,6 +188,26 @@ class SessionStore:
                     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
             except (OSError, ValueError):
                 pass
+
+    def import_transcript(self, turns: list[dict[str, str]]) -> str:
+        """Store an inert transcript under a fresh local conversation identifier."""
+        conversation_id = str(uuid4())
+        transcript = self._transcript_path(conversation_id)
+        metadata = self._meta_path(conversation_id)
+        try:
+            transcript.write_text(json.dumps(turns, ensure_ascii=False), encoding="utf-8")
+            self.save_metadata(conversation_id, {
+                "mode": "archive",
+                "imported_transcript": True,
+                "turn_count": len(turns),
+                "last_prompt": turns[-1].get("prompt", "")[:140],
+                "last_reply": turns[-1].get("text", "")[:140],
+            })
+        except OSError:
+            metadata.unlink(missing_ok=True)
+            transcript.unlink(missing_ok=True)
+            raise
+        return conversation_id
 
     def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
         """List saved Magnitude subagent sessions ordered by most recent update."""

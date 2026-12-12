@@ -33,7 +33,7 @@ from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.personas import PersonaStore
 from magnitude_subagent.project_memory import ProjectMemory
-from magnitude_subagent.session_export import export_transcript
+from magnitude_subagent.session_export import export_transcript, parse_transcript
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
@@ -217,6 +217,18 @@ def create_server(
             "sessions": store.list_sessions(),
             **_personas_payload(),
         }
+
+    @server.tool()
+    async def magnitude_import_conversation(content: str) -> dict[str, Any]:
+        """Import a portable Magnitude JSON transcript for viewing as an archived conversation."""
+        try:
+            turns = parse_transcript(content)
+            conversation_id = store.import_transcript(turns)
+        except ValueError as exc:
+            return _error_payload("invalid_transcript", str(exc))
+        except OSError:
+            return _error_payload("session_store_unavailable", "The transcript could not be saved.")
+        return {"status": "ok", "conversation_id": conversation_id, "turn_count": len(turns)}
 
     @server.tool()
     async def magnitude_export_conversation(
@@ -692,6 +704,9 @@ def create_server(
                 return _error_payload("unknown_conversation", str(exc))
             except OSError as exc:
                 return _error_payload("corrupt_session", str(exc))
+
+            if isinstance(meta, dict) and meta.get("imported_transcript") is True:
+                return _error_payload("archived_conversation", "Imported transcripts are read-only.")
 
             if not isinstance(meta, dict) or not meta.get("model"):
                 return _error_payload(
