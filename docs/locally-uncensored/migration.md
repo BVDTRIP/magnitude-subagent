@@ -179,3 +179,10 @@ confirmed delete operations to the existing workspace-scoped endpoints.
 The editor operates independently of model runs. UI typecheck, unit suite
 and build passed. Interactive verification in the actual MCP host remains
 open, as does a chat control for attaching a search to a model turn.
+
+For an existing conversation with a workspace, the chat composer accepts an
+optional search for the next message. Its query is cleared on submit or when
+switching sessions. If the required model is unloaded, the model-mismatch
+retry reuses that submission's query. Workspace selection and scope are still
+enforced by the server. New chats created from the current composer have no
+workspace field and cannot attach memory through that composer.

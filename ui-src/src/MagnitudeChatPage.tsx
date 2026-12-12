@@ -19,6 +19,7 @@ import {
   ChatLayout,
 } from '@astryxdesign/core/Chat';
 import { Banner } from '@astryxdesign/core/Banner';
+import { TextInput } from '@astryxdesign/core/TextInput';
 import { Button } from '@astryxdesign/core/Button';
 import { useToast } from '@astryxdesign/core/Toast';
 
@@ -98,6 +99,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
+  const [memoryDraft, setMemoryDraft] = useState<{ conversationId: string; query: string } | null>(null);
   const [activePanel, setActivePanel] = useState<ChatPanel>('chat');
   const [personaError, setPersonaError] = useState<string | null>(null);
   const [personas, setPersonas] = useState<ChatPersona[]>([]);
@@ -122,6 +124,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const cancelRequestRef = useRef<object | null>(null);
 
   const updateSelection = useCallback((conversationId: string | null) => {
+    setMemoryDraft(current => current?.conversationId === conversationId ? current : null);
     if (selectedIdRef.current !== conversationId) {
       selectedIdRef.current = conversationId;
       setSelectedConversationId(conversationId);
@@ -290,7 +293,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   }, [refreshSessions]);
 
   const applyPayload = useCallback(
-    async (data: Record<string, any>, mayApplyViewSelection = true) => {
+    async (data: Record<string, any>, mayApplyViewSelection = true, projectMemoryQuery?: string) => {
       setErrorText(null);
       const outcome = classifyToolPayloadOutcome(data);
 
@@ -404,6 +407,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
             conversationId: selectedIdRef.current,
             message: failedPrompt,
             expectedModel: String(data.expected_model),
+            projectMemoryQuery,
           });
         } else {
           setMismatchRetry(null);
@@ -629,12 +633,17 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   }, [selectionGate, updateSelection]);
 
   const handleSendMessage = useCallback(
-    async (value: string, opts?: { autoLoad?: boolean; conversationId?: string | null }) => {
+    async (value: string, opts?: { autoLoad?: boolean; conversationId?: string | null; projectMemoryQuery?: string }) => {
       const app = appRef.current;
       const message = value.trim();
       if (!app || !message || sendingRef.current || activeTaskRef.current || switchingModel) return;
 
       const targetConvId = opts?.conversationId !== undefined ? opts.conversationId : selectedIdRef.current;
+      const projectMemoryQuery = targetConvId
+        ? (opts?.autoLoad ? opts.projectMemoryQuery :
+          memoryDraft?.conversationId === targetConvId ? memoryDraft.query.trim() : undefined)
+        : undefined;
+      setMemoryDraft(null);
       const runIsCurrent = beginRun();
       setDraft('');
       updateSending(true);
@@ -650,6 +659,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                 conversation_id: targetConvId,
                 message,
                 auto_load: Boolean(opts?.autoLoad),
+                ...(projectMemoryQuery ? { project_memory_query: projectMemoryQuery } : {}),
                 wait_seconds: 30,
               },
             })
@@ -678,7 +688,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                 : 'Unexpected response from Magnitude subagent.'),
           );
         } else if (data) {
-          await applyPayload(data);
+          await applyPayload(data, true, projectMemoryQuery);
         }
       } catch (err) {
         if (!runIsCurrent()) return;
@@ -688,7 +698,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [applyPayload, beginRun, finishRun, newChatDelegation, newChatPersonaId, switchingModel, updatePendingPrompt, updateSending],
+    [applyPayload, beginRun, finishRun, memoryDraft, newChatDelegation, newChatPersonaId, switchingModel, updatePendingPrompt, updateSending],
   );
 
   const handleRetryMismatch = useCallback(async () => {
@@ -699,6 +709,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
       await handleSendMessage(retryTarget.message, {
         autoLoad: true,
         conversationId: retryTarget.conversationId,
+        projectMemoryQuery: retryTarget.projectMemoryQuery,
       });
     } finally {
       setRetryingMismatch(false);
@@ -841,22 +852,32 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                     density="compact"
                     scrollRef={chatScrollRef}
                     composer={
-                      <ChatComposer
-                        density="compact"
-                        value={draft}
-                        onChange={setDraft}
-                        onSubmit={(val) => void handleSendMessage(val)}
-                        onStop={() => void handleCancelTask()}
-                        isStopShown={Boolean(runningTaskId)}
-                        isDisabled={(sending && !runningTaskId) || switchingModel}
-                        status={composerStatus}
-                        statusPosition="top"
-                        placeholder={
-                          selectedConversationId
-                            ? 'Send a follow-up to the Magnitude subagent...'
-                            : 'Start a new local Magnitude chat...'
-                        }
-                      />
+                      <VStack gap={1}>
+                        {selectedConversationId && metaWorkspace && (
+                          <VStack padding={2}>
+                            <TextInput label="Search project memory for the next message" size="sm"
+                              value={memoryDraft?.conversationId === selectedConversationId ? memoryDraft.query : ''}
+                              isDisabled={isBusy}
+                              onChange={query => setMemoryDraft({ conversationId: selectedConversationId, query })} />
+                          </VStack>
+                        )}
+                        <ChatComposer
+                          density="compact"
+                          value={draft}
+                          onChange={setDraft}
+                          onSubmit={(val) => void handleSendMessage(val)}
+                          onStop={() => void handleCancelTask()}
+                          isStopShown={Boolean(runningTaskId)}
+                          isDisabled={(sending && !runningTaskId) || switchingModel}
+                          status={composerStatus}
+                          statusPosition="top"
+                          placeholder={
+                            selectedConversationId
+                              ? 'Send a follow-up to the Magnitude subagent...'
+                              : 'Start a new local Magnitude chat...'
+                          }
+                        />
+                      </VStack>
                     }
                   >
                     <ChatTranscript

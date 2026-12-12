@@ -55,6 +55,7 @@ export interface MismatchRetryState {
   conversationId: string;
   message: string;
   expectedModel: string;
+  projectMemoryQuery?: string;
 }
 
 export interface ComposerStatus {
