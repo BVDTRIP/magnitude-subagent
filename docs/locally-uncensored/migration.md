@@ -228,3 +228,10 @@ to resume them as SDK trajectories, and ignores any runtime configuration
 or identifiers supplied in the import. The integration test covers
 import, re-export, invalid roles and rejection of resume. Other export
 formats, upstream bundles, bulk import and the import UI remain open.
+
+The chat header's **Import** control accepts one local Magnitude JSON file
+and opens the resulting archived conversation. The archive view renders
+only the message roles present in the file and disables the live composer.
+The import dialog reports server validation errors without dropping the
+selected file. UI typecheck, unit suite, build and Astryx doctor passed.
+Actual host file-picker interaction remains unverified.

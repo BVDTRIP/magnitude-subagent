@@ -132,13 +132,13 @@ export function ChatTranscript({
 
         return (
           <Fragment key={turnKey}>
-            <ChatMessage sender="user" name="Prompt" density="compact">
+            {typeof turn.prompt === 'string' && <ChatMessage sender="user" name="Prompt" density="compact">
               <ChatMessageBubble>
                 <Markdown density="compact">{turn.prompt || ''}</Markdown>
               </ChatMessageBubble>
-            </ChatMessage>
+            </ChatMessage>}
 
-            <ChatMessage sender="assistant" name="Magnitude" density="compact">
+            {(typeof turn.text === 'string' || tools.length > 0 || childResults.length > 0) && <ChatMessage sender="assistant" name="Magnitude" density="compact">
               {tools.length > 0 && (
                 <ChatToolCalls calls={toAstryxToolCalls(tools, 'complete')} />
               )}
@@ -203,7 +203,7 @@ export function ChatTranscript({
                   </List>
                 </Collapsible>
               )}
-            </ChatMessage>
+            </ChatMessage>}
           </Fragment>
         );
       })}

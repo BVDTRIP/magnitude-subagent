@@ -20,6 +20,7 @@ import {
 } from '@astryxdesign/core/Chat';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Dialog } from '@astryxdesign/core/Dialog';
+import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Button } from '@astryxdesign/core/Button';
@@ -28,6 +29,7 @@ import { useToast } from '@astryxdesign/core/Toast';
 import { createResponseGate } from './responseGate';
 import { themes, defaultThemeSlug } from './astryx-themes';
 import type { ChatPersona } from './components/PersonaEditor';
+import { TranscriptImportDialog } from './components/TranscriptImportDialog';
 import { ChatHeader } from './components/ChatHeader';
 import { ProjectMemoryPanel, type MemoryTool } from './components/ProjectMemoryPanel';
 import { IntegrationsPanel } from './components/IntegrationsPanel';
@@ -101,6 +103,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
+  const [importOpen, setImportOpen] = useState(false);
   const [exportingSession, setExportingSession] = useState(false);
   const [exportPreview, setExportPreview] = useState<{ filename: string; content: string } | null>(null);
   const [newChatWorkspace, setNewChatWorkspace] = useState('');
@@ -628,6 +631,19 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     }
   }, [refreshSessions, runningTaskId, selectedConversationId, selectionGate, showToast, updateSelection]);
 
+  const handleImportSession = useCallback(async (content: string) => {
+    const app = appRef.current;
+    if (!app) throw new Error('The chat is disconnected.');
+    const result = extractResultPayload(await app.callServerTool({
+      name: 'magnitude_import_conversation', arguments: { content },
+    }));
+    if (result?.status !== 'ok' || typeof result.conversation_id !== 'string') {
+      throw new Error(result?.detail || 'The server did not confirm the import.');
+    }
+    await handleSelectSession(result.conversation_id);
+    await refreshSessions(true, false);
+  }, [handleSelectSession, refreshSessions]);
+
   const handleExportSession = useCallback(async (format: 'json' | 'markdown') => {
     const app = appRef.current;
     const conversationId = selectedIdRef.current;
@@ -794,6 +810,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   }, [applyPayload, runGate]);
 
   const metaMode = selectedMeta?.mode ? String(selectedMeta.mode) : '';
+  const isArchive = metaMode === 'archive'
+    || sessions.some(session => session.conversation_id === selectedConversationId && session.mode === 'archive');
   const metaWorkspace = selectedMeta?.workspace ? String(selectedMeta.workspace) : '';
 
   const isBusy = Boolean(runningTaskId) || sending || switchingModel;
@@ -831,6 +849,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               onSelectSession={handleSelectSession}
               onNewChat={handleNewChat}
               onDeleteSession={handleDeleteSession}
+              onImportSession={() => setImportOpen(true)}
               onExportSession={handleExportSession}
               exportingSession={exportingSession}
               onRefreshSessions={() => refreshSessions(true)}
@@ -898,7 +917,9 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                   <ChatLayout
                     density="compact"
                     scrollRef={chatScrollRef}
-                    composer={
+                    composer={isArchive ? (
+                      <VStack padding={2}><Text size="sm" color="secondary">Archived conversation · read-only</Text></VStack>
+                    ) : (
                       <VStack gap={1}>
                         {!selectedConversationId && (
                           <VStack padding={2}>
@@ -934,7 +955,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                           }
                         />
                       </VStack>
-                    }
+                    )}
                   >
                     <ChatTranscript
                       selectedConversationId={selectedConversationId}
@@ -950,6 +971,9 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
             </LayoutContent>
           }
       />
+      {importOpen && (
+        <TranscriptImportDialog onImport={handleImportSession} onClose={() => setImportOpen(false)} />
+      )}
       {exportPreview && (
         <Dialog isOpen onOpenChange={open => { if (!open) setExportPreview(null); }}>
           <VStack gap={2}>
