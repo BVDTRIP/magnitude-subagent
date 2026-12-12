@@ -35,6 +35,7 @@ TOOL_META = {
     "magnitude_deepagents_plan": {},
     "magnitude_microsandbox_probe": {},
     "magnitude_mcp_agent_review": {},
+    "magnitude_list_personas": {},
     "magnitude_load_model": {},
     "magnitude_invoke_subagent": {"ui": {"resourceUri": APP_URI}},
     "magnitude_send_message": {"ui": {"resourceUri": APP_URI}},

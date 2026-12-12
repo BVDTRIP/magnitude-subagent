@@ -32,6 +32,17 @@ from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStruc
 from magnitude_subagent.task_manager import TaskManager
 
 
+PERSONAS = {
+    "explainer": (
+        "Explainer",
+        "Explain concepts using concrete examples. Define domain terms when they first matter.",
+    ),
+    "reviewer": (
+        "Reviewer",
+        "Prioritize verifiable findings, explain their impact, and identify missing evidence.",
+    ),
+}
+
 APP_URI = "ui://magnitude-subagent/chat.html"
 INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
 PANE_UI_META: dict[str, Any] = {
@@ -260,6 +271,17 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
+    @server.tool()
+    async def magnitude_list_personas() -> dict[str, Any]:
+        """List built-in instruction profiles for new subagent sessions."""
+        return {
+            "status": "ok",
+            "personas": [
+                {"id": key, "name": name, "instructions": instructions}
+                for key, (name, instructions) in PERSONAS.items()
+            ],
+        }
+
     @server.tool(meta=INLINE_UI_META)
     async def magnitude_invoke_subagent(
         prompt: str,
@@ -283,8 +305,18 @@ def create_server(
         output_mode: OutputMode = "text",
         constrain_summary: bool = False,
         subagent_roles: list[str] | None = None,
+        persona_id: str | None = None,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
+        if persona_id is not None:
+            persona = PERSONAS.get(persona_id)
+            if persona is None:
+                return _error_payload("unknown_persona", "Select an ID from magnitude_list_personas.")
+            instructions = persona[1]
+            if system_instructions:
+                instructions = f"{instructions}\n\n{system_instructions}"
+            system_instructions = instructions
+
         json_summary = output_mode == "json_summary"
         if constrain_summary and not json_summary:
             return _error_payload("invalid_request", "constrain_summary requires json_summary.")

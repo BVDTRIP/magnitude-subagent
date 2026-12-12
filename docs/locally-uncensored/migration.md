@@ -82,3 +82,21 @@ These source anchors were returned by an independent read-only review and are le
 - Full upstream JS suite on the pinned checkout: 28,828 passed, 38 failed and 210 skipped across 2,526 files. Failures include MCP sandbox assertions and timeouts in source-scanning tests. Test failures remain untriaged. The focused 116-test result is independent of the full baseline.
 - Git tag v3.1.6 resolves to `5897b44c7e04398f7fc65f9fabac4f63845b3176`, an ancestor of the pinned source checkout. The tracked diff includes 315 files. Shipped binary evidence and source-tree evidence therefore apply to different revisions.
 - REA verified the structure of the published NSIS ZIP after its SHA-256 matched the release manifest. Evidence `ev_349c4a59d7a37018e924b5bb3d7893c385313d032b0d16e55d1679f2d1352890` inventories the ZIP and its enclosed installer as distinct nodes. No installer was executed.
+
+## Built-in personas in Magnitude
+
+`magnitude_list_personas` lists the available profiles. Pass one of its IDs as
+`persona_id` to `magnitude_invoke_subagent` for a new conversation. For example,
+use `{"prompt":"Explain rainfall.","mode":"chat","persona_id":"explainer"}`.
+Caller-supplied system instructions are appended when present. The existing
+session metadata stores the effective instructions used for follow-up turns.
+Each run still uses its explicitly requested mode, permissions and model.
+
+PR-01 is IMPLEMENTED for built-in MCP selection. The profiles are original
+Magnitude text. The upstream behavior reference is
+`src/lib/chat-persona.ts` at the pinned source revision. Upstream resolves
+a current editable persona by ID with a stored-prompt fallback when deleted.
+Magnitude currently snapshots the effective instructions when starting a session.
+Editable profiles, model association, GUI selection and live equivalence are
+open. For code rollback, revert the built-in persona commit. Existing session
+metadata does not require conversion.

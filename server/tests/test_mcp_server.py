@@ -53,6 +53,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_mcp_agent_review",
         "magnitude_validate_json_summary",
         "magnitude_load_model",
+        "magnitude_list_personas",
         "magnitude_invoke_subagent",
         "magnitude_send_message",
         "magnitude_task_status",
@@ -908,3 +909,29 @@ async def test_constrained_summary_sends_schema_and_rejects_nonconforming_output
     if expected == "completed":
         assert result["structured_output"] == {"summary": "fixture"}
         assert result["json_repaired"] is False
+
+@pytest.mark.asyncio
+async def test_persona_applies_to_run_without_granting_tools(tmp_path):
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    runner = AsyncMock(return_value=AgentRunResult(conversation_id="c1", model="m1", text="ok"))
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path), runner=runner)
+
+    listing = _extract_payload(await server.call_tool("magnitude_list_personas", {}))
+    persona = next(p for p in listing["personas"] if p["id"] == "explainer")
+    result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "prompt": "Explain rainfall.", "mode": "chat", "persona_id": "explainer",
+        "system_instructions": "Use metric units.",
+    }))
+    assert result["status"] == "completed"
+    req = runner.await_args.args[0]
+    assert req.system_instructions == persona["instructions"] + "\n\nUse metric units."
+    assert req.mode == "chat"
+    assert not req.allow_shell and not req.allow_web and not req.enable_subagents
+
+    unknown = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "prompt": "Explain rainfall.", "mode": "chat", "persona_id": "missing",
+    }))
+    assert unknown["error"] == "unknown_persona"
+    assert client.resolve_model.await_count == 1
+    assert runner.await_count == 1
