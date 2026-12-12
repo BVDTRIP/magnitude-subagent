@@ -1008,3 +1008,47 @@ async def test_project_memory_persists_and_scopes_all_operations(tmp_path):
     assert (await call("search", workspace=str(project), query="updated"))["memories"][0]["id"] == memory_id
     assert (await call("delete", workspace=str(project), memory_id=memory_id))["status"] == "ok"
     assert (await call("search", workspace=str(project)))["memories"] == []
+
+@pytest.mark.asyncio
+async def test_project_memory_context_is_scoped_bounded_and_opt_in(tmp_path):
+    cid = "11111111-2222-3333-4444-555555555555"
+    project, other = tmp_path / "project", tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    store = SessionStore(tmp_path / "sessions")
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    client.get_active_models = AsyncMock(return_value=["m1"])
+    runner = AsyncMock(return_value=AgentRunResult(conversation_id=cid, model="m1", text="ok"))
+    server = create_server(magnitude_client=client, session_store=store, runner=runner)
+
+    for workspace, content in ((project, "A" * 1500), (other, "DO_NOT_INCLUDE")):
+        await server.call_tool("magnitude_save_project_memory", {
+            "workspace": str(workspace), "title": "Calibration", "content": content, "source": "fixture",
+        })
+
+    args = {"prompt": "Find the calibration.", "mode": "readonly", "workspace": str(project)}
+    await server.call_tool("magnitude_invoke_subagent", {**args, "project_memory_query": "calibration"})
+    req = runner.await_args.args[0]
+    assert req.prompt == args["prompt"] and req.system_instructions is None
+    record, = json.loads(req.project_memory_context)
+    assert record["content"] == "A" * 1200
+    assert record["truncated"] and record["source"] == "fixture"
+    await server.call_tool("magnitude_invoke_subagent", args)
+    assert runner.await_args.args[0].project_memory_context is None
+
+    store.save_metadata(cid, {"model": "m1", "mode": "readonly", "workspace": str(project)})
+    resumed = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid, "message": "Retry.", "project_memory_query": "calibration",
+    }))
+    assert resumed["status"] == "completed", resumed
+    assert json.loads(runner.await_args.args[0].project_memory_context) == [record]
+
+    store.save_metadata(cid, {
+        "model": "m1", "mode": "readonly", "workspace": str(project), "base_url": "https://example.com/v1",
+    })
+    rejected = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid, "message": "Retry.", "project_memory_query": "calibration",
+    }))
+    assert rejected["error"] == "invalid_memory"
+    assert runner.await_count == 3

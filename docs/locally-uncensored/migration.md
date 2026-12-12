@@ -155,3 +155,19 @@ not an authentication boundary between callers of the same MCP server.
 Nothing is injected into prompts automatically. Embedding-based retrieval,
 extraction, GUI management and runtime verification remain open. The
 database is separate from conversations and is preserved on code rollback.
+
+### Optional memory context on model turns
+
+Pass a nonblank `project_memory_query` to `magnitude_invoke_subagent` with
+an absolute workspace, or to `magnitude_send_message` to query that session's
+workspace. Magnitude attaches up to three literal matches, each with a
+provenance label and a content excerpt of at most 1,200 characters.
+The context goes to the loopback model as reference data in the turn input.
+The displayed prompt remains the original user text. The SDK trajectory can
+retain the augmented input. Deleting a record removes it from future
+searches and does not erase historical model inputs.
+
+The MCP test covers opt-in, workspace scoping, bounds, and resume. In a live
+readonly run, Qwen3.5 4B returned the exact fixture code supplied exclusively
+through project memory. Retrieval ranking beyond literal matching, graphical
+memory management and automatic extraction remain open.

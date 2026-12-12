@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -11,6 +12,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
@@ -284,6 +286,22 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
+    def _memory_context(query: str, workspace: str | None, endpoint: str) -> str | None:
+        if not workspace or not query.strip():
+            raise ValueError("Project memory requires a workspace and a nonblank search query.")
+        if urlparse(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("Project memory context requires a loopback model endpoint.")
+        records = memory.search(workspace, query, limit=3)
+        if not records:
+            return None
+        return json.dumps([
+            {
+                "id": row["id"], "title": row["title"], "source": row["source"],
+                "content": row["content"][:1200], "truncated": len(row["content"]) > 1200,
+            }
+            for row in records
+        ], ensure_ascii=False)
+
     @server.tool()
     async def magnitude_save_project_memory(
         workspace: str, title: str, content: str, source: str, memory_id: str | None = None,
@@ -387,6 +405,7 @@ def create_server(
         constrain_summary: bool = False,
         subagent_roles: list[str] | None = None,
         persona_id: str | None = None,
+        project_memory_query: str | None = None,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
         if persona_id is not None:
@@ -408,6 +427,16 @@ def create_server(
             system_instructions = instructions
 
         json_summary = output_mode == "json_summary"
+        memory_context = None
+        if project_memory_query is not None:
+            if json_summary:
+                return _error_payload("invalid_request", "Project memory is unavailable in json_summary mode.")
+            try:
+                memory_context = _memory_context(project_memory_query, workspace, client.base_url)
+            except ValueError as exc:
+                return _error_payload("invalid_memory", str(exc))
+            except sqlite3.Error:
+                return _error_payload("memory_unavailable", "The project memory database is unavailable.")
         if constrain_summary and not json_summary:
             return _error_payload("invalid_request", "constrain_summary requires json_summary.")
         if json_summary and (
@@ -441,6 +470,7 @@ def create_server(
 
             req = AgentRunRequest(
                 prompt=prompt,
+                project_memory_context=memory_context,
                 model=resolved_model,
                 base_url=client.base_url,
                 workspace=workspace,
@@ -623,6 +653,7 @@ def create_server(
         message: str,
         auto_load: bool = False,
         wait_seconds: int = 30,
+        project_memory_query: str | None = None,
     ) -> dict[str, Any]:
         """Continue an existing Magnitude subagent conversation by conversation_id."""
         token, conflict = await tm.try_reserve(
@@ -645,6 +676,16 @@ def create_server(
                     "corrupt_session",
                     f"Session metadata for '{conversation_id}' is missing required 'model' field.",
                 )
+
+            endpoint = str(meta.get("base_url") or client.base_url)
+            memory_context = None
+            if project_memory_query is not None:
+                try:
+                    memory_context = _memory_context(project_memory_query, meta.get("workspace"), endpoint)
+                except ValueError as exc:
+                    return _error_payload("invalid_memory", str(exc))
+                except sqlite3.Error:
+                    return _error_payload("memory_unavailable", "The project memory database is unavailable.")
 
             expected_model = str(meta["model"])
             try:
@@ -685,8 +726,9 @@ def create_server(
 
             req = AgentRunRequest(
                 prompt=message,
+                project_memory_context=memory_context,
                 model=expected_model,
-                base_url=str(meta.get("base_url") or client.base_url),
+                base_url=endpoint,
                 workspace=meta.get("workspace"),
                 mode=mode_val,
                 profile=profile_val,
