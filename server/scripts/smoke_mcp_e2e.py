@@ -37,6 +37,7 @@ TOOL_META = {
     "magnitude_mcp_agent_review": {},
     "magnitude_list_personas": {},
     "magnitude_export_conversation": {},
+    "magnitude_export_conversations": {},
     "magnitude_import_conversation": {},
     "magnitude_save_project_memory": {},
     "magnitude_search_project_memory": {},

@@ -244,3 +244,14 @@ It retains titles in archive metadata and imports user/assistant text in
 order. It ignores tool/system records and media, and does not read app store
 backups. Every imported archive uses a fresh Magnitude ID. The chat opens
 the first conversation and lists the others as archive sessions.
+
+### Magnitude bundle export
+
+`magnitude_export_conversations` creates a versioned JSON bundle for up to
+100 explicitly selected conversation IDs. It retains order, archive titles
+and text messages. If a conversation fails validation or the result exceeds
+the import size limit, it returns an error without a partial bundle.
+`magnitude_import_conversation` and the existing import dialog accept the
+same format. The MCP test exports two sessions, imports the result under fresh
+IDs and verifies titles, order and text. Bulk export controls in the chat and
+interactive export/import host verification remain open.

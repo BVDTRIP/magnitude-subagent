@@ -2,13 +2,17 @@ import json
 from typing import Any
 
 
-def export_transcript(conversation_id: str, turns: list[dict[str, Any]], format: str) -> dict[str, str]:
-    messages = [
+def _messages(turns: list[dict[str, Any]]) -> list[dict[str, str]]:
+    return [
         {"role": role, "content": turn[key]}
         for turn in turns if isinstance(turn, dict)
         for role, key in (("user", "prompt"), ("assistant", "text"))
         if isinstance(turn.get(key), str)
     ]
+
+
+def export_transcript(conversation_id: str, turns: list[dict[str, Any]], format: str) -> dict[str, str]:
+    messages = _messages(turns)
     if format == "json":
         return {
             "filename": "magnitude-conversation.json",
@@ -31,8 +35,28 @@ def export_transcript(conversation_id: str, turns: list[dict[str, Any]], format:
         "content": "\n\n".join(parts) + "\n",
     }
 
+MAX_IMPORT_CHARS = 2_000_000
+
+
+def export_bundle(
+    conversations: list[tuple[str, str | None, list[dict[str, Any]]]],
+) -> dict[str, str]:
+    items = []
+    for conversation_id, title, turns in conversations:
+        messages = _messages(turns)
+        if not 1 <= len(messages) <= 4000:
+            raise ValueError(f"Conversation {conversation_id} must have 1–4,000 text messages.")
+        items.append({"id": conversation_id, "title": title or "", "messages": messages})
+    content = json.dumps({
+        "format": "magnitude-transcript-bundle", "version": 1, "conversations": items,
+    }, ensure_ascii=False, indent=2) + "\n"
+    if len(content) > MAX_IMPORT_CHARS:
+        raise ValueError("Bundle exceeds the import limit. Export fewer conversations at once.")
+    return {"filename": "magnitude-conversations.json", "mime_type": "application/json", "content": content}
+
+
 def parse_transcripts(content: str) -> list[tuple[str | None, list[dict[str, str]]]]:
-    if len(content) > 2_000_000:
+    if len(content) > MAX_IMPORT_CHARS:
         raise ValueError("Transcript exceeds the 2,000,000-character import limit.")
     try:
         bundle = json.loads(content)
@@ -44,7 +68,12 @@ def parse_transcripts(content: str) -> list[tuple[str | None, list[dict[str, str
             raise ValueError("Expected a Magnitude transcript v1 export.")
         return [(None, _parse_messages(bundle.get("messages"), upstream=False))]
 
-    if isinstance(bundle, dict) and bundle.get("kind") == "chat-export":
+    native_bundle = isinstance(bundle, dict) and bundle.get("format") == "magnitude-transcript-bundle"
+    if native_bundle:
+        if type(bundle.get("version")) is not int or bundle["version"] != 1:
+            raise ValueError("Expected a Magnitude transcript bundle v1.")
+        conversations = bundle.get("conversations")
+    elif isinstance(bundle, dict) and bundle.get("kind") == "chat-export":
         if (
             bundle.get("app") not in ("locally-uncensored", "lu")
             or type(bundle.get("version")) is not int
@@ -66,7 +95,7 @@ def parse_transcripts(content: str) -> list[tuple[str | None, list[dict[str, str
         ):
             raise ValueError("Expected a Magnitude or Locally Uncensored JSON conversation export.")
         title = _validate_text(conversation["title"])[:200]
-        parsed.append((title, _parse_messages(conversation.get("messages"), upstream=True)))
+        parsed.append((title, _parse_messages(conversation.get("messages"), upstream=not native_bundle)))
     return parsed
 
 

@@ -33,7 +33,7 @@ from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.personas import PersonaStore
 from magnitude_subagent.project_memory import ProjectMemory
-from magnitude_subagent.session_export import export_transcript, parse_transcripts
+from magnitude_subagent.session_export import export_bundle, export_transcript, parse_transcripts
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
@@ -240,24 +240,49 @@ def create_server(
             "turn_count": sum(len(turns) for _, turns in transcripts),
         }
 
+    def _read_export(conversation_id: str) -> tuple[str | None, list[dict[str, Any]]]:
+        if tm.conversation_busy(conversation_id) is not None:
+            raise MagnitudeError("conversation_busy", "Wait for the current turn to finish before exporting.")
+        try:
+            meta = store.load_metadata(conversation_id)
+        except (json.JSONDecodeError, OSError) as exc:
+            raise MagnitudeError("corrupt_session", "The saved conversation metadata could not be read.") from exc
+        except ValueError as exc:
+            raise MagnitudeError("unknown_conversation", "No saved conversation has that identifier.") from exc
+        try:
+            turns = store.load_transcript(conversation_id, strict=True)
+        except (ValueError, OSError) as exc:
+            raise MagnitudeError("corrupt_session", "The saved transcript could not be read.") from exc
+        title = meta.get("title") if isinstance(meta, dict) else None
+        return title if isinstance(title, str) else None, turns
+
     @server.tool()
     async def magnitude_export_conversation(
         conversation_id: str, format: Literal["json", "markdown"] = "json",
     ) -> dict[str, Any]:
         """Export the saved user and assistant messages as portable transcript text."""
-        if tm.conversation_busy(conversation_id) is not None:
-            return _error_payload("conversation_busy", "Wait for the current turn to finish before exporting.")
         try:
-            store.load_metadata(conversation_id)
-        except (json.JSONDecodeError, OSError):
-            return _error_payload("corrupt_session", "The saved conversation metadata could not be read.")
-        except ValueError:
-            return _error_payload("unknown_conversation", "No saved conversation has that identifier.")
-        try:
-            turns = store.load_transcript(conversation_id, strict=True)
-        except (ValueError, OSError):
-            return _error_payload("corrupt_session", "The saved transcript could not be read.")
+            _, turns = _read_export(conversation_id)
+        except MagnitudeError as exc:
+            return _error_payload(exc.code, exc.detail)
         return {"status": "ok", **export_transcript(conversation_id, turns, format)}
+
+    @server.tool()
+    async def magnitude_export_conversations(conversation_ids: list[str]) -> dict[str, Any]:
+        """Export 1–100 explicitly selected saved conversations as an importable JSON bundle."""
+        if not 1 <= len(conversation_ids) <= 100 or len(set(conversation_ids)) != len(conversation_ids):
+            return _error_payload("invalid_export", "Provide 1–100 distinct conversation IDs.")
+        exports = []
+        for conversation_id in conversation_ids:
+            try:
+                title, turns = _read_export(conversation_id)
+            except MagnitudeError as exc:
+                return _error_payload(exc.code, exc.detail, conversation_id=conversation_id)
+            exports.append((conversation_id, title, turns))
+        try:
+            return {"status": "ok", **export_bundle(exports)}
+        except ValueError as exc:
+            return _error_payload("invalid_export", str(exc))
 
     @server.tool(meta=APP_ONLY_META)
     async def magnitude_ui_get_session(conversation_id: str) -> dict[str, Any]:

@@ -55,6 +55,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_load_model",
         "magnitude_list_personas",
         "magnitude_export_conversation",
+        "magnitude_export_conversations",
         "magnitude_import_conversation",
         "magnitude_save_project_memory",
         "magnitude_search_project_memory",
@@ -1177,3 +1178,32 @@ async def test_import_locally_uncensored_bundle_validates_entire_batch(tmp_path)
     assert store.load_transcript(first) == [{"prompt": "Primo.", "text": "Uno."}]
     assert store.load_transcript(second) == [{"text": "Due."}]
     assert (await upload(bundle["conversations"][0]))["status"] == "ok"
+
+@pytest.mark.asyncio
+async def test_bulk_export_round_trips_selected_conversation_order(tmp_path):
+    store = SessionStore(tmp_path)
+    for cid, title, prompt in (("one", "First", "Primo?"), ("two", "Second", "Secondo?")):
+        store.save_metadata(cid, {"title": title, "system_instructions": "private instructions"})
+        store.append_turn(cid, {"prompt": prompt, "text": "Sì."})
+    server = create_server(session_store=store)
+
+    async def export(ids):
+        return _extract_payload(await server.call_tool(
+            "magnitude_export_conversations", {"conversation_ids": ids},
+        ))
+
+    assert (await export(["one", "one"]))["error"] == "invalid_export"
+    missing = await export(["two", "missing"])
+    assert missing["error"] == "unknown_conversation" and "content" not in missing
+
+    bundle = await export(["two", "one"])
+    assert bundle["status"] == "ok" and bundle["filename"] == "magnitude-conversations.json"
+    assert "private instructions" not in bundle["content"]
+    imported = _extract_payload(await server.call_tool(
+        "magnitude_import_conversation", {"content": bundle["content"]},
+    ))
+    assert imported["status"] == "ok"
+    ids = imported["conversation_ids"]
+    assert ids != ["two", "one"]
+    assert [store.load_metadata(cid)["title"] for cid in ids] == ["Second", "First"]
+    assert [store.load_transcript(cid)[0]["prompt"] for cid in ids] == ["Secondo?", "Primo?"]
