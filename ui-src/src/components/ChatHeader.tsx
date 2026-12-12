@@ -33,6 +33,9 @@ export interface ChatHeaderProps {
   newChatDelegation: ChatDelegation;
   onChangeNewChatDelegation: (choice: ChatDelegation) => void;
   sessionDelegation: string;
+  personas: { id: string; name: string }[];
+  newChatPersonaId: string | null;
+  onChangeNewChatPersona: (id: string | null) => void;
   onSelectModel: (modelId: string) => void | Promise<void>;
   onSelectSession: (conversationId: string) => void | Promise<void>;
   onNewChat: () => void;
@@ -63,6 +66,9 @@ export function ChatHeader({
   newChatDelegation,
   onChangeNewChatDelegation,
   sessionDelegation,
+  personas,
+  newChatPersonaId,
+  onChangeNewChatPersona,
   onSelectModel,
   onSelectSession,
   onNewChat,
@@ -225,6 +231,24 @@ export function ChatHeader({
                 label: choice.label,
                 onClick: () => onChangeNewChatDelegation(choice.value),
               }))}
+            />
+          )}
+          {!selectedConversationId && personas.length > 0 && (
+            <DropdownMenu
+              button={{
+                label: 'Persona: ' + (personas.find(persona => persona.id === newChatPersonaId)?.name ?? 'Default'),
+                tooltip: 'Select a persona for the new chat',
+                size: 'sm',
+                variant: 'secondary',
+                isDisabled: isBusy,
+              }}
+              items={[
+                { label: 'Default', onClick: () => onChangeNewChatPersona(null) },
+                ...personas.map(persona => ({
+                  label: persona.name,
+                  onClick: () => onChangeNewChatPersona(persona.id),
+                })),
+              ]}
             />
           )}
         </HStack>

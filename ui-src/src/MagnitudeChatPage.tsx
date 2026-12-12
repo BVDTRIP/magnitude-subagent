@@ -97,6 +97,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
   const [activePanel, setActivePanel] = useState<ChatPanel>('chat');
+  const [personas, setPersonas] = useState<{ id: string; name: string }[]>([]);
+  const [newChatPersonaId, setNewChatPersonaId] = useState<string | null>(null);
   const [newChatDelegation, setNewChatDelegation] = useState<ChatDelegation>('off');
   const loadIntegrations = useCallback(async () => {
     const app = appRef.current;
@@ -224,6 +226,10 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
           setMagnitudeStatus('error');
           setErrorText(data.magnitude.detail || data.magnitude.error);
         }
+
+        const nextPersonas = Array.isArray(data.personas) ? data.personas : [];
+        setPersonas(nextPersonas);
+        setNewChatPersonaId(current => nextPersonas.some(persona => persona.id === current) ? current : null);
 
         const nextSessions: SessionSummary[] = Array.isArray(data.sessions) ? data.sessions : [];
         setSessions(nextSessions);
@@ -628,6 +634,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                 prompt: message,
                 mode: 'chat',
                 profile: 'lightweight',
+                ...(newChatPersonaId ? { persona_id: newChatPersonaId } : {}),
                 ...newChatDelegationArgs(newChatDelegation),
                 wait_seconds: 30,
               },
@@ -656,7 +663,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [applyPayload, beginRun, finishRun, newChatDelegation, switchingModel, updatePendingPrompt, updateSending],
+    [applyPayload, beginRun, finishRun, newChatDelegation, newChatPersonaId, switchingModel, updatePendingPrompt, updateSending],
   );
 
   const handleRetryMismatch = useCallback(async () => {
@@ -732,6 +739,9 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               metaMode={metaMode}
               metaWorkspace={metaWorkspace}
               newChatDelegation={newChatDelegation}
+              personas={personas}
+              newChatPersonaId={newChatPersonaId}
+              onChangeNewChatPersona={setNewChatPersonaId}
               onChangeNewChatDelegation={setNewChatDelegation}
               sessionDelegation={sessionDelegationLabel(selectedMeta)}
               onSelectModel={handleLoadModel}

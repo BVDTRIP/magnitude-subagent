@@ -100,3 +100,9 @@ Magnitude currently snapshots the effective instructions when starting a session
 Editable profiles, model association, GUI selection and live equivalence are
 open. For code rollback, revert the built-in persona commit. Existing session
 metadata does not require conversion.
+
+The chat now offers the same built-in catalog in the new-chat header. The
+default choice omits persona_id; a selected profile is sent only on the initial
+invocation. Sending a follow-up continues the existing session. The catalog
+parity is covered by the server test and the bundled UI has been rebuilt.
+Host interaction and real-model verification are still open.

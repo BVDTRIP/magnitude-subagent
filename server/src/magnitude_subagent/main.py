@@ -43,6 +43,13 @@ PERSONAS = {
     ),
 }
 
+def _persona_catalog() -> list[dict[str, str]]:
+    return [
+        {"id": key, "name": name, "instructions": instructions}
+        for key, (name, instructions) in PERSONAS.items()
+    ]
+
+
 APP_URI = "ui://magnitude-subagent/chat.html"
 INLINE_UI_META: dict[str, Any] = {"ui": {"resourceUri": APP_URI}}
 PANE_UI_META: dict[str, Any] = {
@@ -200,6 +207,7 @@ def create_server(
             "magnitude": mag_status,
             "busy": tm.has_active_tasks(),
             "sessions": store.list_sessions(),
+            "personas": _persona_catalog(),
         }
 
     @server.tool(meta=APP_ONLY_META)
@@ -274,13 +282,7 @@ def create_server(
     @server.tool()
     async def magnitude_list_personas() -> dict[str, Any]:
         """List built-in instruction profiles for new subagent sessions."""
-        return {
-            "status": "ok",
-            "personas": [
-                {"id": key, "name": name, "instructions": instructions}
-                for key, (name, instructions) in PERSONAS.items()
-            ],
-        }
+        return {"status": "ok", "personas": _persona_catalog()}
 
     @server.tool(meta=INLINE_UI_META)
     async def magnitude_invoke_subagent(

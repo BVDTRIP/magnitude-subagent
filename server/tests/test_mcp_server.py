@@ -917,7 +917,10 @@ async def test_persona_applies_to_run_without_granting_tools(tmp_path):
     runner = AsyncMock(return_value=AgentRunResult(conversation_id="c1", model="m1", text="ok"))
     server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path), runner=runner)
 
+    client.get_status = AsyncMock(return_value={"status": "ok"})
     listing = _extract_payload(await server.call_tool("magnitude_list_personas", {}))
+    chat = _extract_payload(await server.call_tool("magnitude_ui_list_sessions", {}))
+    assert chat["personas"] == listing["personas"]
     persona = next(p for p in listing["personas"] if p["id"] == "explainer")
     result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
         "prompt": "Explain rainfall.", "mode": "chat", "persona_id": "explainer",
