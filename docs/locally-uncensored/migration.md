@@ -57,3 +57,28 @@ No feature code or licensing changes have been applied. No claims of functional 
 - GitNexus indexed 86,472 nodes and 230,724 edges. Its exact WorkflowEngine result identifies two callers, executeRunWorkflow in src/api/mcp/builtin-tools.ts and useAgentChat.sendAgentMessage in src/hooks/useAgentChat.ts. Graph limits include a 512 KB file cap that skipped the Rust engine command file, dropped entry-point candidates and incomplete cross-language resolution.
 - Loopy's upstream skill is published by Forward Future. Its bounded execution model is reflected in the plan's migration loop. An official relationship to REA has not been established.
 - The upstream npm environment is isolated to the source checkout. The migration worktree has a frozen local uv environment. No project lockfile changes were needed.
+
+## Source inventory expansion
+
+| ID | Observable behavior | Source anchors | Evidence and remaining checks |
+|---|---|---|---|
+| MM-02 | Attach images, resolve original and preview, restrict context size | src/lib/chat-attachments.ts, src/lib/chat-attachment-input.ts | Static source; verify image handoff on vision and text models |
+| MM-03 | Estimate and submit local generation from studio intent | src/lib/render/create-studio.ts, src/api/dynamic-workflow.ts, src/api/comfyui.ts | Static source; verify installed nodes, job output and cancellation |
+| MM-04 | Track hosted generation, credits and recovery into gallery | src/lib/create/bridge/cloud-jobs.ts, src/lib/render/cloud-jobs.ts, src/lib/pending-cloud-jobs.ts | Static source; account and provider prerequisites unverified |
+| MM-05 | Turn-taking, microphone controls, interruption and voice approvals | src/api/voice-session.ts, src/api/voice-loop.ts, src-tauri/src/lib.rs | Static source; native host, audio devices and voice subprocess unverified |
+| MM-06 | Generate media via MLX and perform local postprocessing | src-tauri/src/commands/media_cmds.rs | Static source; platform and accelerator requirements to verify |
+| MM-07 | Character training with progress and cancellation | src-tauri/src/commands/mlx_train.rs, src-tauri/src/commands/trainer.rs | Static source; platform-specific MLX and CUDA runtime requirements |
+| RS-02 | Index documents, retrieve ranked passages and back up indexed chunks | src/api/rag.ts, src/lib/rag-backup.ts | Static source; compare extraction limits, retrieval ranking and hardened file handling |
+| RS-03 | Discover and download models, including pause/resume and cleanup | src/api/discover.ts | Static source; verify provider contracts, data integrity and recovery |
+| RS-04 | Export/import conversations and create secret-redacted state backups | src/lib/chat-export.ts, src/lib/chat-import.ts, src/lib/store-backup.ts | Static source; verify data ownership, deduplication and attachments |
+| RS-05 | Recover generated items and inspect or trash local assets | src-tauri/src/commands/gallery_files.rs | Static source; verify metadata and platform file behavior |
+| RS-06 | Pair mobile clients and manage access to remote sessions | src/mobile/boot/index.tsx, src/mobile/screens/remote, src-tauri/src/lib.rs | Static source; verify two-device setup, job ownership and revocation |
+| RS-07 | Configure accelerator roles, storage paths, system health and updates | src-tauri/src/commands/gpu_roles.rs, runtime_folder.rs, health.rs, app_update.rs | Static source; platform and installation settings require live verification |
+
+These source anchors were returned by an independent read-only review and are leads for end-to-end migration specifications. Destination equivalence remains unclassified for these rows.
+
+## Baselines reconciled
+
+- Full upstream JS suite on the pinned checkout: 28,828 passed, 38 failed and 210 skipped across 2,526 files. Failures include MCP sandbox assertions and timeouts in source-scanning tests. Test failures remain untriaged. The focused 116-test result is independent of the full baseline.
+- Git tag v3.1.6 resolves to `5897b44c7e04398f7fc65f9fabac4f63845b3176`, an ancestor of the pinned source checkout. The tracked diff includes 315 files. Shipped binary evidence and source-tree evidence therefore apply to different revisions.
+- REA verified the structure of the published NSIS ZIP after its SHA-256 matched the release manifest. Evidence `ev_349c4a59d7a37018e924b5bb3d7893c385313d032b0d16e55d1679f2d1352890` inventories the ZIP and its enclosed installer as distinct nodes. No installer was executed.
