@@ -30,6 +30,7 @@ from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.personas import PersonaStore
+from magnitude_subagent.project_memory import ProjectMemory
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
@@ -91,6 +92,7 @@ def create_server(
     client = magnitude_client or MagnitudeClient()
     tm = task_manager or TaskManager()
     store = session_store or SessionStore()
+    memory = ProjectMemory(store.save_dir / "project-memory.sqlite3")
     persona_store = PersonaStore(store.save_dir / "personas.sqlite3")
 
     async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
@@ -281,6 +283,45 @@ def create_server(
             return _error_payload(exc.code, exc.detail)
         finally:
             await tm.release_reservation(token)
+
+    @server.tool()
+    async def magnitude_save_project_memory(
+        workspace: str, title: str, content: str, source: str, memory_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Save or replace an explicit local memory in the supplied absolute workspace."""
+        try:
+            saved_id = memory.save(workspace, title, content, source, memory_id)
+        except ValueError as exc:
+            return _error_payload("invalid_memory", str(exc))
+        except KeyError:
+            return _error_payload("unknown_memory", "No memory with that ID belongs to this workspace.")
+        except sqlite3.Error:
+            return _error_payload("memory_unavailable", "The project memory database is unavailable.")
+        return {"status": "ok", "memory_id": saved_id}
+
+    @server.tool()
+    async def magnitude_search_project_memory(workspace: str, query: str = "", limit: int = 5) -> dict[str, Any]:
+        """Find workspace memories by literal text. Empty queries list recent entries."""
+        try:
+            records = memory.search(workspace, query, limit)
+        except ValueError as exc:
+            return _error_payload("invalid_memory", str(exc))
+        except sqlite3.Error:
+            return _error_payload("memory_unavailable", "The project memory database is unavailable.")
+        return {"status": "ok", "memories": records}
+
+    @server.tool()
+    async def magnitude_delete_project_memory(workspace: str, memory_id: str) -> dict[str, Any]:
+        """Delete a memory belonging to the supplied workspace."""
+        try:
+            deleted = memory.delete(workspace, memory_id)
+        except ValueError as exc:
+            return _error_payload("invalid_memory", str(exc))
+        except sqlite3.Error:
+            return _error_payload("memory_unavailable", "The project memory database is unavailable.")
+        if not deleted:
+            return _error_payload("unknown_memory", "No memory with that ID belongs to this workspace.")
+        return {"status": "ok", "memory_id": memory_id}
 
     def _personas_payload() -> dict[str, Any]:
         try:

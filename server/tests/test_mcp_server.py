@@ -54,6 +54,9 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_validate_json_summary",
         "magnitude_load_model",
         "magnitude_list_personas",
+        "magnitude_save_project_memory",
+        "magnitude_search_project_memory",
+        "magnitude_delete_project_memory",
         "magnitude_save_persona",
         "magnitude_delete_persona",
         "magnitude_invoke_subagent",
@@ -974,3 +977,34 @@ async def test_custom_persona_lifecycle_across_server_instances(tmp_path):
         deleted = _extract_payload(await server.call_tool("magnitude_delete_persona", {"persona_id": target}))
         assert deleted["status"] == expected
     assert _extract_payload(await server.call_tool("magnitude_invoke_subagent", request))["error"] == "unknown_persona"
+
+@pytest.mark.asyncio
+async def test_project_memory_persists_and_scopes_all_operations(tmp_path):
+    project, other = tmp_path / "project", tmp_path / "other"
+    for workspace in (project, other):
+        workspace.mkdir()
+    storage = tmp_path / "sessions"
+    server = create_server(session_store=SessionStore(storage))
+    args = {"workspace": str(project), "title": "Caffè", "content": "Use the local fixture.", "source": "project decision"}
+    saved = _extract_payload(await server.call_tool("magnitude_save_project_memory", args))
+    memory_id = saved["memory_id"]
+    restarted = create_server(session_store=SessionStore(storage))
+
+    async def call(tool, **params):
+        return _extract_payload(await restarted.call_tool(f"magnitude_{tool}_project_memory", params))
+
+    found = await call("search", workspace=str(project), query="CAFFÈ")
+    assert [row["id"] for row in found["memories"]] == [memory_id]
+    assert found["memories"][0]["source"] == "project decision"
+    assert (await call("search", workspace=str(other)))["memories"] == []
+    assert (await call("search", workspace=str(project), query="%"))["memories"] == []
+    assert (await call("search", workspace="relative"))["error"] == "invalid_memory"
+    assert (await call("search", workspace=str(project), limit=21))["error"] == "invalid_memory"
+
+    assert (await call("save", **{**args, "workspace": str(other)}, memory_id=memory_id))["error"] == "unknown_memory"
+    assert (await call("delete", workspace=str(other), memory_id=memory_id))["error"] == "unknown_memory"
+    edited = await call("save", **{**args, "content": "Use the updated fixture."}, memory_id=memory_id)
+    assert edited["memory_id"] == memory_id
+    assert (await call("search", workspace=str(project), query="updated"))["memories"][0]["id"] == memory_id
+    assert (await call("delete", workspace=str(project), memory_id=memory_id))["status"] == "ok"
+    assert (await call("search", workspace=str(project)))["memories"] == []

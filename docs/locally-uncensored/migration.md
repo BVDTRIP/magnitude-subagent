@@ -137,3 +137,21 @@ returned the exact original profile marker on both turns after the profile
 was edited and deleted. The same conversation retained two transcript entries.
 This checks effective-instruction persistence for one real model. The MCP host
 dialog and broader upstream persona behavior remain unverified.
+
+## Explicit project memory
+
+ME-01 is IMPLEMENTED for explicit project-scoped CRUD and literal retrieval.
+The behavior references are upstream memoryStore and memory-retrieval. The
+local implementation uses SQLite and does not reuse upstream AGPL code.
+Call magnitude_save_project_memory with an existing absolute workspace,
+title, content and a caller-supplied source description. Pass its memory_id
+to update the entry. magnitude_search_project_memory accepts a literal,
+case-insensitive query and a result limit of 1–20. An empty query lists recent
+entries. magnitude_delete_project_memory also requires the workspace and ID.
+
+Every operation uses the canonical workspace path. This prevents accidental
+cross-project results or mutations through mismatched paths or IDs. It is
+not an authentication boundary between callers of the same MCP server.
+Nothing is injected into prompts automatically. Embedding-based retrieval,
+extraction, GUI management and runtime verification remain open. The
+database is separate from conversations and is preserved on code rollback.
