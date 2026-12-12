@@ -1052,3 +1052,26 @@ async def test_project_memory_context_is_scoped_bounded_and_opt_in(tmp_path):
     }))
     assert rejected["error"] == "invalid_memory"
     assert runner.await_count == 3
+
+@pytest.mark.asyncio
+async def test_project_memory_ranked_search_prioritizes_coverage_and_title(tmp_path):
+    project, other = tmp_path / "project", tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    server = create_server(session_store=SessionStore(tmp_path / "state"))
+    for workspace, title, content in (
+        (project, "Caffè", "Calibration completed."),
+        (project, "Notes", "Calibration completed for caffè."),
+        (project, "Caffè only", "No second match."),
+        (other, "Calibration caffè", "Private other project entry."),
+    ):
+        result = await server.call_tool("magnitude_save_project_memory", {
+            "workspace": str(workspace), "title": title, "content": content, "source": "fixture",
+        })
+        assert _extract_payload(result)["status"] == "ok"
+
+    params = {"workspace": str(project), "query": "CAFFÈ calibration caffè"}
+    literal = await server.call_tool("magnitude_search_project_memory", params)
+    assert _extract_payload(literal)["memories"] == []
+    ranked = await server.call_tool("magnitude_search_project_memory", {**params, "search_mode": "ranked"})
+    assert [row["title"] for row in _extract_payload(ranked)["memories"]] == ["Caffè", "Notes", "Caffè only"]

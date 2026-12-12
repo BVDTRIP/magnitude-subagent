@@ -291,7 +291,7 @@ def create_server(
             raise ValueError("Project memory requires a workspace and a nonblank search query.")
         if urlparse(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Project memory context requires a loopback model endpoint.")
-        records = memory.search(workspace, query, limit=3)
+        records = memory.search(workspace, query, limit=3, ranked=True)
         if not records:
             return None
         return json.dumps([
@@ -318,10 +318,12 @@ def create_server(
         return {"status": "ok", "memory_id": saved_id}
 
     @server.tool()
-    async def magnitude_search_project_memory(workspace: str, query: str = "", limit: int = 5) -> dict[str, Any]:
-        """Find workspace memories by literal text. Empty queries list recent entries."""
+    async def magnitude_search_project_memory(
+        workspace: str, query: str = "", limit: int = 5, search_mode: Literal["literal", "ranked"] = "literal",
+    ) -> dict[str, Any]:
+        """Find workspace memories by literal text or ranked term matches. Empty queries list recent entries."""
         try:
-            records = memory.search(workspace, query, limit)
+            records = memory.search(workspace, query, limit, ranked=search_mode == "ranked")
         except ValueError as exc:
             return _error_payload("invalid_memory", str(exc))
         except sqlite3.Error:

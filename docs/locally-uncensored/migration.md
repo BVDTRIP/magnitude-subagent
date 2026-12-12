@@ -160,7 +160,7 @@ database is separate from conversations and is preserved on code rollback.
 
 Pass a nonblank `project_memory_query` to `magnitude_invoke_subagent` with
 an absolute workspace, or to `magnitude_send_message` to query that session's
-workspace. Magnitude attaches up to three literal matches, each with a
+workspace. Magnitude attaches up to three ranked matches, each with a
 provenance label and a content excerpt of at most 1,200 characters.
 The context goes to the loopback model as reference data in the turn input.
 The displayed prompt remains the original user text. The SDK trajectory can
@@ -169,8 +169,7 @@ searches and does not erase historical model inputs.
 
 The MCP test covers opt-in, workspace scoping, bounds, and resume. In a live
 readonly run, Qwen3.5 4B returned the exact fixture code supplied exclusively
-through project memory. Retrieval ranking beyond literal matching, graphical
-memory management and automatic extraction remain open.
+through project memory. Embedding-based retrieval and automatic extraction remain open.
 
 The chat's **Project memory** panel manages the same local MCP catalog. It
 prefills the selected conversation's workspace when available, supports
@@ -189,3 +188,14 @@ first message. The composer keeps chat mode and explicitly disables workspace
 skill discovery. A live MCP invocation with these same arguments returned
 the stored fixture code using Qwen3.5 4B. Interactive host verification of
 the composer remains open.
+
+### Ranked project-memory retrieval
+
+Set search_mode to ranked on the MCP search to use up to 16 distinct
+case-folded terms. Entries are ordered by term coverage, then title matches
+and recency. Literal search remains the MCP default and the management
+panel's search behavior. Model-turn memory queries use ranked retrieval.
+The query and candidate rows remain workspace-scoped. This implementation
+is lexical; upstream memory-retrieval.ts also uses a semantic signal.
+In the local smoke run, Qwen3.5 4B retrieved the stored fixture answer with
+the query terms in reverse order.

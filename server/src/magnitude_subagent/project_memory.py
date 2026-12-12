@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -63,12 +64,31 @@ class ProjectMemory:
                 raise KeyError(memory_id)
         return memory_id
 
-    def search(self, workspace: str, query: str, limit: int) -> list[dict]:
+    def search(self, workspace: str, query: str, limit: int, *, ranked: bool = False) -> list[dict]:
         scope = self.scope(workspace)
         query = query.strip().casefold()
         if len(query) > 500 or not 1 <= limit <= 20:
             raise ValueError("Use a query of at most 500 characters and a limit of 1–20.")
+        terms = list(dict.fromkeys(re.findall(r"[^\W_]+", query)))[:16] if ranked else []
         with self._connect() as db:
+            if terms:
+                # The SQL fragment contains only placeholders, one for each bounded term.
+                values = ", ".join("(?)" for _ in terms)
+                rows = db.execute(
+                    f"""WITH terms(term) AS (VALUES {values})
+                    SELECT m.id, m.title, m.content, m.source, m.updated_at
+                    FROM project_memory AS m
+                    JOIN terms ON instr(casefold(m.title), term) > 0
+                               OR instr(casefold(m.content), term) > 0
+                    WHERE m.workspace = ?
+                    GROUP BY m.rowid
+                    ORDER BY COUNT(*) DESC,
+                             SUM(instr(casefold(m.title), term) > 0) DESC,
+                             m.updated_at DESC, m.rowid DESC
+                    LIMIT ?""",
+                    (*terms, scope, limit),
+                )
+                return [dict(row) for row in rows]
             rows = db.execute(
                 """SELECT id, title, content, source, updated_at FROM project_memory
                 WHERE workspace = ?
