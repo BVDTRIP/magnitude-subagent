@@ -31,7 +31,7 @@ export function TranscriptImportDialog({ onImport, onClose }: {
     <Dialog isOpen purpose="form" onOpenChange={open => { if (!open && !busy) onClose(); }}>
       <VStack gap={3}>
         <Heading level={4}>Import conversation</Heading>
-        <FileInput label="Magnitude JSON export" accept=".json,application/json" maxSize={8_000_000}
+        <FileInput label="Conversation JSON export" description="Magnitude or Locally Uncensored" accept=".json,application/json" maxSize={8_000_000}
           value={file} isDisabled={busy}
           status={error ? { type: 'error', message: error } : undefined}
           onChange={value => {

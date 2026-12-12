@@ -1143,3 +1143,37 @@ async def test_import_conversation_round_trips_as_inert_archive(tmp_path):
     ))
     assert invalid["error"] == "invalid_transcript"
     assert len(store.list_sessions()) == 1
+
+@pytest.mark.asyncio
+async def test_import_locally_uncensored_bundle_validates_entire_batch(tmp_path):
+    store = SessionStore(tmp_path)
+    server = create_server(session_store=store)
+    bundle = {
+        "app": "lu", "kind": "chat-export", "version": 1, "count": 2,
+        "conversations": [
+            {"id": "../outside", "title": "First", "messages": [
+                {"role": "system", "content": "Private configuration."},
+                {"role": "user", "content": "Primo."},
+                {"role": "assistant", "content": "Uno.", "images": ["data:image/png;base64,AAAA"]},
+                {"role": "tool", "content": "Private tool result."},
+            ]},
+            {"id": "second", "title": "Second", "messages": [{"role": "assistant", "content": "Due."}]},
+        ],
+    }
+
+    async def upload(data):
+        return _extract_payload(await server.call_tool("magnitude_import_conversation", {
+            "content": json.dumps(data),
+        }))
+
+    invalid = {**bundle, "conversations": [bundle["conversations"][0], {"id": "invalid"}]}
+    assert (await upload(invalid))["error"] == "invalid_transcript"
+    assert store.list_sessions() == []
+
+    result = await upload(bundle)
+    assert result["status"] == "ok" and result["turn_count"] == 2
+    first, second = result["conversation_ids"]
+    assert store.load_metadata(first)["title"] == "First"
+    assert store.load_transcript(first) == [{"prompt": "Primo.", "text": "Uno."}]
+    assert store.load_transcript(second) == [{"text": "Due."}]
+    assert (await upload(bundle["conversations"][0]))["status"] == "ok"

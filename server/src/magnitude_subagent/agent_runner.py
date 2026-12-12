@@ -189,7 +189,7 @@ class SessionStore:
             except (OSError, ValueError):
                 pass
 
-    def import_transcript(self, turns: list[dict[str, str]]) -> str:
+    def import_transcript(self, turns: list[dict[str, str]], title: str | None = None) -> str:
         """Store an inert transcript under a fresh local conversation identifier."""
         conversation_id = str(uuid4())
         transcript = self._transcript_path(conversation_id)
@@ -199,6 +199,7 @@ class SessionStore:
             self.save_metadata(conversation_id, {
                 "mode": "archive",
                 "imported_transcript": True,
+                "title": title,
                 "turn_count": len(turns),
                 "last_prompt": turns[-1].get("prompt", "")[:140],
                 "last_reply": turns[-1].get("text", "")[:140],

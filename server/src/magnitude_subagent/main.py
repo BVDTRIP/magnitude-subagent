@@ -33,7 +33,7 @@ from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.personas import PersonaStore
 from magnitude_subagent.project_memory import ProjectMemory
-from magnitude_subagent.session_export import export_transcript, parse_transcript
+from magnitude_subagent.session_export import export_transcript, parse_transcripts
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
@@ -220,15 +220,25 @@ def create_server(
 
     @server.tool()
     async def magnitude_import_conversation(content: str) -> dict[str, Any]:
-        """Import a portable Magnitude JSON transcript for viewing as an archived conversation."""
+        """Import Magnitude or Locally Uncensored JSON conversations as read-only transcripts."""
         try:
-            turns = parse_transcript(content)
-            conversation_id = store.import_transcript(turns)
+            transcripts = parse_transcripts(content)
         except ValueError as exc:
             return _error_payload("invalid_transcript", str(exc))
+        imported = []
+        try:
+            for title, turns in transcripts:
+                imported.append(store.import_transcript(turns, title))
         except OSError:
+            for conversation_id in imported:
+                store.delete_session(conversation_id)
             return _error_payload("session_store_unavailable", "The transcript could not be saved.")
-        return {"status": "ok", "conversation_id": conversation_id, "turn_count": len(turns)}
+        return {
+            "status": "ok",
+            "conversation_id": imported[0],
+            "conversation_ids": imported,
+            "turn_count": sum(len(turns) for _, turns in transcripts),
+        }
 
     @server.tool()
     async def magnitude_export_conversation(

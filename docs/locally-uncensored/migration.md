@@ -235,3 +235,12 @@ only the message roles present in the file and disables the live composer.
 The import dialog reports server validation errors without dropping the
 selected file. UI typecheck, unit suite, build and Astryx doctor passed.
 Actual host file-picker interaction remains unverified.
+
+The same importer now accepts Locally Uncensored's single-chat JSON,
+arrays of conversations, and chat-export v1 bundles from desktop or mobile.
+The shape was checked against exportAsJSON and serializeAllConversations
+in src/lib/chat-export.ts. All conversations are validated before saving.
+It retains titles in archive metadata and imports user/assistant text in
+order. It ignores tool/system records and media, and does not read app store
+backups. Every imported archive uses a fresh Magnitude ID. The chat opens
+the first conversation and lists the others as archive sessions.
