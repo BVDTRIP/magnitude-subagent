@@ -127,3 +127,13 @@ confirmation. A failed MCP mutation keeps the editor open with its input.
 Existing conversations retain the effective instructions saved when they began.
 The editor passed typecheck and the bundled UI build. Interactive verification
 in the MCP host and inference with a local model remain open.
+
+### Live persona smoke
+
+Run `uv --directory server run python scripts/smoke_persona_live.py` with
+a local Magnitude model already loaded. The script uses a temporary session
+root and recreates the MCP server between turns. At 731692f, Qwen3.5 4B
+returned the exact original profile marker on both turns after the profile
+was edited and deleted. The same conversation retained two transcript entries.
+This checks effective-instruction persistence for one real model. The MCP host
+dialog and broader upstream persona behavior remain unverified.
