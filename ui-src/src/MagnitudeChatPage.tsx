@@ -99,7 +99,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
-  const [memoryDraft, setMemoryDraft] = useState<{ conversationId: string; query: string } | null>(null);
+  const [newChatWorkspace, setNewChatWorkspace] = useState('');
+  const [memoryDraft, setMemoryDraft] = useState<{ conversationId: string | null; query: string } | null>(null);
   const [activePanel, setActivePanel] = useState<ChatPanel>('chat');
   const [personaError, setPersonaError] = useState<string | null>(null);
   const [personas, setPersonas] = useState<ChatPersona[]>([]);
@@ -627,6 +628,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     if (activeTaskRef.current || sendingRef.current) return;
     selectionGate.invalidate();
     isNewChatDraftRef.current = true;
+    setNewChatWorkspace('');
+    setMemoryDraft(null);
     updateSelection(null);
     setErrorText(null);
     setMismatchRetry(null);
@@ -639,10 +642,12 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
       if (!app || !message || sendingRef.current || activeTaskRef.current || switchingModel) return;
 
       const targetConvId = opts?.conversationId !== undefined ? opts.conversationId : selectedIdRef.current;
-      const projectMemoryQuery = targetConvId
-        ? (opts?.autoLoad ? opts.projectMemoryQuery :
-          memoryDraft?.conversationId === targetConvId ? memoryDraft.query.trim() : undefined)
-        : undefined;
+      const workspace = targetConvId ? undefined : newChatWorkspace.trim();
+      let projectMemoryQuery = opts?.projectMemoryQuery;
+      if (!opts?.autoLoad && memoryDraft?.conversationId === targetConvId) {
+        projectMemoryQuery = memoryDraft.query.trim();
+      }
+      if (!targetConvId && !workspace) projectMemoryQuery = undefined;
       setMemoryDraft(null);
       const runIsCurrent = beginRun();
       setDraft('');
@@ -668,6 +673,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               arguments: {
                 prompt: message,
                 mode: 'chat',
+                ...(workspace ? { workspace, skills: [] } : {}),
+                ...(projectMemoryQuery ? { project_memory_query: projectMemoryQuery } : {}),
                 profile: 'lightweight',
                 ...(newChatPersonaId ? { persona_id: newChatPersonaId } : {}),
                 ...newChatDelegationArgs(newChatDelegation),
@@ -698,7 +705,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [applyPayload, beginRun, finishRun, memoryDraft, newChatDelegation, newChatPersonaId, switchingModel, updatePendingPrompt, updateSending],
+    [applyPayload, beginRun, finishRun, memoryDraft, newChatDelegation, newChatPersonaId, newChatWorkspace, switchingModel, updatePendingPrompt, updateSending],
   );
 
   const handleRetryMismatch = useCallback(async () => {
@@ -853,7 +860,16 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                     scrollRef={chatScrollRef}
                     composer={
                       <VStack gap={1}>
-                        {selectedConversationId && metaWorkspace && (
+                        {!selectedConversationId && (
+                          <VStack padding={2}>
+                            <TextInput label="Workspace path" size="sm" isOptional value={newChatWorkspace}
+                              isDisabled={isBusy} onChange={value => {
+                                setNewChatWorkspace(value);
+                                setMemoryDraft(null);
+                              }} />
+                          </VStack>
+                        )}
+                        {(selectedConversationId ? metaWorkspace : newChatWorkspace.trim()) && (
                           <VStack padding={2}>
                             <TextInput label="Search project memory for the next message" size="sm"
                               value={memoryDraft?.conversationId === selectedConversationId ? memoryDraft.query : ''}

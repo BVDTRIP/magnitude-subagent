@@ -184,5 +184,8 @@ For an existing conversation with a workspace, the chat composer accepts an
 optional search for the next message. Its query is cleared on submit or when
 switching sessions. If the required model is unloaded, the model-mismatch
 retry reuses that submission's query. Workspace selection and scope are still
-enforced by the server. New chats created from the current composer have no
-workspace field and cannot attach memory through that composer.
+enforced by the server. For a new chat, enter an absolute workspace path to enable memory for the
+first message. The composer keeps chat mode and explicitly disables workspace
+skill discovery. A live MCP invocation with these same arguments returned
+the stored fixture code using Qwen3.5 4B. Interactive host verification of
+the composer remains open.
