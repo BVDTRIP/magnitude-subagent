@@ -1,0 +1,59 @@
+# Locally Uncensored capability migration
+
+## Revisions and license decision
+
+- Source: `PurpleDoubleD/locally-uncensored` at `4e7bcf137af45132838fc7f8c45cb3e6714ea55e`. Its package manifest declares AGPL-3.0-only.
+- Destination: `BVDTRIP/magnitude-subagent` at `9606901d1f6a07107f82a497e87f913583d9b333`. Its root license is MIT. Main includes the Reliability Core publication (PR #22); earlier worktrees are retained.
+- ADR 001: preserve the MIT distribution of Magnitude. Use behavior-level specifications and native implementations for AGPL-covered capabilities. Reuse a source component only after identifying an applicable compatible license or separate permission and documenting its notices. Preserve existing MIT and third-party notices. Direct incorporation of AGPL-covered code into a combined distribution would require a separate licensing decision under AGPL §§5–6 and assessment of §13 for network interaction.
+- ADR 002 (proposed): use the existing Magnitude AgentRunner, task manager, session persistence, MCP entry points and local model client as integration seams. Compare internal orchestration with a separate worker only where isolation or an existing external engine requires it.
+
+## Architecture comparison
+
+Locally Uncensored uses React/TypeScript with a Tauri/Rust desktop host and a separate mobile surface. Tool dispatch is implemented in `src/api/agents/tool-executor.ts`. ExecutorRuntime is an injected interface, and executeParallel is an execution entry point. The registry class lives in `src/api/mcp/tool-registry.ts`. WorkflowEngine in `src/lib/workflow-engine.ts` has a distinct lifecycle and calls into tool approval. `src/types/agent-workflows.ts` describes six step types and marks persisted execution-history types as removed.
+
+Magnitude exposes a Python MCP server and CLI, with a bundled React chat surface. AgentRunRequest configures the SDK run, including model, mode, tool availability and budgets. SessionStore persists conversations. Existing MCP Agent Review workflow is a dedicated adapter and worker. It is an overlap to preserve when evaluating a configurable workflow engine.
+
+## Initial capability migration matrix
+
+Each row identifies a capability family for tracing. The classifications are provisional scope evidence. Expand into one row per observable behavior, with entry point, dependencies, state, permissions, destination implementation, test, evidence and limits.
+
+| ID | Behavior family | Upstream source anchor | Destination baseline | Equivalence evidence to obtain |
+|---|---|---|---|---|
+| RT-01 | Tool execution and parallel dispatch | src/api/agents/tool-executor.ts | PARTIALLY_SUPPORTED via agent_runner.py and SDK | Ordering, limits, timeout, cancellation, typed errors |
+| RT-02 | Compaction and checkpoints | src/lib/context-compaction.ts, src/lib/agent-core/checkpoints.ts | PARTIALLY_SUPPORTED via SessionStore | Restart and resume with tool history preserved |
+| AG-01 | Roles and recursive delegation | src/lib/agent-core, src/api/agents | PARTIALLY_SUPPORTED via agent_runner.py | Role choices, child model, budgets and parent policy |
+| PE-01 | Tool approval and permission policy | src/lib/agent-approval-policy.ts, src/lib/approval-queue.ts | PARTIALLY_SUPPORTED via mode and tool caps | No side effect before approval, no privilege escalation |
+| PR-01 | Editable persona profiles | src/components/personas/PersonaPanel.tsx, src/lib/chat-persona.ts | PARTIALLY_SUPPORTED via system_instructions | Persist, select, bind instructions and preserve mode caps |
+| ME-01 | Memory persistence and retrieval | src/stores/memoryStore.ts, src/lib/memory-retrieval.ts | PARTIALLY_SUPPORTED via conversational records | Provenance, project isolation, retrieval and deletion |
+| CH-01 | Proposed workspace changes | src/types/staged-changes.ts, src/lib/diff.ts | PARTIALLY_SUPPORTED via ast_preview.py | Review, apply, conflict handling and rollback |
+| WF-01 | Configurable agent workflows | src/types/agent-workflows.ts, src/lib/workflow-engine.ts | PARTIALLY_SUPPORTED via dedicated review workflow | Trace prompt, tool, condition, loop, input and memory steps |
+| CO-01 | Workspace coding tools | src/api/agents, src-tauri/src/commands | PARTIALLY_SUPPORTED via coding/readonly modes | Plan and review behavior, modifications with valid permissions |
+| SE-01 | Search provider configuration | src/lib/search-providers.ts, src/lib/search-key-vault.ts | Candidate gap, external MCP integrations need comparison | Normalize results, explicit fallback, secure credential storage |
+| MC-01 | Tool registry and MCP | src/api/mcp/tool-registry.ts | PARTIALLY_SUPPORTED via harness_profiles.py and SDK | Discovery, collisions, schema, policy, cancellation |
+| MO-01 | Models and inference | src/api/providers, src/stores/providerStore.ts | PARTIALLY_SUPPORTED via magnitude_client.py and model_catalog.py | Model lifecycle, selection, capabilities and provider behavior |
+| MM-01 | Media generation and assets | src/stores/generationStore.ts, src/api/dynamic-workflow.ts | Candidate gap, check attachments and local vision separately | Backend jobs, output assets, cancellation and reproducibility |
+| UI-01 | Interactive configuration and run monitoring | src/components, src/stores | PARTIALLY_SUPPORTED via ui-src/src | Each control calls a verified backend path |
+| RS-01 | Mobile, voice, cloud and import/export surfaces | src/mobile, src/api/cloud, src/lib/voice | Inventory in progress | Separate device, provider and data-ownership requirements |
+
+## Baseline and evidence
+
+- Magnitude Python on Windows: 382 passed, 6 skipped with warnings treated as errors and a dedicated pytest temporary directory. Default temporary-directory cleanup initially failed with WinError 5. Offline doctor returned ok. UI Vitest passed 72 tests, and TypeScript typecheck exited zero.
+- Upstream JS test baseline started from the checked-in lockfile. Failures appeared in MCP sandbox and other Windows checks; capture the final suite totals before treating it as comparable. Native and mobile E2E and real-model checks remain open.
+- REA upstream CLI 6.10.1 inspected the release v3.1.6 Windows setup executable. SHA-256 matched the published sums, `2560c6394cff484b868f80575ef8d3c1e1f42a0ec83e2155a6613b8fe4a404a2`. Evidence `ev_9891fcce5d36e7ceca7a8e48dd4a618c511293e400d73e711fa4ed26867b3ef4` covers the root PE only. Child inventory and runtime behavior are open.
+- Graphify covers the destination base (1,017 nodes, 2,623 edges). It resolves SessionStore to agent_runner.py. The promoted Graphify connection does not index upstream. GitNexus local ingestion was started for upstream.
+- Context7 resolved the official MCP Python SDK and retrieved discovery and invocation contracts. Match examples to the lockfile before any API change.
+- Loopy provenance as an official REA companion remains unverified. Magnitude MCP responded to status, with zero loaded models.
+
+## Verification and rollback
+
+Record source and destination commits, model digest, cache state, hardware, provider and timing basis for any comparison. Verify each feature through the normal public entry point and include negative cases. Test doubles belong in unit and contract checks. Real-model and end-to-end gates require observable execution. Retain the prior data schema until backward compatibility is verified and track changes by local commit. Reverting an implementation commit is insufficient for irreversible data changes, so each data migration needs a tested backup and restore path.
+
+No feature code or licensing changes have been applied. No claims of functional parity or benchmark gains are supported yet.
+
+## Added evidence
+
+- Source-focused Vitest run across WorkflowEngine, tool executor and ToolRegistry suites: 12 files and 116 tests passed on Windows.
+- REA source snapshot reconstructed the three targeted modules with zero parser failures. Parent evidence `ev_59bb4a3b591c165aef9d91eda9e8cf3a54b9e5eb9577862ae040a1c68fa0dc00` is static with partial semantic coverage. It used tracked bytes from the pinned source revision after the active GitNexus database lock blocked analysis of the whole checkout.
+- GitNexus indexed 86,472 nodes and 230,724 edges. Its exact WorkflowEngine result identifies two callers, executeRunWorkflow in src/api/mcp/builtin-tools.ts and useAgentChat.sendAgentMessage in src/hooks/useAgentChat.ts. Graph limits include a 512 KB file cap that skipped the Rust engine command file, dropped entry-point candidates and incomplete cross-language resolution.
+- Loopy's upstream skill is published by Forward Future. Its bounded execution model is reflected in the plan's migration loop. An official relationship to REA has not been established.
+- The upstream npm environment is isolated to the source checkout. The migration worktree has a frozen local uv environment. No project lockfile changes were needed.
