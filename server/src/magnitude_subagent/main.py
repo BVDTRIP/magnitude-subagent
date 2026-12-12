@@ -33,6 +33,7 @@ from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.personas import PersonaStore
 from magnitude_subagent.project_memory import ProjectMemory
+from magnitude_subagent.session_export import export_transcript
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
@@ -216,6 +217,25 @@ def create_server(
             "sessions": store.list_sessions(),
             **_personas_payload(),
         }
+
+    @server.tool()
+    async def magnitude_export_conversation(
+        conversation_id: str, format: Literal["json", "markdown"] = "json",
+    ) -> dict[str, Any]:
+        """Export the saved user and assistant messages as portable transcript text."""
+        if tm.conversation_busy(conversation_id) is not None:
+            return _error_payload("conversation_busy", "Wait for the current turn to finish before exporting.")
+        try:
+            store.load_metadata(conversation_id)
+        except (json.JSONDecodeError, OSError):
+            return _error_payload("corrupt_session", "The saved conversation metadata could not be read.")
+        except ValueError:
+            return _error_payload("unknown_conversation", "No saved conversation has that identifier.")
+        try:
+            turns = store.load_transcript(conversation_id, strict=True)
+        except (ValueError, OSError):
+            return _error_payload("corrupt_session", "The saved transcript could not be read.")
+        return {"status": "ok", **export_transcript(conversation_id, turns, format)}
 
     @server.tool(meta=APP_ONLY_META)
     async def magnitude_ui_get_session(conversation_id: str) -> dict[str, Any]:

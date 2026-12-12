@@ -54,6 +54,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_validate_json_summary",
         "magnitude_load_model",
         "magnitude_list_personas",
+        "magnitude_export_conversation",
         "magnitude_save_project_memory",
         "magnitude_search_project_memory",
         "magnitude_delete_project_memory",
@@ -1075,3 +1076,31 @@ async def test_project_memory_ranked_search_prioritizes_coverage_and_title(tmp_p
     assert _extract_payload(literal)["memories"] == []
     ranked = await server.call_tool("magnitude_search_project_memory", {**params, "search_mode": "ranked"})
     assert [row["title"] for row in _extract_payload(ranked)["memories"]] == ["Caffè", "Notes", "Caffè only"]
+
+@pytest.mark.asyncio
+async def test_export_conversation_contains_messages_without_runtime_metadata(tmp_path):
+    store = SessionStore(tmp_path)
+    store.save_metadata("conv-export", {"model": "m1", "system_instructions": "private instructions"})
+    store.append_turn("conv-export", {
+        "prompt": "Caffè?", "text": "Sì.", "tool_calls": [{"arguments": {"secret": "private tool data"}}],
+    })
+    server = create_server(session_store=store)
+
+    async def export(conversation_id, format):
+        return _extract_payload(await server.call_tool(
+            "magnitude_export_conversation", {"conversation_id": conversation_id, "format": format},
+        ))
+
+    data = await export("conv-export", "json")
+    assert data["status"] == "ok" and data["mime_type"] == "application/json"
+    assert json.loads(data["content"]) == {
+        "format": "magnitude-transcript", "version": 1, "conversation_id": "conv-export",
+        "messages": [{"role": "user", "content": "Caffè?"}, {"role": "assistant", "content": "Sì."}],
+    }
+    markdown = await export("conv-export", "markdown")
+    assert markdown["content"] == "# Magnitude conversation\n\n## User\n\nCaffè?\n\n## Assistant\n\nSì.\n"
+    assert (await export("missing", "json"))["error"] == "unknown_conversation"
+    assert (await export("../conv-export", "json"))["error"] == "unknown_conversation"
+
+    (tmp_path / "conv-export.transcript.json").write_text("invalid json", encoding="utf-8")
+    assert (await export("conv-export", "json"))["error"] == "corrupt_session"

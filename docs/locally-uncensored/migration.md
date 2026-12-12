@@ -199,3 +199,15 @@ The query and candidate rows remain workspace-scoped. This implementation
 is lexical; upstream memory-retrieval.ts also uses a semantic signal.
 In the local smoke run, Qwen3.5 4B retrieved the stored fixture answer with
 the query terms in reverse order.
+
+### Portable conversation transcript
+
+`magnitude_export_conversation` exports completed user and assistant
+messages from a saved conversation as versioned JSON or Markdown. The
+result provides content, MIME type and a suggested filename. It omits
+tool logs, system instructions, workspace configuration and SDK
+trajectories. A running conversation returns a busy error and unreadable
+transcripts return a corruption error. The source behavior reference is
+`src/lib/chat-export.ts` at the pinned upstream revision. Magnitude uses
+its own text transcript schema. Upstream asset serialization, bulk export,
+UI download and import remain open.

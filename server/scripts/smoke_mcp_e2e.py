@@ -36,6 +36,7 @@ TOOL_META = {
     "magnitude_microsandbox_probe": {},
     "magnitude_mcp_agent_review": {},
     "magnitude_list_personas": {},
+    "magnitude_export_conversation": {},
     "magnitude_save_project_memory": {},
     "magnitude_search_project_memory": {},
     "magnitude_delete_project_memory": {},

@@ -150,14 +150,20 @@ class SessionStore:
             raise ValueError(f"Unknown conversation_id '{conversation_id}'.")
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def load_transcript(self, conversation_id: str) -> list[dict[str, Any]]:
+    def load_transcript(self, conversation_id: str, *, strict: bool = False) -> list[dict[str, Any]]:
         path = self._transcript_path(conversation_id)
         if not path.is_file():
             return []
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
+            if not isinstance(data, list):
+                raise ValueError("Transcript must contain a list of turns.")
+            if strict and not all(isinstance(turn, dict) for turn in data):
+                raise ValueError("Transcript contains an invalid turn.")
+            return data
         except (OSError, ValueError):
+            if strict:
+                raise
             return []
 
     def append_turn(self, conversation_id: str, turn: dict[str, Any]) -> None:
