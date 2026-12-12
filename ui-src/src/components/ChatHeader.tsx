@@ -146,6 +146,7 @@ export function ChatHeader({
           <HStack gap={1} align="center" wrap="wrap">
             <Button label={activePanel === "models" ? "Back to chat" : "Models"} size="sm" variant="ghost" onClick={() => onSelectPanel(activePanel === "models" ? "chat" : "models")} />
             <Button label={activePanel === "integrations" ? "Back to chat" : "Integrations"} size="sm" variant="ghost" onClick={() => onSelectPanel(activePanel === "integrations" ? "chat" : "integrations")} />
+            <Button label={activePanel === 'memory' ? 'Back to chat' : 'Project memory'} size="sm" variant="ghost" onClick={() => onSelectPanel(activePanel === 'memory' ? 'chat' : 'memory')} />
             <StatusDot variant={statusDotVariant} label={statusDotLabel} isPulsing={isBusy} />
             {magnitudeStatus === 'ok' && modelMenuItems.length > 0 && !isBusy ? (
               <DropdownMenu

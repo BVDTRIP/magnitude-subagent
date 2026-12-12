@@ -26,6 +26,7 @@ import { createResponseGate } from './responseGate';
 import { themes, defaultThemeSlug } from './astryx-themes';
 import type { ChatPersona } from './components/PersonaEditor';
 import { ChatHeader } from './components/ChatHeader';
+import { ProjectMemoryPanel, type MemoryTool } from './components/ProjectMemoryPanel';
 import { IntegrationsPanel } from './components/IntegrationsPanel';
 import { ModelCatalogPanel } from './components/ModelCatalogPanel';
 import { ChatTranscript } from './components/ChatTranscript';
@@ -266,6 +267,14 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     },
     [beginRun, loadSession, refreshGate, runGate, selectionGate, updateSelection],
   );
+
+  const callProjectMemory = useCallback(async (name: MemoryTool, args: Record<string, string>) => {
+    const app = appRef.current;
+    if (!app) throw new Error('The chat is disconnected.');
+    const result = extractResultPayload(await app.callServerTool({ name, arguments: args }));
+    if (result?.status !== 'ok') throw new Error(result?.detail || 'The server did not confirm the memory operation.');
+    return result;
+  }, []);
 
   const mutatePersona = useCallback(async (
     tool: 'magnitude_save_persona' | 'magnitude_delete_persona',
@@ -817,6 +826,10 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                     <ModelCatalogPanel models={installedModels} status={magnitudeStatus}
                       activeModel={activeModel} busy={isBusy} onRefresh={() => refreshSessions(true, false)}
                       onLoad={handleLoadModel} />
+                  </StackItem>
+                ) : activePanel === 'memory' ? (
+                  <StackItem size="fill" isScrollable>
+                    <ProjectMemoryPanel key={metaWorkspace} initialWorkspace={metaWorkspace} call={callProjectMemory} />
                   </StackItem>
                 ) : activePanel === 'integrations' ? (
                   <StackItem size="fill" isScrollable>

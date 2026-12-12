@@ -33,7 +33,7 @@ export interface Turn {
   timestamp?: number;
 }
 
-export type ChatPanel = 'chat' | 'integrations' | 'models';
+export type ChatPanel = 'chat' | 'integrations' | 'models' | 'memory';
 
 export interface InstalledModel {
   id: string;

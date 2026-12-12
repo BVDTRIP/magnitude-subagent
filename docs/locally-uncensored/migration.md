@@ -171,3 +171,11 @@ The MCP test covers opt-in, workspace scoping, bounds, and resume. In a live
 readonly run, Qwen3.5 4B returned the exact fixture code supplied exclusively
 through project memory. Retrieval ranking beyond literal matching, graphical
 memory management and automatic extraction remain open.
+
+The chat's **Project memory** panel manages the same local MCP catalog. It
+prefills the selected conversation's workspace when available, supports
+literal search and source-labelled entries, and sends create, update and
+confirmed delete operations to the existing workspace-scoped endpoints.
+The editor operates independently of model runs. UI typecheck, unit suite
+and build passed. Interactive verification in the actual MCP host remains
+open, as does a chat control for attaching a search to a model turn.
