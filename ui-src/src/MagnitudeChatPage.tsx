@@ -97,6 +97,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
   const [activePanel, setActivePanel] = useState<ChatPanel>('chat');
+  const [personaError, setPersonaError] = useState<string | null>(null);
   const [personas, setPersonas] = useState<{ id: string; name: string }[]>([]);
   const [newChatPersonaId, setNewChatPersonaId] = useState<string | null>(null);
   const [newChatDelegation, setNewChatDelegation] = useState<ChatDelegation>('off');
@@ -229,6 +230,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
 
         const nextPersonas = Array.isArray(data.personas) ? data.personas : [];
         setPersonas(nextPersonas);
+        setPersonaError(typeof data.persona_error === 'string' ? data.persona_error : null);
         setNewChatPersonaId(current => nextPersonas.some(persona => persona.id === current) ? current : null);
 
         const nextSessions: SessionSummary[] = Array.isArray(data.sessions) ? data.sessions : [];
@@ -740,6 +742,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               metaWorkspace={metaWorkspace}
               newChatDelegation={newChatDelegation}
               personas={personas}
+              personaError={personaError}
               newChatPersonaId={newChatPersonaId}
               onChangeNewChatPersona={setNewChatPersonaId}
               onChangeNewChatDelegation={setNewChatDelegation}

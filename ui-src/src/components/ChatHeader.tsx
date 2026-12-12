@@ -34,6 +34,7 @@ export interface ChatHeaderProps {
   onChangeNewChatDelegation: (choice: ChatDelegation) => void;
   sessionDelegation: string;
   personas: { id: string; name: string }[];
+  personaError: string | null;
   newChatPersonaId: string | null;
   onChangeNewChatPersona: (id: string | null) => void;
   onSelectModel: (modelId: string) => void | Promise<void>;
@@ -67,6 +68,7 @@ export function ChatHeader({
   onChangeNewChatDelegation,
   sessionDelegation,
   personas,
+  personaError,
   newChatPersonaId,
   onChangeNewChatPersona,
   onSelectModel,
@@ -252,6 +254,10 @@ export function ChatHeader({
             />
           )}
         </HStack>
+
+        {!selectedConversationId && personaError && (
+          <Text size="sm" color="secondary">{personaError}</Text>
+        )}
 
         {(metaMode || metaWorkspace) && (
           <HStack gap={2} align="center" wrap="wrap">

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -28,6 +29,7 @@ from magnitude_subagent.rtk_filter import RtkFilterError, filter_output
 from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
+from magnitude_subagent.personas import PersonaStore
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
@@ -89,6 +91,7 @@ def create_server(
     client = magnitude_client or MagnitudeClient()
     tm = task_manager or TaskManager()
     store = session_store or SessionStore()
+    persona_store = PersonaStore(store.save_dir / "personas.sqlite3")
 
     async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
         return await run_agent_turn(req, store, on_progress=on_progress)
@@ -207,7 +210,7 @@ def create_server(
             "magnitude": mag_status,
             "busy": tm.has_active_tasks(),
             "sessions": store.list_sessions(),
-            "personas": _persona_catalog(),
+            **_personas_payload(),
         }
 
     @server.tool(meta=APP_ONLY_META)
@@ -279,10 +282,45 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
+    def _personas_payload() -> dict[str, Any]:
+        try:
+            return {"personas": _persona_catalog() + persona_store.list()}
+        except sqlite3.Error:
+            return {
+                "personas": _persona_catalog(),
+                "persona_error": "The custom persona database is unavailable.",
+            }
+
+    @server.tool()
+    async def magnitude_save_persona(
+        name: str, instructions: str, model: str | None = None, persona_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a custom persona or replace an existing custom persona by ID."""
+        try:
+            persona = persona_store.save(name, instructions, model, persona_id)
+        except ValueError as exc:
+            return _error_payload("invalid_persona", str(exc))
+        except KeyError:
+            return _error_payload("unknown_persona", "Select an existing custom persona.")
+        except sqlite3.Error:
+            return _error_payload("persona_store_unavailable", "The custom persona database is unavailable.")
+        return {"status": "ok", "persona": persona}
+
+    @server.tool()
+    async def magnitude_delete_persona(persona_id: str) -> dict[str, Any]:
+        """Delete a custom persona. Existing conversations retain their instructions."""
+        try:
+            deleted = persona_store.delete(persona_id)
+        except sqlite3.Error:
+            return _error_payload("persona_store_unavailable", "The custom persona database is unavailable.")
+        if not deleted:
+            return _error_payload("unknown_persona", "Select an existing custom persona.")
+        return {"status": "ok", "persona_id": persona_id}
+
     @server.tool()
     async def magnitude_list_personas() -> dict[str, Any]:
-        """List built-in instruction profiles for new subagent sessions."""
-        return {"status": "ok", "personas": _persona_catalog()}
+        """List built-in and custom instruction profiles for new subagent sessions."""
+        return {"status": "ok", **_personas_payload()}
 
     @server.tool(meta=INLINE_UI_META)
     async def magnitude_invoke_subagent(
@@ -311,10 +349,19 @@ def create_server(
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
         if persona_id is not None:
-            persona = PERSONAS.get(persona_id)
-            if persona is None:
-                return _error_payload("unknown_persona", "Select an ID from magnitude_list_personas.")
-            instructions = persona[1]
+            builtin = PERSONAS.get(persona_id)
+            if builtin is not None:
+                instructions = builtin[1]
+            else:
+                try:
+                    custom = persona_store.get(persona_id)
+                except sqlite3.Error:
+                    return _error_payload("persona_store_unavailable", "The custom persona database is unavailable.")
+                if custom is None:
+                    return _error_payload("unknown_persona", "Select an ID from magnitude_list_personas.")
+                instructions = custom["instructions"]
+                if model is None:
+                    model = custom["model"]
             if system_instructions:
                 instructions = f"{instructions}\n\n{system_instructions}"
             system_instructions = instructions

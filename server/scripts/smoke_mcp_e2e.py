@@ -36,6 +36,8 @@ TOOL_META = {
     "magnitude_microsandbox_probe": {},
     "magnitude_mcp_agent_review": {},
     "magnitude_list_personas": {},
+    "magnitude_save_persona": {},
+    "magnitude_delete_persona": {},
     "magnitude_load_model": {},
     "magnitude_invoke_subagent": {"ui": {"resourceUri": APP_URI}},
     "magnitude_send_message": {"ui": {"resourceUri": APP_URI}},

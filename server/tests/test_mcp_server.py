@@ -54,6 +54,8 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_validate_json_summary",
         "magnitude_load_model",
         "magnitude_list_personas",
+        "magnitude_save_persona",
+        "magnitude_delete_persona",
         "magnitude_invoke_subagent",
         "magnitude_send_message",
         "magnitude_task_status",
@@ -938,3 +940,37 @@ async def test_persona_applies_to_run_without_granting_tools(tmp_path):
     assert unknown["error"] == "unknown_persona"
     assert client.resolve_model.await_count == 1
     assert runner.await_count == 1
+
+@pytest.mark.asyncio
+async def test_custom_persona_lifecycle_across_server_instances(tmp_path):
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="custom-model")
+    client.get_status = AsyncMock(return_value={"status": "ok"})
+    runner = AsyncMock(return_value=AgentRunResult(conversation_id="c1", model="custom-model", text="ok"))
+    first = create_server(magnitude_client=client, session_store=SessionStore(tmp_path))
+    saved = _extract_payload(await first.call_tool("magnitude_save_persona", {
+        "name": " Tutor ", "instructions": "Ask a question before giving an answer.", "model": "custom-model",
+    }))
+    persona_id = saved["persona"]["id"]
+
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path), runner=runner)
+    catalog = _extract_payload(await server.call_tool("magnitude_ui_list_sessions", {}))
+    assert saved["persona"] in catalog["personas"]
+    updated = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "persona_id": persona_id, "name": "Tutor", "instructions": "Use a concrete example.",
+        "model": "custom-model",
+    }))
+    assert updated["persona"]["id"] == persona_id
+    request = {"prompt": "Explain rainfall.", "mode": "chat", "persona_id": persona_id}
+    result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", request))
+    assert result["status"] == "completed"
+    client.resolve_model.assert_awaited_with("custom-model", auto_load=False)
+    assert runner.await_args.args[0].system_instructions == "Use a concrete example."
+
+    await server.call_tool("magnitude_invoke_subagent", {**request, "model": "explicit-model"})
+    client.resolve_model.assert_awaited_with("explicit-model", auto_load=False)
+
+    for target, expected in ((persona_id, "ok"), ("explainer", "error")):
+        deleted = _extract_payload(await server.call_tool("magnitude_delete_persona", {"persona_id": target}))
+        assert deleted["status"] == expected
+    assert _extract_payload(await server.call_tool("magnitude_invoke_subagent", request))["error"] == "unknown_persona"

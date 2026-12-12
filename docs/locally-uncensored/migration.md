@@ -106,3 +106,17 @@ default choice omits persona_id; a selected profile is sent only on the initial
 invocation. Sending a follow-up continues the existing session. The catalog
 parity is covered by the server test and the bundled UI has been rebuilt.
 Host interaction and real-model verification are still open.
+
+Custom personas are persistent in the session root's local SQLite database.
+Use `magnitude_save_persona` with `name`, `instructions` and an optional
+`model`. Supply the returned `persona.id` as `persona_id` to replace the
+profile or to call `magnitude_delete_persona`. The chat selector refreshes
+from the same catalog. An explicit invocation model takes precedence over a
+persona's preferred model. Selecting a persona inherits the caller's existing
+model loading and permission policy.
+
+Backend CRUD, catalog selection, persistence across server instances, and
+model precedence have contract test coverage. The graphical editor and
+real-model checks remain open. The SQLite schema is independent of session
+metadata, so reverting this implementation leaves existing profile data
+available for a future reinstall.
