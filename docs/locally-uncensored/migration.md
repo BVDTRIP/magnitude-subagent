@@ -120,3 +120,10 @@ model precedence have contract test coverage. The graphical editor and
 real-model checks remain open. The SQLite schema is independent of session
 metadata, so reverting this implementation leaves existing profile data
 available for a future reinstall.
+
+The new-chat header now creates custom profiles through **New persona** and
+edits the selected custom profile through **Edit persona**. Delete requires
+confirmation. A failed MCP mutation keeps the editor open with its input.
+Existing conversations retain the effective instructions saved when they began.
+The editor passed typecheck and the bundled UI build. Interactive verification
+in the MCP host and inference with a local model remain open.

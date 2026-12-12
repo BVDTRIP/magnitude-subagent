@@ -24,6 +24,7 @@ import { useToast } from '@astryxdesign/core/Toast';
 
 import { createResponseGate } from './responseGate';
 import { themes, defaultThemeSlug } from './astryx-themes';
+import type { ChatPersona } from './components/PersonaEditor';
 import { ChatHeader } from './components/ChatHeader';
 import { IntegrationsPanel } from './components/IntegrationsPanel';
 import { ModelCatalogPanel } from './components/ModelCatalogPanel';
@@ -98,7 +99,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [draft, setDraft] = useState<string>('');
   const [activePanel, setActivePanel] = useState<ChatPanel>('chat');
   const [personaError, setPersonaError] = useState<string | null>(null);
-  const [personas, setPersonas] = useState<{ id: string; name: string }[]>([]);
+  const [personas, setPersonas] = useState<ChatPersona[]>([]);
   const [newChatPersonaId, setNewChatPersonaId] = useState<string | null>(null);
   const [newChatDelegation, setNewChatDelegation] = useState<ChatDelegation>('off');
   const loadIntegrations = useCallback(async () => {
@@ -265,6 +266,19 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     },
     [beginRun, loadSession, refreshGate, runGate, selectionGate, updateSelection],
   );
+
+  const mutatePersona = useCallback(async (
+    tool: 'magnitude_save_persona' | 'magnitude_delete_persona',
+    args: Record<string, string>,
+  ) => {
+    const app = appRef.current;
+    if (!app) throw new Error('The chat is disconnected.');
+    const result = extractResultPayload(await app.callServerTool({ name: tool, arguments: args }));
+    if (result?.status !== 'ok') {
+      throw new Error(result?.detail || 'The server did not confirm the persona change.');
+    }
+    await refreshSessions(true, false);
+  }, [refreshSessions]);
 
   const applyPayload = useCallback(
     async (data: Record<string, any>, mayApplyViewSelection = true) => {
@@ -743,6 +757,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               newChatDelegation={newChatDelegation}
               personas={personas}
               personaError={personaError}
+              onMutatePersona={mutatePersona}
               newChatPersonaId={newChatPersonaId}
               onChangeNewChatPersona={setNewChatPersonaId}
               onChangeNewChatDelegation={setNewChatDelegation}

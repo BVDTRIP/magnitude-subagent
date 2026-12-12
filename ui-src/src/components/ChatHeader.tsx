@@ -18,6 +18,7 @@ import {
 } from '@heroicons/react/24/outline';
 
 import { chatDelegationChoices, shortModel, type ChatDelegation, type ChatPanel, type InstalledModel, type SessionSummary } from '../chatState';
+import { PersonaEditor, type ChatPersona } from './PersonaEditor';
 import { modelLoadAllowed, modelStatusLabel } from '../modelCatalog';
 
 export interface ChatHeaderProps {
@@ -33,7 +34,8 @@ export interface ChatHeaderProps {
   newChatDelegation: ChatDelegation;
   onChangeNewChatDelegation: (choice: ChatDelegation) => void;
   sessionDelegation: string;
-  personas: { id: string; name: string }[];
+  personas: ChatPersona[];
+  onMutatePersona: React.ComponentProps<typeof PersonaEditor>['mutate'];
   personaError: string | null;
   newChatPersonaId: string | null;
   onChangeNewChatPersona: (id: string | null) => void;
@@ -69,6 +71,7 @@ export function ChatHeader({
   sessionDelegation,
   personas,
   personaError,
+  onMutatePersona,
   newChatPersonaId,
   onChangeNewChatPersona,
   onSelectModel,
@@ -81,6 +84,8 @@ export function ChatHeader({
 }: ChatHeaderProps) {
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [editingPersona, setEditingPersona] = useState<ChatPersona | null | undefined>();
+  const selectedPersona = personas.find(persona => persona.id === newChatPersonaId);
 
   const statusDotVariant =
     magnitudeStatus === 'ok' ? 'success' : magnitudeStatus === 'error' ? 'error' : 'neutral';
@@ -238,7 +243,7 @@ export function ChatHeader({
           {!selectedConversationId && personas.length > 0 && (
             <DropdownMenu
               button={{
-                label: 'Persona: ' + (personas.find(persona => persona.id === newChatPersonaId)?.name ?? 'Default'),
+                label: 'Persona: ' + (selectedPersona?.name ?? 'Default'),
                 tooltip: 'Select a persona for the new chat',
                 size: 'sm',
                 variant: 'secondary',
@@ -252,6 +257,14 @@ export function ChatHeader({
                 })),
               ]}
             />
+          )}
+          {!selectedConversationId && personas.length > 0 && !personaError && (
+            <>
+              <Button label="New persona" size="sm" variant="ghost" isDisabled={isBusy} onClick={() => setEditingPersona(null)} />
+              {selectedPersona?.id.startsWith('custom-') && (
+                <Button label="Edit persona" size="sm" variant="ghost" isDisabled={isBusy} onClick={() => setEditingPersona(selectedPersona)} />
+              )}
+            </>
           )}
         </HStack>
 
@@ -273,6 +286,10 @@ export function ChatHeader({
           </HStack>
         )}
       </VStack>
+
+      {editingPersona !== undefined && (
+        <PersonaEditor persona={editingPersona} onClose={() => setEditingPersona(undefined)} mutate={onMutatePersona} />
+      )}
 
       <AlertDialog
         isOpen={isDeleteDialogOpen && Boolean(selectedConversationId)}
