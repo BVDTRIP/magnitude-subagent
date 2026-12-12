@@ -211,3 +211,10 @@ transcripts return a corruption error. The source behavior reference is
 `src/lib/chat-export.ts` at the pinned upstream revision. Magnitude uses
 its own text transcript schema. Upstream asset serialization, bulk export,
 UI download and import remain open.
+
+The chat header now exports the selected saved session in either format.
+Hosts advertising the MCP Apps downloadFile capability receive the text
+resource through ui/download-file. Other hosts open a read-only transcript
+preview for manual copying. Download cancellation or denial is surfaced in
+the chat. UI typecheck, unit suite, build and Astryx doctor passed. Interactive
+download and preview verification in a host remain open.

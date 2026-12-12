@@ -43,6 +43,8 @@ export interface ChatHeaderProps {
   onSelectSession: (conversationId: string) => void | Promise<void>;
   onNewChat: () => void;
   onDeleteSession: () => void | Promise<void>;
+  onExportSession: (format: 'json' | 'markdown') => void | Promise<void>;
+  exportingSession: boolean;
   onRefreshSessions: () => void | Promise<void>;
   activePanel: ChatPanel;
   onSelectPanel: (panel: ChatPanel) => void;
@@ -78,6 +80,8 @@ export function ChatHeader({
   onSelectSession,
   onNewChat,
   onDeleteSession,
+  onExportSession,
+  exportingSession,
   onRefreshSessions,
   activePanel,
   onSelectPanel,
@@ -199,6 +203,15 @@ export function ChatHeader({
               isDisabled={isBusy}
               onClick={onNewChat}
             />
+            {selectedConversationId && (
+              <DropdownMenu
+                button={{ label: 'Export', size: 'sm', variant: 'ghost', isDisabled: isBusy || exportingSession }}
+                items={[
+                  { label: 'JSON', onClick: () => void onExportSession('json') },
+                  { label: 'Markdown', onClick: () => void onExportSession('markdown') },
+                ]}
+              />
+            )}
             {selectedConversationId && (
               <Button
                 label="Delete session"

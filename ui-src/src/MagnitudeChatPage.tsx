@@ -19,6 +19,8 @@ import {
   ChatLayout,
 } from '@astryxdesign/core/Chat';
 import { Banner } from '@astryxdesign/core/Banner';
+import { Dialog } from '@astryxdesign/core/Dialog';
+import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Button } from '@astryxdesign/core/Button';
 import { useToast } from '@astryxdesign/core/Toast';
@@ -99,6 +101,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
+  const [exportingSession, setExportingSession] = useState(false);
+  const [exportPreview, setExportPreview] = useState<{ filename: string; content: string } | null>(null);
   const [newChatWorkspace, setNewChatWorkspace] = useState('');
   const [memoryDraft, setMemoryDraft] = useState<{ conversationId: string | null; query: string } | null>(null);
   const [activePanel, setActivePanel] = useState<ChatPanel>('chat');
@@ -624,6 +628,40 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     }
   }, [refreshSessions, runningTaskId, selectedConversationId, selectionGate, showToast, updateSelection]);
 
+  const handleExportSession = useCallback(async (format: 'json' | 'markdown') => {
+    const app = appRef.current;
+    const conversationId = selectedIdRef.current;
+    if (!app || !conversationId || exportingSession || activeTaskRef.current || sendingRef.current) return;
+    setExportingSession(true);
+    setErrorText(null);
+    try {
+      const result = extractResultPayload(await app.callServerTool({
+        name: 'magnitude_export_conversation', arguments: { conversation_id: conversationId, format },
+      }));
+      if (result?.status !== 'ok' || typeof result.content !== 'string'
+          || typeof result.filename !== 'string' || typeof result.mime_type !== 'string') {
+        throw new Error(result?.detail || 'The server did not return a transcript.');
+      }
+      if (!app.getHostCapabilities()?.downloadFile) {
+        setExportPreview({ filename: result.filename, content: result.content });
+        return;
+      }
+      const outcome = await app.downloadFile({ contents: [{
+        type: 'resource',
+        resource: {
+          uri: 'file:///' + encodeURIComponent(result.filename),
+          mimeType: result.mime_type,
+          text: result.content,
+        },
+      }] });
+      if (outcome.isError) setErrorText('The download was cancelled or declined by the host.');
+    } catch (reason) {
+      setErrorText(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setExportingSession(false);
+    }
+  }, [exportingSession]);
+
   const handleNewChat = useCallback(() => {
     if (activeTaskRef.current || sendingRef.current) return;
     selectionGate.invalidate();
@@ -793,6 +831,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               onSelectSession={handleSelectSession}
               onNewChat={handleNewChat}
               onDeleteSession={handleDeleteSession}
+              onExportSession={handleExportSession}
+              exportingSession={exportingSession}
               onRefreshSessions={() => refreshSessions(true)}
               activePanel={activePanel}
               onSelectPanel={setActivePanel}
@@ -910,6 +950,14 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
             </LayoutContent>
           }
       />
+      {exportPreview && (
+        <Dialog isOpen onOpenChange={open => { if (!open) setExportPreview(null); }}>
+          <VStack gap={2}>
+            <TextArea label={exportPreview.filename} value={exportPreview.content} isReadOnly rows={12} />
+            <Button label="Close" onClick={() => setExportPreview(null)} />
+          </VStack>
+        </Dialog>
+      )}
     </AppShell>
   );
 }
