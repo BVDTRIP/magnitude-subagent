@@ -44,6 +44,7 @@ from magnitude_subagent.session_export import (
 )
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
+from magnitude_subagent.workflow_presets import WorkflowPresetStore
 
 
 def _persona_catalog() -> list[dict[str, str]]:
@@ -96,6 +97,7 @@ def create_server(
     persona_store = PersonaStore(store.save_dir / "personas.sqlite3")
     policy_audit = PolicyAuditStore(store.save_dir / "policy-audit.sqlite3")
     staged_changes = StagedChangeStore(store.save_dir / "staged-changes.sqlite3")
+    workflow_presets = WorkflowPresetStore(store.save_dir / "workflow-presets.sqlite3")
 
     async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
         return await run_agent_turn(req, store, on_progress=on_progress, policy_audit=policy_audit)
@@ -472,6 +474,55 @@ def create_server(
     async def magnitude_list_personas() -> dict[str, Any]:
         """List built-in and custom instruction profiles for new subagent sessions."""
         return {"status": "ok", **_personas_payload()}
+
+    @server.tool()
+    async def magnitude_save_workflow_preset(
+        name: str,
+        engine: str,
+        mode: str,
+        prompt_template: str,
+        persona_id: str | None = None,
+        max_model_calls: int = 20,
+        preset_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a declarative workflow preset over an existing subagent runtime."""
+        try:
+            preset = workflow_presets.save(
+                name=name,
+                engine=engine,
+                mode=mode,
+                prompt_template=prompt_template,
+                persona_id=persona_id,
+                max_model_calls=max_model_calls,
+                preset_id=preset_id,
+            )
+        except ValueError as exc:
+            return _error_payload("invalid_workflow_preset", str(exc))
+        except KeyError:
+            return _error_payload("unknown_workflow_preset", "Select an existing workflow preset.")
+        except sqlite3.Error:
+            return _error_payload("workflow_preset_store_unavailable", "The workflow preset database is unavailable.")
+        return {"status": "ok", "preset": preset}
+
+    @server.tool()
+    async def magnitude_list_workflow_presets() -> dict[str, Any]:
+        """List saved declarative workflow presets."""
+        try:
+            presets = workflow_presets.list()
+        except sqlite3.Error:
+            return _error_payload("workflow_preset_store_unavailable", "The workflow preset database is unavailable.")
+        return {"status": "ok", "presets": presets}
+
+    @server.tool()
+    async def magnitude_delete_workflow_preset(preset_id: str) -> dict[str, Any]:
+        """Delete a saved declarative workflow preset by ID."""
+        try:
+            deleted = workflow_presets.delete(preset_id)
+        except sqlite3.Error:
+            return _error_payload("workflow_preset_store_unavailable", "The workflow preset database is unavailable.")
+        if not deleted:
+            return _error_payload("unknown_workflow_preset", "Select an existing workflow preset.")
+        return {"status": "ok", "preset_id": preset_id}
 
     @server.tool()
     async def magnitude_list_policy_audit(
