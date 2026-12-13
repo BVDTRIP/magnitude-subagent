@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -32,8 +33,9 @@ from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.personas import PERSONAS, PersonaStore, resolve_persona_instructions
-from magnitude_subagent.policy_audit import PolicyAuditStore
+from magnitude_subagent.policy_audit import PolicyAuditStore, PolicyDecision
 from magnitude_subagent.project_memory import ProjectMemory
+from magnitude_subagent.staged_changes import StagedChangeStore
 from magnitude_subagent.session_export import (
     export_bundle,
     export_transcript,
@@ -93,6 +95,7 @@ def create_server(
     memory = ProjectMemory(store.save_dir / "project-memory.sqlite3")
     persona_store = PersonaStore(store.save_dir / "personas.sqlite3")
     policy_audit = PolicyAuditStore(store.save_dir / "policy-audit.sqlite3")
+    staged_changes = StagedChangeStore(store.save_dir / "staged-changes.sqlite3")
 
     async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
         return await run_agent_turn(req, store, on_progress=on_progress, policy_audit=policy_audit)
@@ -468,6 +471,92 @@ def create_server(
             "status": "ok",
             "events": policy_audit.list_events(conversation_id=conversation_id, limit=limit),
         }
+
+    @server.tool()
+    async def magnitude_stage_change(
+        workspace: str,
+        rel_path: str,
+        new_content: str,
+    ) -> dict[str, Any]:
+        """Stage a workspace file edit with unified diff preview without modifying disk."""
+        try:
+            change = staged_changes.stage(workspace, rel_path, new_content)
+        except ValueError as exc:
+            return _error_payload("invalid_staged_change", str(exc))
+        except sqlite3.Error:
+            return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
+        return {"status": "ok", "change": change}
+
+    @server.tool()
+    async def magnitude_apply_staged_change(
+        change_id: str,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a staged change to disk if its base SHA-256 hash still matches."""
+        ts = datetime.now(timezone.utc).isoformat()
+        try:
+            change = staged_changes.apply(change_id)
+        except KeyError:
+            return _error_payload("unknown_staged_change", "No staged change with that ID exists.")
+        except ValueError as exc:
+            detail = str(exc)
+            if detail.startswith("stale_file:"):
+                policy_audit.record(
+                    PolicyDecision(
+                        "deny",
+                        "deny_stale_file",
+                        detail,
+                        "mcp",
+                        "magnitude_apply_staged_change",
+                        "coding",
+                        ts,
+                    ),
+                    conversation_id=conversation_id,
+                )
+                return _error_payload("stale_file", detail)
+            return _error_payload("invalid_staged_change", detail)
+        except (OSError, sqlite3.Error) as exc:
+            return _error_payload("staged_changes_unavailable", f"Failed to apply staged change: {exc}")
+        policy_audit.record(
+            PolicyDecision(
+                "allow",
+                "allow_staged_apply",
+                f"Applied staged change {change_id} ({change['rel_path']}).",
+                "mcp",
+                "magnitude_apply_staged_change",
+                "coding",
+                ts,
+            ),
+            conversation_id=conversation_id,
+        )
+        return {"status": "ok", "change": change}
+
+    @server.tool()
+    async def magnitude_discard_staged_change(
+        change_id: str,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Discard a pending staged change without modifying disk."""
+        ts = datetime.now(timezone.utc).isoformat()
+        try:
+            discarded = staged_changes.discard(change_id)
+        except sqlite3.Error:
+            return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
+        if not discarded:
+            return _error_payload("unknown_staged_change", "No pending staged change with that ID exists.")
+        policy_audit.record(
+            PolicyDecision(
+                "allow",
+                "allow_staged_discard",
+                f"Discarded staged change {change_id}.",
+                "mcp",
+                "magnitude_discard_staged_change",
+                "coding",
+                ts,
+            ),
+            conversation_id=conversation_id,
+        )
+        return {"status": "ok", "change_id": change_id, "discarded": True}
 
     @server.tool(meta=INLINE_UI_META)
     async def magnitude_invoke_subagent(
