@@ -274,3 +274,14 @@ IDs and verifies titles, order and text. The chat exposes every eligible session
   - **Live persona fallback (PR-01):** `resolve_persona_instructions` wired into `magnitude_send_message` with `"live" | "fallback" | "none"` resolution.
   - **Policy & audit trail (PE-01):** `evaluate_tool_policy`, `resolve_permission_level` (`"allow" | "ask" | "deny"`), `PolicyAuditStore` wired into `run_agent_turn`, and `magnitude_list_policy_audit`.
 - **Remaining open gaps:** Interactive `ask` approval queue, per-persona sampling presets, semantic memory retrieval, media/attachment export, and interactive MCP host / live-model parity.
+
+## Wave 2 Consolidated Verification Matrix
+
+| Capability | Upstream | Magnitude | Runtime | MCP | Astryx UI | Offline | Live | Parity | Residual Gaps |
+|---|---|---|---|---|---|---|---|---|---|
+| **Staged Changes (`CH-01`)** | Yes | Yes (`staged_changes.py`) | Yes (atomic `os.replace`, symlink/reparse guard, `PolicyAuditStore`) | Yes (`stage`, `list`, `apply`, `discard`) | Yes (`WorkspacePanel.tsx`) | Yes (425 pass) | No | Partial | Interactive host click-through; rollback UI |
+| **Personas Sampling (`PR-01`)** | Yes | Yes (`personas.py`) | Partial (`complete_text` HTTP yes; `LocalHarness` SDK unsupported) | Yes (`save`, `list`, `delete`) | Yes (`PersonaEditor.tsx`) | Yes | No | Partial | `LocalOpenAIAgentConfig` SDK does not accept `temperature`/`top_p` |
+| **Project Memory (`ME-01`)** | Yes | Yes (`project_memory.py`) | Yes (TF-IDF + `source_conversation_id`) | Yes (`save`, `search`, `delete`) | Yes (`ProjectMemoryPanel.tsx`) | Yes | No | Partial | Semantic/embedding retrieval; automatic extraction |
+| **Workflow Presets (`WF-01`)** | Yes | Yes (`workflow_presets.py`) | Yes (`agent`, `deepagents`, `mcp_agent`) | Yes (`save`, `list`, `delete`, `run`) | Yes (`WorkspacePanel.tsx`) | Yes | Yes (fixture `deepagents`+`mcp_agent` 5/5) | Partial | Multi-step DAG/condition/loop editor |
+| **Import Deduplication (`RS-04`)** | Yes | Yes (`session_export.py`) | Yes (`transcript_fingerprint` + `SessionStore`) | Yes (`magnitude_import_conversation`) | Yes (`TranscriptImportDialog.tsx`) | Yes | No | Partial | Media/attachment serialization; interactive host |
+| **Policy & Audit (`PE-01`)** | Yes | Yes (`policy_audit.py`) | Yes (`run_agent_turn` + `allow`/`ask`/`deny`) | Yes (`magnitude_list_policy_audit`) | No | Yes | No | Partial | Interactive `ask` approval queue |
