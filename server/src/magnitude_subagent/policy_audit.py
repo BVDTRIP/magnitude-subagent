@@ -12,6 +12,7 @@ from typing import Any, Literal
 from .agent_runner import AgentMode, is_destructive_command
 
 PolicyOutcome = Literal["allow", "deny"]
+PermissionLevel = Literal["allow", "ask", "deny"]
 
 _WRITE_TOOLS = frozenset({"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "delete_file"})
 _READ_TOOLS = frozenset({"read_file", "list_dir", "find_by_name", "grep_search", "view_file", "view_file_outline", "view_code_item"})
@@ -72,6 +73,29 @@ def evaluate_tool_policy(
         return PolicyDecision("deny", "deny_readonly_mode", "Write tools are disabled in readonly mode.", route, tool, mode, ts)
 
     return PolicyDecision("allow", "allow_mode_cap", "Tool permitted by active mode policy.", route, tool, mode, ts)
+
+
+def resolve_permission_level(
+    tool_name: str,
+    args: dict[str, Any] | None = None,
+    *,
+    mode: AgentMode,
+    allow_shell: bool = False,
+    allow_web: bool = False,
+) -> PermissionLevel:
+    """Resolve a three-level (`allow`/`ask`/`deny`) permission level for a tool call."""
+    decision = evaluate_tool_policy(
+        tool_name,
+        args,
+        mode=mode,
+        allow_shell=allow_shell,
+        allow_web=allow_web,
+    )
+    if decision.decision == "deny":
+        return "deny"
+    if decision.tool_name in _WRITE_TOOLS or decision.tool_name in _SHELL_TOOLS:
+        return "ask"
+    return "allow"
 
 
 class PolicyAuditStore:

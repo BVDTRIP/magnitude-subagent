@@ -8,7 +8,12 @@ from types import SimpleNamespace
 import pytest
 
 from magnitude_subagent.agent_runner import AgentRunRequest, SessionStore, run_agent_turn
-from magnitude_subagent.policy_audit import PolicyAuditStore, evaluate_tool_policy
+from magnitude_subagent.policy_audit import (
+    PolicyAuditStore,
+    PermissionLevel,
+    evaluate_tool_policy,
+    resolve_permission_level,
+)
 
 
 def test_evaluate_tool_policy_denies_shell_when_disabled_or_destructive() -> None:
@@ -122,3 +127,28 @@ async def test_run_agent_turn_records_policy_audit_event(tmp_path: Path) -> None
     assert by_tool["run_command"]["mode"] == "readonly"
     assert by_tool["unknown"]["decision"] == "allow"
     assert by_tool["unknown"]["rule"] == "allow_mode_cap"
+
+
+def test_resolve_permission_level_returns_deny_for_policy_denied_tools() -> None:
+    assert resolve_permission_level("run_command", {"command": "dir"}, mode="readonly", allow_shell=True) == "deny"
+    assert resolve_permission_level("run_command", {"command": "dir"}, mode="chat", allow_shell=True) == "deny"
+    assert resolve_permission_level("run_command", {"command": "dir"}, mode="coding", allow_shell=False) == "deny"
+    assert resolve_permission_level("run_command", {"command": "rm -rf /"}, mode="coding", allow_shell=True) == "deny"
+    assert resolve_permission_level("write_file", mode="readonly") == "deny"
+    assert resolve_permission_level("write_file", mode="chat") == "deny"
+    assert resolve_permission_level("read_file", mode="chat") == "deny"
+    assert resolve_permission_level("search_web", mode="coding", allow_web=False) == "deny"
+
+
+def test_resolve_permission_level_returns_allow_for_readonly_and_web_tools() -> None:
+    for tool in ("read_file", "list_dir", "grep_search"):
+        assert resolve_permission_level(tool, mode="readonly") == "allow"
+        assert resolve_permission_level(tool, mode="coding") == "allow"
+    assert resolve_permission_level("search_web", mode="coding", allow_web=True) == "allow"
+
+
+def test_resolve_permission_level_returns_ask_for_permitted_mutating_and_shell_tools() -> None:
+    for tool in ("write_file", "edit_file", "delete_file"):
+        level: PermissionLevel = resolve_permission_level(tool, mode="coding")
+        assert level == "ask"
+    assert resolve_permission_level(" run_command ", {"command": "dir"}, mode="coding", allow_shell=True) == "ask"
