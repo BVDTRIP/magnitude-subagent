@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import closing
+import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -1299,3 +1301,104 @@ async def test_bulk_export_round_trips_selected_conversation_order(tmp_path):
     assert ids != ["two", "one"]
     assert [store.load_metadata(cid)["title"] for cid in ids] == ["Second", "First"]
     assert [store.load_transcript(cid)[0]["prompt"] for cid in ids] == ["Secondo?", "Primo?"]
+
+
+@pytest.mark.asyncio
+async def test_persona_sampling_hints_round_trip_store_and_mcp(tmp_path):
+    persona_store = PersonaStore(tmp_path / "personas.sqlite3")
+    saved = persona_store.save(
+        "Precise", "Be concise.", "m1", None, temperature=0.0, top_p=1.0
+    )
+    assert saved["temperature"] == 0.0
+    assert saved["top_p"] == 1.0
+    assert persona_store.get(saved["id"]) == saved
+    assert persona_store.list() == [saved]
+
+    updated = persona_store.save(
+        "Creative", "Be vivid.", "m2", saved["id"], temperature=2.0, top_p=0.85
+    )
+    assert updated["temperature"] == 2.0
+    assert updated["top_p"] == 0.85
+    assert persona_store.get(saved["id"]) == updated
+
+    defaulted = persona_store.save("Default", "Plain.", None, None)
+    assert defaulted["temperature"] is None
+    assert defaulted["top_p"] is None
+
+    server = create_server(session_store=SessionStore(tmp_path / "mcp-sessions"))
+    mcp_saved = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "Analyst",
+        "instructions": "Cite evidence.",
+        "temperature": 0.35,
+        "top_p": 0.9,
+    }))
+    assert mcp_saved["status"] == "ok"
+    assert mcp_saved["persona"]["temperature"] == 0.35
+    assert mcp_saved["persona"]["top_p"] == 0.9
+
+    listed = _extract_payload(await server.call_tool("magnitude_list_personas", {}))
+    assert mcp_saved["persona"] in listed["personas"]
+
+
+@pytest.mark.asyncio
+async def test_persona_sampling_hints_reject_out_of_range_values(tmp_path):
+    persona_store = PersonaStore(tmp_path / "personas.sqlite3")
+    for kwargs in (
+        {"temperature": -0.1},
+        {"temperature": 2.01},
+        {"temperature": float("nan")},
+        {"temperature": True},
+        {"top_p": 0.0},
+        {"top_p": -0.2},
+        {"top_p": 1.01},
+        {"top_p": float("inf")},
+        {"top_p": False},
+    ):
+        with pytest.raises(ValueError):
+            persona_store.save("Bad", "Prompt.", None, None, **kwargs)
+
+    server = create_server(session_store=SessionStore(tmp_path / "mcp-sessions"))
+    bad_temp = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "BadTemp", "instructions": "Prompt.", "temperature": 2.5,
+    }))
+    assert bad_temp["error"] == "invalid_persona"
+
+    bad_top_p = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "BadTopP", "instructions": "Prompt.", "top_p": 0.0,
+    }))
+    assert bad_top_p["error"] == "invalid_persona"
+
+
+def test_persona_store_auto_migrates_legacy_sqlite_schema(tmp_path):
+    db_path = tmp_path / "personas.sqlite3"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("""
+            CREATE TABLE personas (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                instructions TEXT NOT NULL,
+                model TEXT
+            )
+        """)
+        db.execute(
+            "INSERT INTO personas (id, name, instructions, model) VALUES (?, ?, ?, ?)",
+            ("legacy-1", "Legacy", "Keep me intact.", "legacy-model"),
+        )
+        db.commit()
+
+    store = PersonaStore(db_path)
+    legacy = store.get("legacy-1")
+    assert legacy == {
+        "id": "legacy-1",
+        "name": "Legacy",
+        "instructions": "Keep me intact.",
+        "model": "legacy-model",
+        "temperature": None,
+        "top_p": None,
+    }
+    assert store.list() == [legacy]
+
+    new_persona = store.save("Modern", "New prompt.", None, None, temperature=0.6, top_p=0.95)
+    assert new_persona["temperature"] == 0.6
+    assert new_persona["top_p"] == 0.95
+    assert [row["id"] for row in store.list()] == ["legacy-1", new_persona["id"]]

@@ -432,11 +432,23 @@ def create_server(
 
     @server.tool()
     async def magnitude_save_persona(
-        name: str, instructions: str, model: str | None = None, persona_id: str | None = None,
+        name: str,
+        instructions: str,
+        model: str | None = None,
+        persona_id: str | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> dict[str, Any]:
         """Create a custom persona or replace an existing custom persona by ID."""
         try:
-            persona = persona_store.save(name, instructions, model, persona_id)
+            persona = persona_store.save(
+                name,
+                instructions,
+                model,
+                persona_id,
+                temperature=temperature,
+                top_p=top_p,
+            )
         except ValueError as exc:
             return _error_payload("invalid_persona", str(exc))
         except KeyError:
