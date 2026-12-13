@@ -1,3 +1,4 @@
+import hashlib
 import json
 from typing import Any
 
@@ -131,3 +132,13 @@ def _parse_messages(messages: object, *, upstream: bool) -> list[dict[str, str]]
     if not turns:
         raise ValueError("No user or assistant messages were found.")
     return turns
+
+
+def transcript_fingerprint(turns: list[dict[str, str]]) -> str:
+    """Return a deterministic lowercase SHA-256 hex digest for normalized (role, content) turns."""
+    canonical = json.dumps(
+        [[t["role"], t["content"]] for t in turns],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
