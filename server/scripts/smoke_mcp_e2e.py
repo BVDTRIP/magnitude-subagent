@@ -52,6 +52,7 @@ TOOL_META = {
     "magnitude_save_workflow_preset": {},
     "magnitude_list_workflow_presets": {},
     "magnitude_delete_workflow_preset": {},
+    "magnitude_run_workflow_preset": {},
     "magnitude_load_model": {},
     "magnitude_invoke_subagent": {"ui": {"resourceUri": APP_URI}},
     "magnitude_send_message": {"ui": {"resourceUri": APP_URI}},

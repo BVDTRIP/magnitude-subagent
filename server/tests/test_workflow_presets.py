@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
-from magnitude_subagent.agent_runner import SessionStore
+from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult, SessionStore
 from magnitude_subagent.main import create_server
+from magnitude_subagent.magnitude_client import MagnitudeClient
 from magnitude_subagent.workflow_presets import WorkflowPresetStore
 
 
@@ -187,3 +190,147 @@ async def test_mcp_workflow_preset_tools(tmp_path: Path) -> None:
 
     after = _extract_payload(await server.call_tool("magnitude_list_workflow_presets", {}))
     assert after == {"status": "ok", "presets": []}
+
+
+@pytest.mark.asyncio
+async def test_mcp_run_workflow_preset_executes_agent_and_rejects_unknown(tmp_path: Path, monkeypatch) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    runner = AsyncMock(return_value=AgentRunResult(conversation_id="c-wp", model="m1", text="done"))
+    server = create_server(
+        magnitude_client=client,
+        session_store=SessionStore(tmp_path / "state"),
+        runner=runner,
+    )
+
+    missing = _extract_payload(
+        await server.call_tool(
+            "magnitude_run_workflow_preset",
+            {"preset_id": "preset-does-not-exist", "prompt": "Check auth"},
+        )
+    )
+    assert missing["status"] == "error"
+    assert missing["error"] == "unknown_workflow_preset"
+
+    # 1. Placeholder replacement ("{prompt}") with agent engine, persona_id, mode, max_model_calls.
+    saved_placeholder = _extract_payload(
+        await server.call_tool(
+            "magnitude_save_workflow_preset",
+            {
+                "name": "Placeholder Review",
+                "engine": "agent",
+                "mode": "readonly",
+                "prompt_template": "Focus on security.\nTask: {prompt}\nReturn findings.",
+                "persona_id": "reviewer",
+                "max_model_calls": 12,
+            },
+        )
+    )["preset"]
+
+    res1 = _extract_payload(
+        await server.call_tool(
+            "magnitude_run_workflow_preset",
+            {
+                "preset_id": saved_placeholder["id"],
+                "prompt": "Audit token parser",
+                "workspace": str(workspace),
+                "model": "m1",
+                "auto_load": True,
+            },
+        )
+    )
+    assert res1["status"] == "completed"
+    assert res1["text"] == "done"
+    client.resolve_model.assert_awaited_with("m1", auto_load=True)
+    req1: AgentRunRequest = runner.await_args.args[0]
+    assert req1.prompt == "Focus on security.\nTask: Audit token parser\nReturn findings."
+    assert req1.workspace == str(workspace)
+    assert req1.mode == "readonly"
+    assert req1.persona_id == "reviewer"
+    assert req1.max_model_calls == 12
+
+    # 2. Without "{prompt}" placeholder -> combines template + "\n\n" + prompt.
+    saved_prefix = _extract_payload(
+        await server.call_tool(
+            "magnitude_save_workflow_preset",
+            {
+                "name": "Prefix Chat",
+                "engine": "agent",
+                "mode": "chat",
+                "prompt_template": "Be concise.",
+                "persona_id": "explainer",
+                "max_model_calls": 7,
+            },
+        )
+    )["preset"]
+    res2 = _extract_payload(
+        await server.call_tool(
+            "magnitude_run_workflow_preset",
+            {"preset_id": saved_prefix["id"], "prompt": "Explain closures."},
+        )
+    )
+    assert res2["status"] == "completed"
+    req2: AgentRunRequest = runner.await_args.args[0]
+    assert req2.prompt == "Be concise.\n\nExplain closures."
+    assert req2.mode == "chat"
+    assert req2.persona_id == "explainer"
+    assert req2.max_model_calls == 7
+
+    # 3. deepagents and mcp_agent engines route cleanly with rendered prompt and auto_load.
+    from magnitude_subagent import deepagents_adapter, mcp_agent_workflows
+
+    monkeypatch.setattr(deepagents_adapter, "configured_runtime", lambda: tmp_path / "py")
+    monkeypatch.setattr(
+        deepagents_adapter,
+        "run_deepagents_plan",
+        AsyncMock(return_value=AgentRunResult(conversation_id="c-da", model="m1", text="da-plan")),
+    )
+    da_preset = _extract_payload(
+        await server.call_tool(
+            "magnitude_save_workflow_preset",
+            {
+                "name": "DA Plan",
+                "engine": "deepagents",
+                "mode": "chat",
+                "prompt_template": "Plan: {prompt}",
+            },
+        )
+    )["preset"]
+    da_res = _extract_payload(
+        await server.call_tool(
+            "magnitude_run_workflow_preset",
+            {"preset_id": da_preset["id"], "prompt": "Migrate DB", "auto_load": True},
+        )
+    )
+    assert da_res["status"] == "completed"
+    assert da_res["text"] == "da-plan"
+    assert deepagents_adapter.run_deepagents_plan.await_args.args[0].prompt == "Plan: Migrate DB"
+
+    monkeypatch.setattr(mcp_agent_workflows, "configured_runtime", lambda: tmp_path / "py")
+    monkeypatch.setattr(
+        mcp_agent_workflows,
+        "run_review",
+        AsyncMock(return_value=AgentRunResult(conversation_id="c-ma", model="m1", text="ma-review")),
+    )
+    ma_preset = _extract_payload(
+        await server.call_tool(
+            "magnitude_save_workflow_preset",
+            {
+                "name": "MA Review",
+                "engine": "mcp_agent",
+                "mode": "readonly",
+                "prompt_template": "Review carefully.",
+            },
+        )
+    )["preset"]
+    ma_res = _extract_payload(
+        await server.call_tool(
+            "magnitude_run_workflow_preset",
+            {"preset_id": ma_preset["id"], "prompt": "Check API diff", "auto_load": False},
+        )
+    )
+    assert ma_res["status"] == "completed"
+    assert ma_res["text"] == "ma-review"
+    assert mcp_agent_workflows.run_review.await_args.args[0].prompt == "Review carefully.\n\nCheck API diff"

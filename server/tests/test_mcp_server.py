@@ -73,6 +73,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_save_workflow_preset",
         "magnitude_list_workflow_presets",
         "magnitude_delete_workflow_preset",
+        "magnitude_run_workflow_preset",
         "magnitude_invoke_subagent",
         "magnitude_send_message",
         "magnitude_task_status",

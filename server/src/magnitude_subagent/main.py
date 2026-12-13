@@ -537,6 +537,48 @@ def create_server(
         return {"status": "ok", "preset_id": preset_id}
 
     @server.tool()
+    async def magnitude_run_workflow_preset(
+        preset_id: str,
+        prompt: str,
+        workspace: str | None = None,
+        model: str | None = None,
+        auto_load: bool = False,
+    ) -> dict[str, Any]:
+        """Run a saved declarative workflow preset using its configured engine."""
+        try:
+            preset = workflow_presets.get(preset_id)
+        except sqlite3.Error:
+            return _error_payload("workflow_preset_store_unavailable", "The workflow preset database is unavailable.")
+        if preset is None:
+            return _error_payload("unknown_workflow_preset", "Select an existing workflow preset.")
+        template = preset["prompt_template"]
+        rendered = template.replace("{prompt}", prompt) if "{prompt}" in template else f"{template}\n\n{prompt}"
+        engine = preset["engine"]
+        if engine == "agent":
+            return await magnitude_invoke_subagent(
+                prompt=rendered,
+                workspace=workspace,
+                model=model,
+                auto_load=auto_load,
+                mode=preset["mode"],
+                persona_id=preset["persona_id"],
+                max_model_calls=preset["max_model_calls"],
+            )
+        if engine == "deepagents":
+            return await magnitude_deepagents_plan(
+                prompt=rendered,
+                model=model,
+                auto_load=auto_load,
+            )
+        if engine == "mcp_agent":
+            return await magnitude_mcp_agent_review(
+                prompt=rendered,
+                model=model,
+                auto_load=auto_load,
+            )
+        return _error_payload("invalid_workflow_preset", f"Unsupported workflow preset engine '{engine}'.")
+
+    @server.tool()
     async def magnitude_list_policy_audit(
         conversation_id: str | None = None,
         limit: int = 50,
@@ -801,7 +843,9 @@ def create_server(
             await tm.release_reservation(token)
 
     @server.tool()
-    async def magnitude_mcp_agent_review(prompt: str, model: str | None = None, wait_seconds: int = 30) -> dict[str, Any]:
+    async def magnitude_mcp_agent_review(
+        prompt: str, model: str | None = None, wait_seconds: int = 30, auto_load: bool = False,
+    ) -> dict[str, Any]:
         """Run explicit MCP Agent security/API/test review and synthesis using inline text."""
         from magnitude_subagent.mcp_agent_workflows import configured_runtime, run_review, validate_request
 
@@ -817,7 +861,7 @@ def create_server(
             return {"status": "busy", **conflict}
         try:
             try:
-                resolved = await client.resolve_model(model, auto_load=False)
+                resolved = await client.resolve_model(model, auto_load=auto_load)
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
             req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
@@ -830,7 +874,9 @@ def create_server(
             await tm.release_reservation(token)
 
     @server.tool()
-    async def magnitude_deepagents_plan(prompt: str, model: str | None = None, wait_seconds: int = 30) -> dict[str, Any]:
+    async def magnitude_deepagents_plan(
+        prompt: str, model: str | None = None, wait_seconds: int = 30, auto_load: bool = False,
+    ) -> dict[str, Any]:
         """Run an explicit single-turn Deep Agents plan with virtual scratch only."""
         from magnitude_subagent.deepagents_adapter import configured_runtime, run_deepagents_plan, validate_request
 
@@ -846,7 +892,7 @@ def create_server(
             return {"status": "busy", **conflict}
         try:
             try:
-                resolved = await client.resolve_model(model, auto_load=False)
+                resolved = await client.resolve_model(model, auto_load=auto_load)
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
             req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
