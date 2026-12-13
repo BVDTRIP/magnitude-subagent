@@ -5,24 +5,49 @@ import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
+import { Token } from '@astryxdesign/core/Token';
 
 export type MemoryTool =
   | 'magnitude_search_project_memory'
   | 'magnitude_save_project_memory'
   | 'magnitude_delete_project_memory';
 
-type Entry = { id: string; title: string; content: string; source: string };
-const emptyEntry: Entry = { id: '', title: '', content: '', source: '' };
+export type MemoryEntry = {
+  id: string;
+  title: string;
+  content: string;
+  source: string;
+  source_conversation_id?: string | null;
+};
 
-export function ProjectMemoryPanel({ initialWorkspace, call }: {
+const emptyEntry: MemoryEntry = { id: '', title: '', content: '', source: '' };
+
+export function buildSaveMemoryArgs(
+  workspace: string,
+  draft: MemoryEntry,
+  selectedConversationId?: string | null,
+): Record<string, unknown> {
+  const sourceConversationId = (draft.source_conversation_id || selectedConversationId || '').trim();
+  return {
+    workspace: workspace.trim(),
+    title: draft.title,
+    content: draft.content,
+    source: draft.source,
+    ...(draft.id ? { memory_id: draft.id } : {}),
+    ...(sourceConversationId ? { source_conversation_id: sourceConversationId } : {}),
+  };
+}
+
+export function ProjectMemoryPanel({ initialWorkspace, selectedConversationId, call }: {
   initialWorkspace: string;
-  call: (tool: MemoryTool, args: Record<string, string>) => Promise<Record<string, unknown>>;
+  selectedConversationId?: string | null;
+  call: (tool: MemoryTool, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 }) {
   const [workspace, setWorkspace] = useState(initialWorkspace);
   const [query, setQuery] = useState('');
-  const [rows, setRows] = useState<Entry[] | null>(null);
-  const [entry, setEntry] = useState<Entry | null>(null);
-  const [deleting, setDeleting] = useState<Entry | null>(null);
+  const [rows, setRows] = useState<MemoryEntry[] | null>(null);
+  const [entry, setEntry] = useState<MemoryEntry | null>(null);
+  const [deleting, setDeleting] = useState<MemoryEntry | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -45,17 +70,14 @@ export function ProjectMemoryPanel({ initialWorkspace, call }: {
     }
   }
 
-  async function save(draft: Entry) {
-    await call('magnitude_save_project_memory', {
-      workspace: workspace.trim(), title: draft.title, content: draft.content, source: draft.source,
-      ...(draft.id ? { memory_id: draft.id } : {}),
-    });
+  async function save(draft: MemoryEntry) {
+    await call('magnitude_save_project_memory', buildSaveMemoryArgs(workspace, draft, selectedConversationId));
     setEntry(null);
     setRows(null);
     await search();
   }
 
-  async function remove(target: Entry) {
+  async function remove(target: MemoryEntry) {
     await call('magnitude_delete_project_memory', { workspace: workspace.trim(), memory_id: target.id });
     setDeleting(null);
     if (entry?.id === target.id) setEntry(null);
@@ -97,7 +119,12 @@ export function ProjectMemoryPanel({ initialWorkspace, call }: {
         <VStack key={row.id} gap={1}>
           <Heading level={5}>{row.title}</Heading>
           <Text>{row.content}</Text>
-          <Text size="sm" color="secondary">{row.source}</Text>
+          <HStack gap={2} align="center" wrap="wrap">
+            <Text size="sm" color="secondary">{row.source}</Text>
+            {row.source_conversation_id && (
+              <Token label={`Chat: ${row.source_conversation_id}`} size="sm" description="Source conversation ID" />
+            )}
+          </HStack>
           <HStack gap={2} wrap="wrap">
             <Button label="Edit" size="sm" variant="secondary" isDisabled={busy} onClick={() => setEntry(row)} />
             <Button label="Delete" size="sm" variant="destructive" isDisabled={busy} onClick={() => setDeleting(row)} />

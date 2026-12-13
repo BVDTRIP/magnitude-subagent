@@ -34,6 +34,7 @@ import { ChatHeader } from './components/ChatHeader';
 import { ProjectMemoryPanel, type MemoryTool } from './components/ProjectMemoryPanel';
 import { IntegrationsPanel } from './components/IntegrationsPanel';
 import { ModelCatalogPanel } from './components/ModelCatalogPanel';
+import { WorkspacePanel } from './components/WorkspacePanel';
 import { ChatTranscript } from './components/ChatTranscript';
 import { LiveRunBanner } from './components/LiveRunBanner';
 import {
@@ -281,7 +282,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     [beginRun, loadSession, refreshGate, runGate, selectionGate, updateSelection],
   );
 
-  const callProjectMemory = useCallback(async (name: MemoryTool, args: Record<string, string>) => {
+  const callProjectMemory = useCallback(async (name: MemoryTool, args: Record<string, unknown>) => {
     const app = appRef.current;
     if (!app) throw new Error('The chat is disconnected.');
     const result = extractResultPayload(await app.callServerTool({ name, arguments: args }));
@@ -289,9 +290,15 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     return result;
   }, []);
 
+  const callWorkspaceTool = useCallback(async (name: string, args: Record<string, unknown>) => {
+    const app = appRef.current;
+    if (!app) throw new Error('The chat is disconnected.');
+    return extractResultPayload(await app.callServerTool({ name, arguments: args }));
+  }, []);
+
   const mutatePersona = useCallback(async (
     tool: 'magnitude_save_persona' | 'magnitude_delete_persona',
-    args: Record<string, string>,
+    args: Record<string, unknown>,
   ) => {
     const app = appRef.current;
     if (!app) throw new Error('The chat is disconnected.');
@@ -939,7 +946,30 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                   </StackItem>
                 ) : activePanel === 'memory' ? (
                   <StackItem size="fill" isScrollable>
-                    <ProjectMemoryPanel key={metaWorkspace} initialWorkspace={metaWorkspace} call={callProjectMemory} />
+                    <ProjectMemoryPanel
+                      key={metaWorkspace}
+                      initialWorkspace={metaWorkspace}
+                      selectedConversationId={selectedConversationId}
+                      call={callProjectMemory}
+                    />
+                  </StackItem>
+                ) : activePanel === 'workspace' ? (
+                  <StackItem size="fill" isScrollable>
+                    <WorkspacePanel
+                      initialWorkspace={metaWorkspace || newChatWorkspace.trim()}
+                      selectedConversationId={selectedConversationId}
+                      personas={personas}
+                      isBusy={isBusy}
+                      callTool={callWorkspaceTool}
+                      onTrackAsyncRun={async (prompt, payload) => {
+                        beginRun();
+                        updatePendingPrompt(prompt);
+                        updateSending(true);
+                        setActivePanel('chat');
+                        await applyPayload(payload, true);
+                      }}
+                      onRefreshSessions={() => refreshSessions(true, false)}
+                    />
                   </StackItem>
                 ) : activePanel === 'integrations' ? (
                   <StackItem size="fill" isScrollable>
