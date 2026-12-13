@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from magnitude_subagent.agent_runner import AgentRunRequest, SessionStore, run_agent_turn
 from magnitude_subagent.policy_audit import PolicyAuditStore, evaluate_tool_policy
 
 
@@ -58,3 +62,63 @@ def test_policy_audit_store_persists_across_instances_and_filters(tmp_path: Path
     filtered = store2.list_events(conversation_id="conv-1", limit=10)
     assert len(filtered) == 1
     assert filtered[0]["tool_name"] == "run_command"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_turn_records_policy_audit_event(tmp_path: Path) -> None:
+    from google.antigravity.types import ToolCall, ToolResult
+
+    class FakeChunkResponse:
+        @property
+        async def chunks(self):
+            yield ToolCall(id="tc1", name="run_command", args={"command": "dir"})
+            await self.hook.run(None, ToolResult(id="tc1", name="run_command", error="denied by policy"))
+            await self.hook.run(None, SimpleNamespace(id="tc2", name=None, error=None, exception=None))
+
+        async def text(self) -> str:
+            return "Done."
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.config = config
+            self.conversation_id = "conv-audit-1"
+            self.hooks = config.hooks or []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt: str):
+            response = FakeChunkResponse()
+            response.hook = self.hooks[0]
+            return response
+
+    store = SessionStore(tmp_path / "sessions")
+    audit_db = tmp_path / "policy_audit.sqlite3"
+    audit = PolicyAuditStore(audit_db)
+    req = AgentRunRequest(
+        prompt="test audit",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+    )
+
+    result = await run_agent_turn(req, store, agent_factory=FakeAgent, policy_audit=audit)
+    assert result.tool_calls == [
+        {"name": "run_command", "args": {"command": "dir"}, "status": "error"},
+    ]
+
+    reloaded = PolicyAuditStore(audit_db)
+    events = reloaded.list_events(conversation_id="conv-audit-1", limit=10)
+    assert len(events) == 2
+    by_tool = {e["tool_name"]: e for e in events}
+    assert set(by_tool.keys()) == {"run_command", "unknown"}
+    assert by_tool["run_command"]["decision"] == "deny"
+    assert by_tool["run_command"]["rule"] == "deny_shell_disabled"
+    assert by_tool["run_command"]["route"] == "sdk_tool"
+    assert by_tool["run_command"]["mode"] == "readonly"
+    assert by_tool["unknown"]["decision"] == "allow"
+    assert by_tool["unknown"]["rule"] == "allow_mode_cap"

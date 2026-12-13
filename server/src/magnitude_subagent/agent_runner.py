@@ -9,7 +9,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from google.antigravity import Agent, LocalOpenAIAgentConfig, types
@@ -21,6 +21,9 @@ from magnitude_subagent.config_loader import (
     load_allowlisted_mcp_servers,
     resolve_skills_paths,
 )
+
+if TYPE_CHECKING:
+    from magnitude_subagent.policy_audit import PolicyAuditStore
 
 
 AgentMode = Literal["coding", "readonly", "chat"]
@@ -695,6 +698,7 @@ async def run_agent_turn(
     session_store: SessionStore,
     agent_factory: Any = Agent,
     on_progress: Any = None,
+    policy_audit: PolicyAuditStore | None = None,
 ) -> AgentRunResult:
     """Execute one turn against a Magnitude-backed Antigravity SDK Agent."""
     started = time.monotonic()
@@ -731,15 +735,42 @@ async def run_agent_turn(
         if result.id in calls_by_id:
             calls_by_id[result.id]["status"] = status
 
+    active_agent: Any = None
+
     @post_tool_call
     async def observe_tool_result(result: types.ToolResult) -> None:
         record_result(result)
+        if policy_audit is not None:
+            from magnitude_subagent.policy_audit import evaluate_tool_policy
+
+            raw_name = getattr(result, "name", None)
+            if hasattr(raw_name, "value"):
+                raw_name = raw_name.value
+            tool_name = (raw_name if isinstance(raw_name, str) else str(raw_name or "")).strip() or "unknown"
+            raw_args = getattr(result, "args", None)
+            result_id = getattr(result, "id", None)
+            if raw_args is None and result_id is not None:
+                call_entry = calls_by_id.get(result_id)
+                if isinstance(call_entry, dict):
+                    raw_args = call_entry.get("args")
+            tool_args = raw_args if isinstance(raw_args, dict) else None
+            decision = evaluate_tool_policy(
+                tool_name,
+                tool_args,
+                mode=req.mode,
+                allow_shell=req.allow_shell,
+                allow_web=req.allow_web,
+                route="sdk_tool",
+            )
+            conv_id = str(getattr(active_agent, "conversation_id", None) or req.conversation_id or "") or None
+            policy_audit.record(decision, conversation_id=conv_id)
         _emit("tool_result")
 
     config.hooks = [*(config.hooks or ()), observe_tool_result]
 
     _emit("starting")
     async with agent_factory(config=config) as agent:
+        active_agent = agent
         if sandbox_requested:
             status = getattr(agent, "sandbox_status", None)
             if getattr(status, "available", None) is not True:

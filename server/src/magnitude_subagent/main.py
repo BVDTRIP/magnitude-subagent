@@ -101,7 +101,7 @@ def create_server(
     policy_audit = PolicyAuditStore(store.save_dir / "policy-audit.sqlite3")
 
     async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
-        return await run_agent_turn(req, store, on_progress=on_progress)
+        return await run_agent_turn(req, store, on_progress=on_progress, policy_audit=policy_audit)
 
     async def _summary_runner(req: AgentRunRequest) -> AgentRunResult:
         started = time.monotonic()
