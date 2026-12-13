@@ -621,6 +621,23 @@ def create_server(
         )
         return {"status": "ok", "change_id": change_id, "discarded": True}
 
+    @server.tool()
+    async def magnitude_list_staged_changes(
+        workspace: str | None = None,
+        status: str = "staged",
+    ) -> dict[str, Any]:
+        """List staged workspace changes, optionally filtered by workspace and status."""
+        try:
+            changes = staged_changes.list(
+                workspace=workspace,
+                status=None if status == "all" else status,
+            )
+        except ValueError as exc:
+            return _error_payload("invalid_staged_change", str(exc))
+        except sqlite3.Error:
+            return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
+        return {"status": "ok", "changes": changes}
+
     @server.tool(meta=INLINE_UI_META)
     async def magnitude_invoke_subagent(
         prompt: str,

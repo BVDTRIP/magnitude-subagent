@@ -6,6 +6,8 @@ import difflib
 import hashlib
 import os
 import sqlite3
+import stat
+import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
@@ -19,30 +21,53 @@ class StagedChangeStore:
         self.path = path
 
     @staticmethod
-    def _resolve_workspace(workspace: str) -> Path:
+    def _reject_reparse_or_symlink(path: Path, label: str) -> None:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ValueError(f"{label} could not be inspected: {exc}") from exc
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        is_reparse = bool(reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag))
+        is_junction = bool(hasattr(os.path, "isjunction") and os.path.isjunction(path))
+        if stat.S_ISLNK(st.st_mode) or is_junction or is_reparse:
+            raise ValueError(f"{label} must not be a symlink, junction, or reparse point.")
+
+    @classmethod
+    def _resolve_workspace(cls, workspace: str) -> Path:
         path = Path(workspace)
         if not path.is_absolute():
             raise ValueError("An absolute workspace directory is required.")
+        cls._reject_reparse_or_symlink(path, "Workspace")
         try:
             resolved = path.resolve(strict=True)
             if not resolved.is_dir():
                 raise ValueError("The workspace must be an existing directory.")
         except (OSError, RuntimeError) as exc:
             raise ValueError("The workspace must be a resolvable directory.") from exc
+        cls._reject_reparse_or_symlink(resolved, "Workspace")
         return resolved
 
-    @staticmethod
-    def _resolve_target(resolved_ws: Path, rel_path: str) -> tuple[Path, str]:
+    @classmethod
+    def _resolve_target(cls, resolved_ws: Path, rel_path: str) -> tuple[Path, str]:
         cleaned = (rel_path or "").strip()
         candidate = Path(cleaned)
         if not cleaned or candidate.is_absolute() or candidate.drive:
             raise ValueError("rel_path must be a non-empty relative path inside workspace.")
+        current = resolved_ws
+        for part in candidate.parts:
+            if part in ("", "."):
+                continue
+            current = current / part
+            cls._reject_reparse_or_symlink(current, "Target path component")
         try:
             target = (resolved_ws / candidate).resolve(strict=False)
         except (OSError, RuntimeError) as exc:
             raise ValueError("Target path could not be resolved inside workspace.") from exc
         if target == resolved_ws or not target.is_relative_to(resolved_ws):
             raise ValueError("Path escapes the declared workspace.")
+        cls._reject_reparse_or_symlink(target, "Target path")
         if target.exists() and target.is_dir():
             raise ValueError("Target path must be a file, not a directory.")
         return target, target.relative_to(resolved_ws).as_posix()
@@ -140,8 +165,20 @@ class StagedChangeStore:
             )
 
         target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
         try:
-            target.write_bytes(row["new_content"].encode("utf-8"))
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(row["new_content"].encode("utf-8"))
+                tmp.flush()
+            os.replace(tmp_path, target)
+            tmp_path = None
             with self._connect() as db:
                 updated = db.execute(
                     """
@@ -159,11 +196,14 @@ class StagedChangeStore:
                 assert applied_row is not None
                 return self._row_to_dict(applied_row)
         except Exception:
-            # Roll back disk mutation so failed apply leaves the workspace clean.
-            if existed:
-                target.write_bytes(backup_bytes)
-            elif target.exists():
-                target.unlink()
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            else:
+                # Roll back disk mutation if os.replace already succeeded before DB update failed.
+                if existed:
+                    target.write_bytes(backup_bytes)
+                elif target.exists():
+                    target.unlink()
             raise
 
     def discard(self, change_id: str) -> bool:

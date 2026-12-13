@@ -61,6 +61,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_stage_change",
         "magnitude_apply_staged_change",
         "magnitude_discard_staged_change",
+        "magnitude_list_staged_changes",
         "magnitude_export_conversation",
         "magnitude_export_conversations",
         "magnitude_import_conversation",
