@@ -259,7 +259,18 @@ IDs and verifies titles, order and text. The chat exposes every eligible session
 
 ## REA static audit of completed slices
 
-- **REA Evidence:** `ev_00679b2d6218764312acb1ab507450c5d2ec987052e78cd626bb31719ce7c3e0` (root SHA-256 `cd6de4e44a5e2d2f7508551c451b73efcde806c6fdd590c8e19378b50d5b350a`, 6 upstream modules parsed with 0 parse failures, 13,085 AST nodes, 195 findings) across `src/lib/chat-persona.ts`, `src/stores/memoryStore.ts`, `src/lib/memory-retrieval.ts`, `src/lib/chat-export.ts`, `src/lib/chat-import.ts`, and `src/lib/agent-approval-policy.ts`.
-- **Policy & audit trail (Section 3):** `policy_audit.py` (`evaluate_tool_policy`, `PolicyAuditStore`) is now wired into `run_agent_turn` (`agent_runner.py`) and exposed via read-only `magnitude_list_policy_audit`. Interactive `ask` approval queues remain open.
-- **Transcript deduplication (RS-04):** `transcript_fingerprint` in `session_export.py` provides deterministic SHA-256 fingerprinting of `(role, content)` turns (MIT native implementation). Media/attachment serialization and interactive host verification remain open.
-- **Remaining per-slice upstream gaps:** Live persona resolution on deleted personas and per-persona sampling presets (`chat-persona.ts`), semantic memory retrieval and automatic extraction (`memory-retrieval.ts`, `memoryStore.ts`).
+- **Full-codebase REA Evidence (2,018 production JS/TS/TSX files, 0 parse failures, 1,803,869 AST nodes, 49,187 findings across 7 partitions):**
+  - `src/stores` (77 files, 0 fail): `ev_968698f4752e8c793269bac5d73167197c9b1684a43533a6719b58d79aa93f56`
+  - `src/api` (180 files, 0 fail): `ev_f065f47792b74cc2182654fd05ee8f37d3fada7d9fc6cf7305cf4debb2fb0672`
+  - `src/hooks` (58 files, 0 fail): `ev_a1f24cdce76b47bbf038f8fe2d51842756377bc2d7870c193b7c886a388e1882`
+  - `src/types` (17 files, 0 fail): `ev_694852a51f143ed0ccfd8ab5d1b4ea42c87efc34e9fe22ac865060ce9f580cb2`
+  - `src/lib` (728 files, 0 fail): `ev_f0105c6af0a34e0795e76d891e0612c59a1244f690e3f728def102d35df0240a`
+  - `src/components` (425 files, 0 fail): `ev_697432bd6156f70a5fb4e36af2fb11276e4f4d18e3fb796b1b459e8ff5893922`
+  - `src/mobile` (533 files, 0 fail, `NOT_APPLICABLE` for Magnitude): `ev_53dc54bc414cf11cd2b920146b0cd3ab8b75fc8fd5a126a5bedc7bd12e3a929b`
+  - *(Native Tauri Rust host `src-tauri/src/`, 229 files: `NOT_APPLICABLE` for Magnitude's Python MCP server.)*
+- **Focused 6-module REA Evidence:** `ev_00679b2d6218764312acb1ab507450c5d2ec987052e78cd626bb31719ce7c3e0` (root SHA-256 `cd6de4e44a5e2d2f7508551c451b73efcde806c6fdd590c8e19378b50d5b350a`, 6 upstream modules, 0 parse failures).
+- **Implemented & unit-verified slices:**
+  - **Import deduplication (RS-04):** `transcript_fingerprint` + `SessionStore.find_session_by_fingerprint` + `skipped_duplicates` in `magnitude_import_conversation`.
+  - **Live persona fallback (PR-01):** `resolve_persona_instructions` wired into `magnitude_send_message` with `"live" | "fallback" | "none"` resolution.
+  - **Policy & audit trail (PE-01):** `evaluate_tool_policy`, `resolve_permission_level` (`"allow" | "ask" | "deny"`), `PolicyAuditStore` wired into `run_agent_turn`, and `magnitude_list_policy_audit`.
+- **Remaining open gaps:** Interactive `ask` approval queue, per-persona sampling presets, semantic memory retrieval, media/attachment export, and interactive MCP host / live-model parity.
