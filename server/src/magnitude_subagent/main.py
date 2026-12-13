@@ -384,11 +384,23 @@ def create_server(
 
     @server.tool()
     async def magnitude_save_project_memory(
-        workspace: str, title: str, content: str, source: str, memory_id: str | None = None,
+        workspace: str,
+        title: str,
+        content: str,
+        source: str,
+        memory_id: str | None = None,
+        source_conversation_id: str | None = None,
     ) -> dict[str, Any]:
         """Save or replace an explicit local memory in the supplied absolute workspace."""
         try:
-            saved_id = memory.save(workspace, title, content, source, memory_id)
+            saved_id = memory.save(
+                workspace,
+                title,
+                content,
+                source,
+                memory_id,
+                source_conversation_id=source_conversation_id,
+            )
         except ValueError as exc:
             return _error_payload("invalid_memory", str(exc))
         except KeyError:

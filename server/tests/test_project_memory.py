@@ -2,13 +2,32 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from magnitude_subagent.agent_runner import SessionStore
+from magnitude_subagent.main import create_server
 from magnitude_subagent.project_memory import ProjectMemory
+
+
+def _extract_payload(call_result) -> dict:
+    if isinstance(call_result, dict):
+        return call_result
+    if isinstance(call_result, tuple) and len(call_result) == 2 and isinstance(call_result[1], dict):
+        return call_result[1]
+    if isinstance(call_result, list) and call_result:
+        text = getattr(call_result[0], "text", None)
+        if isinstance(text, str):
+            return json.loads(text)
+    if hasattr(call_result, "structuredContent") and isinstance(call_result.structuredContent, dict):
+        return call_result.structuredContent
+    if hasattr(call_result, "content") and call_result.content:
+        return json.loads(call_result.content[0].text)
+    raise AssertionError(f"Unexpected call_tool return format: {call_result!r}")
 
 
 def test_project_memory_persists_and_updates_source_conversation_id(tmp_path: Path) -> None:
@@ -113,3 +132,40 @@ def test_project_memory_tfidf_ranking_prefers_rare_terms_and_isolates_workspaces
     ranked = memory.search(str(project), "config quorum", limit=5, ranked=True)
     assert [row["id"] for row in ranked][0] == quorum_id
     assert all("Other quorum" not in row["title"] for row in ranked)
+
+
+@pytest.mark.asyncio
+async def test_mcp_save_and_search_project_memory_persists_source_conversation_id(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    server = create_server(session_store=SessionStore(tmp_path / "state"))
+
+    saved = _extract_payload(
+        await server.call_tool(
+            "magnitude_save_project_memory",
+            {
+                "workspace": str(workspace),
+                "title": "MCP provenance note",
+                "content": "Decision made during conversation conv-123.",
+                "source": "subagent",
+                "source_conversation_id": "conv-123",
+            },
+        )
+    )
+    assert saved["status"] == "ok"
+    memory_id = saved["memory_id"]
+
+    found = _extract_payload(
+        await server.call_tool(
+            "magnitude_search_project_memory",
+            {
+                "workspace": str(workspace),
+                "query": "conv-123",
+                "limit": 5,
+            },
+        )
+    )
+    assert found["status"] == "ok"
+    assert len(found["memories"]) == 1
+    assert found["memories"][0]["id"] == memory_id
+    assert found["memories"][0]["source_conversation_id"] == "conv-123"
