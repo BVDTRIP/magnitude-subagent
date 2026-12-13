@@ -17,6 +17,7 @@ from google.antigravity.hooks import policy, post_tool_call
 
 from magnitude_subagent.ast_preview import ast_grep_python
 from magnitude_subagent.rtk_filter import rtk_git_status
+from magnitude_subagent.session_export import transcript_fingerprint
 from magnitude_subagent.config_loader import (
     load_allowlisted_mcp_servers,
     resolve_skills_paths,
@@ -192,8 +193,26 @@ class SessionStore:
             except (OSError, ValueError):
                 pass
 
+    def find_session_by_fingerprint(self, fingerprint: str) -> str | None:
+        """Return an existing session ID whose metadata matches `fingerprint`, if any."""
+        if not fingerprint or not self.save_dir.is_dir():
+            return None
+        for meta_file in self.save_dir.glob("*.meta.json"):
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(meta, dict) and meta.get("fingerprint") == fingerprint:
+                conv_id = meta.get("conversation_id") or meta_file.name.removesuffix(".meta.json")
+                return str(conv_id)
+        return None
+
     def import_transcript(self, turns: list[dict[str, str]], title: str | None = None) -> str:
         """Store an inert transcript under a fresh local conversation identifier."""
+        fingerprint = transcript_fingerprint(turns)
+        existing = self.find_session_by_fingerprint(fingerprint)
+        if existing is not None:
+            return existing
         conversation_id = str(uuid4())
         transcript = self._transcript_path(conversation_id)
         metadata = self._meta_path(conversation_id)
@@ -203,9 +222,10 @@ class SessionStore:
                 "mode": "archive",
                 "imported_transcript": True,
                 "title": title,
+                "fingerprint": fingerprint,
                 "turn_count": len(turns),
-                "last_prompt": turns[-1].get("prompt", "")[:140],
-                "last_reply": turns[-1].get("text", "")[:140],
+                "last_prompt": turns[-1].get("prompt", "")[:140] if turns else "",
+                "last_reply": turns[-1].get("text", "")[:140] if turns else "",
             })
         except OSError:
             metadata.unlink(missing_ok=True)

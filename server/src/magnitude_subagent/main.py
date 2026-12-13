@@ -34,7 +34,12 @@ from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.personas import PersonaStore
 from magnitude_subagent.policy_audit import PolicyAuditStore
 from magnitude_subagent.project_memory import ProjectMemory
-from magnitude_subagent.session_export import export_bundle, export_transcript, parse_transcripts
+from magnitude_subagent.session_export import (
+    export_bundle,
+    export_transcript,
+    parse_transcripts,
+    transcript_fingerprint,
+)
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
@@ -227,19 +232,31 @@ def create_server(
             transcripts = parse_transcripts(content)
         except ValueError as exc:
             return _error_payload("invalid_transcript", str(exc))
-        imported = []
+        imported: list[str] = []
+        existing_ids: list[str] = []
+        imported_turns = 0
+        skipped_duplicates = 0
         try:
             for title, turns in transcripts:
+                fingerprint = transcript_fingerprint(turns)
+                existing_id = store.find_session_by_fingerprint(fingerprint)
+                if existing_id is not None:
+                    skipped_duplicates += 1
+                    existing_ids.append(existing_id)
+                    continue
                 imported.append(store.import_transcript(turns, title))
+                imported_turns += len(turns)
         except OSError:
             for conversation_id in imported:
                 store.delete_session(conversation_id)
             return _error_payload("session_store_unavailable", "The transcript could not be saved.")
+        primary_id = imported[0] if imported else (existing_ids[0] if existing_ids else None)
         return {
             "status": "ok",
-            "conversation_id": imported[0],
+            "conversation_id": primary_id,
             "conversation_ids": imported,
-            "turn_count": sum(len(turns) for _, turns in transcripts),
+            "skipped_duplicates": skipped_duplicates,
+            "turn_count": imported_turns,
         }
 
     def _read_export(conversation_id: str) -> tuple[str | None, list[dict[str, Any]]]:

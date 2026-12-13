@@ -136,8 +136,14 @@ def _parse_messages(messages: object, *, upstream: bool) -> list[dict[str, str]]
 
 def transcript_fingerprint(turns: list[dict[str, str]]) -> str:
     """Return a deterministic lowercase SHA-256 hex digest for normalized (role, content) turns."""
+    normalized: list[list[str]] = []
+    for turn in turns:
+        if "role" in turn and "content" in turn:
+            normalized.append([turn["role"], turn["content"]])
+        else:
+            normalized.extend([m["role"], m["content"]] for m in _messages([turn]))
     canonical = json.dumps(
-        [[t["role"], t["content"]] for t in turns],
+        normalized,
         ensure_ascii=False,
         separators=(",", ":"),
     )
