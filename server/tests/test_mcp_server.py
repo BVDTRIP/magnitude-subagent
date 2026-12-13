@@ -1406,3 +1406,41 @@ def test_persona_store_auto_migrates_legacy_sqlite_schema(tmp_path):
     assert new_persona["temperature"] == 0.6
     assert new_persona["top_p"] == 0.95
     assert [row["id"] for row in store.list()] == ["legacy-1", new_persona["id"]]
+
+
+@pytest.mark.asyncio
+async def test_complete_text_forwards_sampling_hints_and_preserves_qwen_default(respx_mock, monkeypatch):
+    monkeypatch.setattr("magnitude_subagent.magnitude_client.getproxies", lambda: {})
+    url = "http://127.0.0.1:10100/inference/v1"
+    qwen = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+    route = respx_mock.post(f"{url}/chat/completions").respond(json={
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+    })
+    client = MagnitudeClient(base_url=url)
+
+    # 1. Pinned Qwen GGUF defaults to temperature=0 when temperature is None, omitting top_p.
+    assert await client.complete_text(qwen, "Hi", "Be brief.") == "ok"
+    payload1 = json.loads(route.calls.last.request.content)
+    assert payload1["temperature"] == 0
+    assert "top_p" not in payload1
+
+    # 2. Explicit temperature and top_p override defaults on Qwen GGUF.
+    assert await client.complete_text(
+        qwen, "Hi", "Be brief.", temperature=0.45, top_p=0.9,
+    ) == "ok"
+    payload2 = json.loads(route.calls.last.request.content)
+    assert payload2["temperature"] == 0.45
+    assert payload2["top_p"] == 0.9
+
+    # 3. Other models omit sampling hints unless explicitly provided.
+    assert await client.complete_text("other-model", "Hi", "Be brief.") == "ok"
+    payload3 = json.loads(route.calls.last.request.content)
+    assert "temperature" not in payload3
+    assert "top_p" not in payload3
+
+    assert await client.complete_text(
+        "other-model", "Hi", "Be brief.", temperature=0.7, top_p=0.85,
+    ) == "ok"
+    payload4 = json.loads(route.calls.last.request.content)
+    assert payload4["temperature"] == 0.7
+    assert payload4["top_p"] == 0.85
