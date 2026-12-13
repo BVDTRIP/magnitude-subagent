@@ -54,6 +54,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_validate_json_summary",
         "magnitude_load_model",
         "magnitude_list_personas",
+        "magnitude_list_policy_audit",
         "magnitude_export_conversation",
         "magnitude_export_conversations",
         "magnitude_import_conversation",

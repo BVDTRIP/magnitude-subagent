@@ -32,6 +32,7 @@ from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.personas import PersonaStore
+from magnitude_subagent.policy_audit import PolicyAuditStore
 from magnitude_subagent.project_memory import ProjectMemory
 from magnitude_subagent.session_export import export_bundle, export_transcript, parse_transcripts
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
@@ -97,6 +98,7 @@ def create_server(
     store = session_store or SessionStore()
     memory = ProjectMemory(store.save_dir / "project-memory.sqlite3")
     persona_store = PersonaStore(store.save_dir / "personas.sqlite3")
+    policy_audit = PolicyAuditStore(store.save_dir / "policy-audit.sqlite3")
 
     async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
         return await run_agent_turn(req, store, on_progress=on_progress)
@@ -449,6 +451,17 @@ def create_server(
     async def magnitude_list_personas() -> dict[str, Any]:
         """List built-in and custom instruction profiles for new subagent sessions."""
         return {"status": "ok", **_personas_payload()}
+
+    @server.tool()
+    async def magnitude_list_policy_audit(
+        conversation_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List recent durable tool-policy decisions recorded for this session store."""
+        return {
+            "status": "ok",
+            "events": policy_audit.list_events(conversation_id=conversation_id, limit=limit),
+        }
 
     @server.tool(meta=INLINE_UI_META)
     async def magnitude_invoke_subagent(
