@@ -31,7 +31,7 @@ from magnitude_subagent.rtk_filter import RtkFilterError, filter_output
 from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
-from magnitude_subagent.personas import PersonaStore
+from magnitude_subagent.personas import PERSONAS, PersonaStore, resolve_persona_instructions
 from magnitude_subagent.policy_audit import PolicyAuditStore
 from magnitude_subagent.project_memory import ProjectMemory
 from magnitude_subagent.session_export import (
@@ -43,17 +43,6 @@ from magnitude_subagent.session_export import (
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 
-
-PERSONAS = {
-    "explainer": (
-        "Explainer",
-        "Explain concepts using concrete examples. Define domain terms when they first matter.",
-    ),
-    "reviewer": (
-        "Reviewer",
-        "Prioritize verifiable findings, explain their impact, and identify missing evidence.",
-    ),
-}
 
 def _persona_catalog() -> list[dict[str, str]]:
     return [
@@ -578,6 +567,7 @@ def create_server(
                 skills=skills,
                 mcp_servers=mcp_servers,
                 system_instructions=system_instructions,
+                persona_id=persona_id,
                 allow_shell=allow_shell,
                 allow_web=allow_web,
                 max_tool_calls=max_tool_calls,
@@ -826,6 +816,16 @@ def create_server(
                     f"Session metadata for '{conversation_id}' has invalid numeric field: {exc}",
                 )
 
+            raw_persona_id = meta.get("persona_id")
+            persona_id_val = raw_persona_id if isinstance(raw_persona_id, str) else None
+            fallback_instructions = meta.get("system_instructions")
+            try:
+                resolved_instructions, _ = resolve_persona_instructions(
+                    persona_store, persona_id_val, fallback_instructions,
+                )
+            except sqlite3.Error:
+                resolved_instructions = fallback_instructions
+
             req = AgentRunRequest(
                 prompt=message,
                 project_memory_context=memory_context,
@@ -836,7 +836,8 @@ def create_server(
                 profile=profile_val,
                 skills=meta.get("skills"),
                 mcp_servers=meta.get("mcp_servers"),
-                system_instructions=meta.get("system_instructions"),
+                system_instructions=resolved_instructions,
+                persona_id=persona_id_val,
                 allow_shell=bool(meta.get("allow_shell", False)),
                 allow_web=bool(meta.get("allow_web", False)),
                 max_tool_calls=max_tool_calls_val,

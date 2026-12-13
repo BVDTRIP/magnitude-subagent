@@ -11,7 +11,8 @@ import pytest
 
 from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult, SessionStore
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
-from magnitude_subagent.main import create_server
+from magnitude_subagent.main import PERSONAS, create_server
+from magnitude_subagent.personas import PersonaStore, resolve_persona_instructions
 from magnitude_subagent.task_manager import TaskManager
 
 
@@ -981,6 +982,93 @@ async def test_custom_persona_lifecycle_across_server_instances(tmp_path):
         deleted = _extract_payload(await server.call_tool("magnitude_delete_persona", {"persona_id": target}))
         assert deleted["status"] == expected
     assert _extract_payload(await server.call_tool("magnitude_invoke_subagent", request))["error"] == "unknown_persona"
+
+
+def test_resolve_persona_instructions_live_fallback_and_none(tmp_path):
+    persona_store = PersonaStore(tmp_path / "personas.sqlite3")
+
+    builtin_instructions, builtin_source = resolve_persona_instructions(
+        persona_store, "explainer", "Ignored snapshot."
+    )
+    assert builtin_instructions == PERSONAS["explainer"][1]
+    assert builtin_source == "live"
+
+    saved = persona_store.save("Tutor", "Initial live prompt.", None, None)
+    assert resolve_persona_instructions(persona_store, saved["id"], "Snapshot.") == (
+        "Initial live prompt.",
+        "live",
+    )
+
+    persona_store.save("Tutor", "Edited live prompt.", None, saved["id"])
+    assert resolve_persona_instructions(persona_store, saved["id"], "Snapshot.") == (
+        "Edited live prompt.",
+        "live",
+    )
+
+    assert persona_store.delete(saved["id"]) is True
+    assert resolve_persona_instructions(persona_store, saved["id"], "Snapshot.") == (
+        "Snapshot.",
+        "fallback",
+    )
+    assert resolve_persona_instructions(persona_store, saved["id"], None) == (None, "none")
+    assert resolve_persona_instructions(persona_store, None, None) == (None, "none")
+    assert resolve_persona_instructions(persona_store, None, "Snapshot only.") == (
+        "Snapshot only.",
+        "fallback",
+    )
+
+
+@pytest.mark.asyncio
+async def test_send_message_resolves_live_persona_and_falls_back_when_deleted(tmp_path):
+    cid = "22222222-2222-3333-4444-555555555555"
+    store = SessionStore(tmp_path)
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    client.get_active_models = AsyncMock(return_value=["m1"])
+    runner = AsyncMock(return_value=AgentRunResult(conversation_id=cid, model="m1", text="ok"))
+    server = create_server(magnitude_client=client, session_store=store, runner=runner)
+
+    saved = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "Tutor",
+        "instructions": "Initial live prompt.",
+        "model": "m1",
+    }))
+    persona_id = saved["persona"]["id"]
+    store.save_metadata(cid, {
+        "model": "m1",
+        "mode": "chat",
+        "persona_id": persona_id,
+        "system_instructions": "Snapshot prompt.",
+    })
+
+    await server.call_tool("magnitude_save_persona", {
+        "persona_id": persona_id,
+        "name": "Tutor",
+        "instructions": "Edited live prompt.",
+        "model": "m1",
+    })
+    resumed_live = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid,
+        "message": "Continue.",
+    }))
+    assert resumed_live["status"] == "completed", resumed_live
+    live_req = runner.await_args.args[0]
+    assert live_req.system_instructions == "Edited live prompt."
+    assert live_req.persona_id == persona_id
+
+    deleted = _extract_payload(await server.call_tool("magnitude_delete_persona", {
+        "persona_id": persona_id,
+    }))
+    assert deleted["status"] == "ok"
+
+    resumed_fallback = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid,
+        "message": "Continue after delete.",
+    }))
+    assert resumed_fallback["status"] == "completed", resumed_fallback
+    fallback_req = runner.await_args.args[0]
+    assert fallback_req.system_instructions == "Snapshot prompt."
+    assert fallback_req.persona_id == persona_id
 
 @pytest.mark.asyncio
 async def test_project_memory_persists_and_scopes_all_operations(tmp_path):
