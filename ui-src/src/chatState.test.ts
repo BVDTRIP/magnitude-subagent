@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   isTerminalCancellationResult,
+  classifyDownloadFileOutcome,
   classifyToolPayloadOutcome,
   createPartialTurn,
   computeNextPollDelayMs,
@@ -15,9 +16,53 @@ import {
   restoreDraftOnFailure,
   shortModel,
   summarizeArgsTarget,
+  toggleConversationExportSelection,
+  updateConversationExportSelection,
   type SessionSummary,
   type Turn,
 } from './chatState';
+
+describe('toggleConversationExportSelection', () => {
+  it('adds and removes a conversation ID without duplicates', () => {
+    expect(toggleConversationExportSelection([], 'c1', true)).toEqual(['c1']);
+    expect(toggleConversationExportSelection(['c1'], 'c1', true)).toEqual(['c1']);
+    expect(toggleConversationExportSelection(['c1', 'c2'], 'c1', false)).toEqual(['c2']);
+  });
+
+  it('updates from CheckboxList values while preserving the 100 item cap and removing unchecked values', () => {
+    const selected = Array.from({ length: 100 }, (_, i) => `c${i + 1}`);
+    expect(updateConversationExportSelection(selected, ['c1', 'c101'])).toEqual(['c1', 'c101']);
+    const capped = updateConversationExportSelection(selected, [...selected, 'c101']);
+    expect(capped).toEqual(selected);
+    expect(updateConversationExportSelection(selected, selected.slice(1))).toEqual(selected.slice(1));
+  });
+
+  it('keeps conversations after the hundredth visible while limiting selection to 100', () => {
+    const sessions = Array.from({ length: 125 }, (_, i) => ({
+      conversation_id: `c${i + 1}`,
+      turn_count: 1,
+    }));
+    const visibleIds = sessions.filter(session => (session.turn_count ?? 0) > 0).map(session => session.conversation_id);
+    expect(visibleIds).toHaveLength(125);
+    const selected = visibleIds.slice(0, 100).reduce(
+      (ids, id) => toggleConversationExportSelection(ids, id, true),
+      [] as string[],
+    );
+    expect(selected).toHaveLength(100);
+    const reduced = selected.slice(1);
+    expect(updateConversationExportSelection(reduced, [...reduced, 'c125'])).toEqual(
+      [...reduced, 'c125'],
+    );
+  });
+});
+
+describe('classifyDownloadFileOutcome', () => {
+  it('maps isError true to failed instead of an unproven cancellation and succeeds otherwise', () => {
+    expect(classifyDownloadFileOutcome({ isError: true })).toBe('failed');
+    expect(classifyDownloadFileOutcome({ isError: false })).toBe('success');
+    expect(classifyDownloadFileOutcome({})).toBe('success');
+  });
+});
 
 describe('resolveTargetSessionId', () => {
   const s1: SessionSummary = { conversation_id: 'c1' };

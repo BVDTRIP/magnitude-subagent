@@ -15,29 +15,31 @@ Magnitude exposes a Python MCP server and CLI, with a bundled React chat surface
 
 ## Initial capability migration matrix
 
-Each row identifies a capability family for tracing. The classifications are provisional scope evidence. Expand into one row per observable behavior, with entry point, dependencies, state, permissions, destination implementation, test, evidence and limits.
+The rows below are coarse capability families, not a complete observable-behavior inventory or evidence of parity. Destination state reflects available implementation evidence; detailed per-behavior verification remains open.
 
-| ID | Behavior family | Upstream source anchor | Destination baseline | Equivalence evidence to obtain |
+| ID | Behavior family | Upstream source anchor | Destination state and evidence | Gap and next check |
 |---|---|---|---|---|
-| RT-01 | Tool execution and parallel dispatch | src/api/agents/tool-executor.ts | PARTIALLY_SUPPORTED via agent_runner.py and SDK | Ordering, limits, timeout, cancellation, typed errors |
-| RT-02 | Compaction and checkpoints | src/lib/context-compaction.ts, src/lib/agent-core/checkpoints.ts | PARTIALLY_SUPPORTED via SessionStore | Restart and resume with tool history preserved |
-| AG-01 | Roles and recursive delegation | src/lib/agent-core, src/api/agents | PARTIALLY_SUPPORTED via agent_runner.py | Role choices, child model, budgets and parent policy |
-| PE-01 | Tool approval and permission policy | src/lib/agent-approval-policy.ts, src/lib/approval-queue.ts | PARTIALLY_SUPPORTED via mode and tool caps | No side effect before approval, no privilege escalation |
-| PR-01 | Editable persona profiles | src/components/personas/PersonaPanel.tsx, src/lib/chat-persona.ts | PARTIALLY_SUPPORTED via system_instructions | Persist, select, bind instructions and preserve mode caps |
-| ME-01 | Memory persistence and retrieval | src/stores/memoryStore.ts, src/lib/memory-retrieval.ts | PARTIALLY_SUPPORTED via conversational records | Provenance, project isolation, retrieval and deletion |
-| CH-01 | Proposed workspace changes | src/types/staged-changes.ts, src/lib/diff.ts | PARTIALLY_SUPPORTED via ast_preview.py | Review, apply, conflict handling and rollback |
-| WF-01 | Configurable agent workflows | src/types/agent-workflows.ts, src/lib/workflow-engine.ts | PARTIALLY_SUPPORTED via dedicated review workflow | Trace prompt, tool, condition, loop, input and memory steps |
-| CO-01 | Workspace coding tools | src/api/agents, src-tauri/src/commands | PARTIALLY_SUPPORTED via coding/readonly modes | Plan and review behavior, modifications with valid permissions |
-| SE-01 | Search provider configuration | src/lib/search-providers.ts, src/lib/search-key-vault.ts | Candidate gap, external MCP integrations need comparison | Normalize results, explicit fallback, secure credential storage |
-| MC-01 | Tool registry and MCP | src/api/mcp/tool-registry.ts | PARTIALLY_SUPPORTED via harness_profiles.py and SDK | Discovery, collisions, schema, policy, cancellation |
-| MO-01 | Models and inference | src/api/providers, src/stores/providerStore.ts | PARTIALLY_SUPPORTED via magnitude_client.py and model_catalog.py | Model lifecycle, selection, capabilities and provider behavior |
-| MM-01 | Media generation and assets | src/stores/generationStore.ts, src/api/dynamic-workflow.ts | Candidate gap, check attachments and local vision separately | Backend jobs, output assets, cancellation and reproducibility |
-| UI-01 | Interactive configuration and run monitoring | src/components, src/stores | PARTIALLY_SUPPORTED via ui-src/src | Each control calls a verified backend path |
-| RS-01 | Mobile, voice, cloud and import/export surfaces | src/mobile, src/api/cloud, src/lib/voice | Inventory in progress | Separate device, provider and data-ownership requirements |
+| RT-01 | Tool execution and parallel dispatch | src/api/agents/tool-executor.ts | PARTIALLY_IMPLEMENTED via agent_runner.py and SDK | Ordering, limits, timeout, cancellation, typed errors. |
+| RT-02 | Compaction and checkpoints | src/lib/context-compaction.ts, src/lib/agent-core/checkpoints.ts | PARTIALLY_IMPLEMENTED via SessionStore | Restart and resume with tool history preserved. |
+| AG-01 | Roles and recursive delegation | src/lib/agent-core, src/api/agents | PARTIALLY_IMPLEMENTED via agent_runner.py | Role choices, child model, budgets and parent policy. |
+| PE-01 | Tool approval and permission policy | src/lib/agent-approval-policy.ts, src/lib/approval-queue.ts | PARTIALLY_IMPLEMENTED via mode and tool caps | No side effect before approval; verify no privilege escalation. |
+| PR-01 | Editable persona profiles | src/components/personas/PersonaPanel.tsx, src/lib/chat-persona.ts | PARTIALLY_IMPLEMENTED via MCP/UI; persistence tests recorded below | Host interaction and live parity remain open. |
+| ME-01 | Memory persistence and retrieval | src/stores/memoryStore.ts, src/lib/memory-retrieval.ts | PARTIALLY_IMPLEMENTED via explicit workspace memory MCP/UI | Semantic retrieval, provenance and automatic recall remain open. |
+| CH-01 | Proposed workspace changes | src/types/staged-changes.ts, src/lib/diff.ts | PARTIALLY_IMPLEMENTED via repository ast preview | Review, apply, conflict handling and rollback. |
+| WF-01 | Configurable agent workflows | src/types/agent-workflows.ts, src/lib/workflow-engine.ts | ANALYZED; upstream inventory only | No executable equivalent verified. |
+| CO-01 | Workspace coding tools | src/api/agents, src-tauri/src/commands | PARTIALLY_IMPLEMENTED via coding/readonly modes | Compare Ask/Plan/Implement, tools and review path. |
+| SE-01 | Search provider configuration | src/lib/search-providers.ts, src/lib/search-key-vault.ts | ANALYZED; external MCP overlap unverified | Provider schemas, credential storage, fallback. |
+| MC-01 | Tool registry and MCP | src/api/mcp/tool-registry.ts | PARTIALLY_IMPLEMENTED via harness profiles and SDK | Discovery, collisions, schema, policy, cancellation. |
+| MO-01 | Models and inference | src/api/providers, src/stores/providerStore.ts | PARTIALLY_IMPLEMENTED via model client/catalog | Model lifecycle, selection and capability parity. |
+| MM-01 | Media generation and assets | src/stores/generationStore.ts, src/api/dynamic-workflow.ts | ANALYZED; destination coverage incomplete | Job lifecycle, assets, cancellation, reproducibility. |
+| UI-01 | Interactive configuration and run monitoring | src/components, src/stores | PARTIALLY_IMPLEMENTED via ui-src/src | Verify controls through real MCP path and host. |
+| RS-01 | Mobile, voice, cloud and import/export surfaces | src/mobile, src/api/cloud, src/lib/voice | PARTIALLY_IMPLEMENTED; transcript import/export only | Remote/mobile/voice/backup behaviors unverified. |
+
+**Status vocabulary:** `NOT_ANALYZED`, `ANALYZED`, `ALREADY_SUPPORTED`, `PARTIALLY_IMPLEMENTED`, `IMPLEMENTED`, `UNIT_VERIFIED`, `INTEGRATION_VERIFIED`, `LIVE_VERIFIED`, `PARITY_VERIFIED`, `BLOCKED`, `NOT_APPLICABLE`. These statuses apply per behavior; a family summary cannot be treated as its child behaviors' verification. Detailed row-level inventory is not complete, so no migration progress percentage is defensible.
 
 ## Baseline and evidence
 
-- Magnitude Python on Windows: 382 passed, 6 skipped with warnings treated as errors and a dedicated pytest temporary directory. Default temporary-directory cleanup initially failed with WinError 5. Offline doctor returned ok. UI Vitest passed 72 tests, and TypeScript typecheck exited zero.
+- Magnitude Python on Windows: latest run with a dedicated `--basetemp` passed 387 tests with 10 skipped (`-W error`). Offline doctor returned ok. UI Vitest passed 76 tests, TypeScript typecheck exited zero, Vite build completed, and Astryx doctor reported 25 passes, 0 warnings, 0 failures.
 - Upstream JS test baseline started from the checked-in lockfile. Failures appeared in MCP sandbox and other Windows checks; capture the final suite totals before treating it as comparable. Native and mobile E2E and real-model checks remain open.
 - REA upstream CLI 6.10.1 inspected the release v3.1.6 Windows setup executable. SHA-256 matched the published sums, `2560c6394cff484b868f80575ef8d3c1e1f42a0ec83e2155a6613b8fe4a404a2`. Evidence `ev_9891fcce5d36e7ceca7a8e48dd4a618c511293e400d73e711fa4ed26867b3ef4` covers the root PE only. Child inventory and runtime behavior are open.
 - Graphify covers the destination base (1,017 nodes, 2,623 edges). It resolves SessionStore to agent_runner.py. The promoted Graphify connection does not index upstream. GitNexus local ingestion was started for upstream.
@@ -48,7 +50,7 @@ Each row identifies a capability family for tracing. The classifications are pro
 
 Record source and destination commits, model digest, cache state, hardware, provider and timing basis for any comparison. Verify each feature through the normal public entry point and include negative cases. Test doubles belong in unit and contract checks. Real-model and end-to-end gates require observable execution. Retain the prior data schema until backward compatibility is verified and track changes by local commit. Reverting an implementation commit is insufficient for irreversible data changes, so each data migration needs a tested backup and restore path.
 
-No feature code or licensing changes have been applied. No claims of functional parity or benchmark gains are supported yet.
+The status in this report is evidence for specific slices; new export code and licensing changes have been applied. Functional parity and benchmark gains are not established.
 
 ## Added evidence
 
@@ -253,5 +255,4 @@ and text messages. If a conversation fails validation or the result exceeds
 the import size limit, it returns an error without a partial bundle.
 `magnitude_import_conversation` and the existing import dialog accept the
 same format. The MCP test exports two sessions, imports the result under fresh
-IDs and verifies titles, order and text. Bulk export controls in the chat and
-interactive export/import host verification remain open.
+IDs and verifies titles, order and text. The chat exposes every eligible session in its selection list; its tested production selection update caps chosen IDs at 100. Single-transcript and bundle export share host-download/text-preview delivery. Because `McpUiDownloadFileResult` only exposes `isError?: boolean` and does not distinguish user cancellation from host denial or I/O error, `isError: true` maps to `failed` rather than an unproven `cancelled` state. Failed operations retain the dialog and selection for retry; success closes it. Unit coverage includes 125 visible session IDs, selecting the 125th after making room, and `classifyDownloadFileOutcome`. Typecheck/build evidence is recorded above; interactive export/import host verification remains open.

@@ -47,8 +47,10 @@ import {
   mergeCompletedTurn,
   newChatDelegationArgs,
   sessionDelegationLabel,
+  classifyDownloadFileOutcome,
   type ChatDelegation,
   type ChatPanel,
+  type ConversationExportResult,
   resolveInitialColorMode,
   resolveTargetSessionId,
   restoreDraftOnFailure,
@@ -644,35 +646,65 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     await refreshSessions(true, false);
   }, [handleSelectSession, refreshSessions]);
 
+  const deliverExport = async (
+    app: NonNullable<typeof appRef.current>,
+    result: Record<string, any> | null,
+  ): Promise<ConversationExportResult> => {
+    if (!result || result.status !== 'ok' || typeof result.content !== 'string'
+        || typeof result.filename !== 'string' || typeof result.mime_type !== 'string') {
+      throw new Error(result?.detail || 'The server did not return an export.');
+    }
+    if (!app.getHostCapabilities()?.downloadFile) {
+      setExportPreview({ filename: result.filename, content: result.content });
+      return 'success';
+    }
+    const outcome = await app.downloadFile({ contents: [{
+      type: 'resource',
+      resource: {
+        uri: 'file:///' + encodeURIComponent(result.filename),
+        mimeType: result.mime_type,
+        text: result.content,
+      },
+    }] });
+    if (classifyDownloadFileOutcome(outcome) === 'failed') {
+      setErrorText('The host could not complete the download (declined, cancelled, or failed).');
+      return 'failed';
+    }
+    return 'success';
+  };
+
   const handleExportSession = useCallback(async (format: 'json' | 'markdown') => {
     const app = appRef.current;
-    const conversationId = selectedIdRef.current;
-    if (!app || !conversationId || exportingSession || activeTaskRef.current || sendingRef.current) return;
+    if (!app || !selectedIdRef.current || exportingSession || activeTaskRef.current || sendingRef.current) return;
     setExportingSession(true);
     setErrorText(null);
     try {
       const result = extractResultPayload(await app.callServerTool({
-        name: 'magnitude_export_conversation', arguments: { conversation_id: conversationId, format },
+        name: 'magnitude_export_conversation', arguments: { conversation_id: selectedIdRef.current, format },
       }));
-      if (result?.status !== 'ok' || typeof result.content !== 'string'
-          || typeof result.filename !== 'string' || typeof result.mime_type !== 'string') {
-        throw new Error(result?.detail || 'The server did not return a transcript.');
-      }
-      if (!app.getHostCapabilities()?.downloadFile) {
-        setExportPreview({ filename: result.filename, content: result.content });
-        return;
-      }
-      const outcome = await app.downloadFile({ contents: [{
-        type: 'resource',
-        resource: {
-          uri: 'file:///' + encodeURIComponent(result.filename),
-          mimeType: result.mime_type,
-          text: result.content,
-        },
-      }] });
-      if (outcome.isError) setErrorText('The download was cancelled or declined by the host.');
+      await deliverExport(app, result);
     } catch (reason) {
       setErrorText(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setExportingSession(false);
+    }
+  }, [exportingSession]);
+
+  const handleExportConversations = useCallback(async (conversationIds: string[]): Promise<ConversationExportResult> => {
+    const app = appRef.current;
+    const selectedIds = [...conversationIds];
+    if (!app || selectedIds.length < 1 || selectedIds.length > 100 || exportingSession
+        || activeTaskRef.current || sendingRef.current) return 'failed';
+    setExportingSession(true);
+    setErrorText(null);
+    try {
+      const result = extractResultPayload(await app.callServerTool({
+        name: 'magnitude_export_conversations', arguments: { conversation_ids: selectedIds },
+      }));
+      return await deliverExport(app, result);
+    } catch (reason) {
+      setErrorText(reason instanceof Error ? reason.message : String(reason));
+      return 'failed';
     } finally {
       setExportingSession(false);
     }
@@ -851,6 +883,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               onDeleteSession={handleDeleteSession}
               onImportSession={() => setImportOpen(true)}
               onExportSession={handleExportSession}
+              onExportConversations={handleExportConversations}
               exportingSession={exportingSession}
               onRefreshSessions={() => refreshSessions(true)}
               activePanel={activePanel}
