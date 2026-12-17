@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { AlertDialog } from '@astryxdesign/core/AlertDialog';
+import { Dialog } from '@astryxdesign/core/Dialog';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
+import { CheckboxList, CheckboxListItem } from '@astryxdesign/core/CheckboxList';
 import { DropdownMenu } from '@astryxdesign/core/DropdownMenu';
 import { Icon } from '@astryxdesign/core/Icon';
 import { HStack, LayoutHeader, VStack } from '@astryxdesign/core/Layout';
@@ -17,7 +19,8 @@ import {
   TrashIcon,
 } from '@heroicons/react/24/outline';
 
-import { chatDelegationChoices, shortModel, type ChatDelegation, type ChatPanel, type InstalledModel, type SessionSummary } from '../chatState';
+import { chatDelegationChoices, shortModel, updateConversationExportSelection, type ChatDelegation, type ChatPanel, type ConversationExportResult, type InstalledModel, type SessionSummary } from '../chatState';
+import { PersonaEditor, type ChatPersona } from './PersonaEditor';
 import { modelLoadAllowed, modelStatusLabel } from '../modelCatalog';
 
 export interface ChatHeaderProps {
@@ -33,10 +36,19 @@ export interface ChatHeaderProps {
   newChatDelegation: ChatDelegation;
   onChangeNewChatDelegation: (choice: ChatDelegation) => void;
   sessionDelegation: string;
+  personas: ChatPersona[];
+  onMutatePersona: React.ComponentProps<typeof PersonaEditor>['mutate'];
+  personaError: string | null;
+  newChatPersonaId: string | null;
+  onChangeNewChatPersona: (id: string | null) => void;
   onSelectModel: (modelId: string) => void | Promise<void>;
   onSelectSession: (conversationId: string) => void | Promise<void>;
   onNewChat: () => void;
   onDeleteSession: () => void | Promise<void>;
+  onImportSession: () => void;
+  onExportSession: (format: 'json' | 'markdown') => void | Promise<void>;
+  onExportConversations: (conversationIds: string[]) => Promise<ConversationExportResult>;
+  exportingSession: boolean;
   onRefreshSessions: () => void | Promise<void>;
   activePanel: ChatPanel;
   onSelectPanel: (panel: ChatPanel) => void;
@@ -63,16 +75,29 @@ export function ChatHeader({
   newChatDelegation,
   onChangeNewChatDelegation,
   sessionDelegation,
+  personas,
+  personaError,
+  onMutatePersona,
+  newChatPersonaId,
+  onChangeNewChatPersona,
   onSelectModel,
   onSelectSession,
   onNewChat,
   onDeleteSession,
+  onImportSession,
+  onExportSession,
+  onExportConversations,
+  exportingSession,
   onRefreshSessions,
   activePanel,
   onSelectPanel,
 }: ChatHeaderProps) {
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isBundleExportOpen, setIsBundleExportOpen] = useState(false);
+  const [bundleSelection, setBundleSelection] = useState<string[]>([]);
+  const [editingPersona, setEditingPersona] = useState<ChatPersona | null | undefined>();
+  const selectedPersona = personas.find(persona => persona.id === newChatPersonaId);
 
   const statusDotVariant =
     magnitudeStatus === 'ok' ? 'success' : magnitudeStatus === 'error' ? 'error' : 'neutral';
@@ -133,6 +158,8 @@ export function ChatHeader({
           <HStack gap={1} align="center" wrap="wrap">
             <Button label={activePanel === "models" ? "Back to chat" : "Models"} size="sm" variant="ghost" onClick={() => onSelectPanel(activePanel === "models" ? "chat" : "models")} />
             <Button label={activePanel === "integrations" ? "Back to chat" : "Integrations"} size="sm" variant="ghost" onClick={() => onSelectPanel(activePanel === "integrations" ? "chat" : "integrations")} />
+            <Button label={activePanel === 'memory' ? 'Back to chat' : 'Project memory'} size="sm" variant="ghost" onClick={() => onSelectPanel(activePanel === 'memory' ? 'chat' : 'memory')} />
+            <Button label={activePanel === 'workspace' ? 'Back to chat' : 'Workspace'} size="sm" variant="ghost" onClick={() => onSelectPanel(activePanel === 'workspace' ? 'chat' : 'workspace')} />
             <StatusDot variant={statusDotVariant} label={statusDotLabel} isPulsing={isBusy} />
             {magnitudeStatus === 'ok' && modelMenuItems.length > 0 && !isBusy ? (
               <DropdownMenu
@@ -185,6 +212,28 @@ export function ChatHeader({
               isDisabled={isBusy}
               onClick={onNewChat}
             />
+            <Button label="Import" variant="ghost" size="sm" isDisabled={isBusy} onClick={onImportSession} />
+            {sessions.length > 0 && (
+              <Button
+                label="Export multiple"
+                size="sm"
+                variant="ghost"
+                isDisabled={isBusy || exportingSession}
+                onClick={() => {
+                  setBundleSelection([]);
+                  setIsBundleExportOpen(true);
+                }}
+              />
+            )}
+            {selectedConversationId && (
+              <DropdownMenu
+                button={{ label: 'Export', size: 'sm', variant: 'ghost', isDisabled: isBusy || exportingSession }}
+                items={[
+                  { label: 'JSON', onClick: () => void onExportSession('json') },
+                  { label: 'Markdown', onClick: () => void onExportSession('markdown') },
+                ]}
+              />
+            )}
             {selectedConversationId && (
               <Button
                 label="Delete session"
@@ -227,7 +276,37 @@ export function ChatHeader({
               }))}
             />
           )}
+          {!selectedConversationId && personas.length > 0 && (
+            <DropdownMenu
+              button={{
+                label: 'Persona: ' + (selectedPersona?.name ?? 'Default'),
+                tooltip: 'Select a persona for the new chat',
+                size: 'sm',
+                variant: 'secondary',
+                isDisabled: isBusy,
+              }}
+              items={[
+                { label: 'Default', onClick: () => onChangeNewChatPersona(null) },
+                ...personas.map(persona => ({
+                  label: persona.name,
+                  onClick: () => onChangeNewChatPersona(persona.id),
+                })),
+              ]}
+            />
+          )}
+          {!selectedConversationId && personas.length > 0 && !personaError && (
+            <>
+              <Button label="New persona" size="sm" variant="ghost" isDisabled={isBusy} onClick={() => setEditingPersona(null)} />
+              {selectedPersona?.id.startsWith('custom-') && (
+                <Button label="Edit persona" size="sm" variant="ghost" isDisabled={isBusy} onClick={() => setEditingPersona(selectedPersona)} />
+              )}
+            </>
+          )}
         </HStack>
+
+        {!selectedConversationId && personaError && (
+          <Text size="sm" color="secondary">{personaError}</Text>
+        )}
 
         {(metaMode || metaWorkspace) && (
           <HStack gap={2} align="center" wrap="wrap">
@@ -244,6 +323,38 @@ export function ChatHeader({
         )}
       </VStack>
 
+      {editingPersona !== undefined && (
+        <PersonaEditor persona={editingPersona} onClose={() => setEditingPersona(undefined)} mutate={onMutatePersona} />
+      )}
+
+      {isBundleExportOpen && (
+        <Dialog isOpen purpose="form" onOpenChange={open => { if (!open && !exportingSession) setIsBundleExportOpen(false); }}>
+          <VStack gap={2}>
+            <Heading level={4}>Export conversations</Heading>
+            <Text size="sm" color="secondary">Select up to 100 saved conversations with messages.</Text>
+            <HStack gap={2}>
+              <Button label="Select all" size="sm" variant="secondary" isDisabled={exportingSession}
+                onClick={() => setBundleSelection(sessions.filter(s => (s.turn_count ?? 0) > 0).slice(0, 100).map(s => s.conversation_id))} />
+              <Button label="Clear" size="sm" variant="ghost" isDisabled={exportingSession} onClick={() => setBundleSelection([])} />
+            </HStack>
+            <CheckboxList label="Conversations" description={`${bundleSelection.length} of 100 selected`} value={bundleSelection}
+              isDisabled={exportingSession} onChange={ids => setBundleSelection(updateConversationExportSelection(bundleSelection, ids))} density="compact" hasDividers>
+              {sessions.filter(s => (s.turn_count ?? 0) > 0).map(s => (
+                <CheckboxListItem key={s.conversation_id} value={s.conversation_id}
+                  label={`${s.mode || 'chat'} · ${s.turn_count ?? 0} turns · ${(s.last_prompt || s.conversation_id).slice(0, 42)}`} />
+              ))}
+            </CheckboxList>
+            <HStack gap={2} justify="end">
+              <Button label="Cancel" variant="secondary" isDisabled={exportingSession} onClick={() => setIsBundleExportOpen(false)} />
+              <Button label="Export JSON" isLoading={exportingSession} isDisabled={bundleSelection.length === 0 || exportingSession}
+                onClick={async () => {
+                  const result = await onExportConversations(bundleSelection);
+                  if (result === 'success') setIsBundleExportOpen(false);
+                }} />
+            </HStack>
+          </VStack>
+        </Dialog>
+      )}
       <AlertDialog
         isOpen={isDeleteDialogOpen && Boolean(selectedConversationId)}
         onOpenChange={(open) => {

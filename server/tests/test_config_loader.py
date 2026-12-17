@@ -126,7 +126,8 @@ def test_mcp_allowlist_expands_plugin_root_variable(tmp_path):
         )
     )
     servers = load_allowlisted_mcp_servers(
-        ["rea-craft"], global_mcp_config=cfg, plugins_dir=tmp_path / "plugins"
+        ["rea-craft"], global_mcp_config=cfg, plugins_dir=tmp_path / "plugins",
+        config_json=cfg,
     )
     assert len(servers) == 1
     assert servers[0].args == [f"{plugin_dir}/dist/cli.js"]

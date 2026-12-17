@@ -129,10 +129,19 @@ class MagnitudeClient:
     def supports_summary_constraint(self, model: str) -> bool:
         return self.base_url == DEFAULT_BASE_URL and model == QWEN35_4B_GGUF
 
-    async def complete_text(self, model: str, prompt: str, instruction: str, *, constrain_summary: bool = False) -> str:
+    async def complete_text(
+        self,
+        model: str,
+        prompt: str,
+        instruction: str,
+        *,
+        constrain_summary: bool = False,
+        temperature: float | None = None,
+        top_p: float | None = None,
+    ) -> str:
         """One bounded text-only completion; no SDK, tool definitions, or dispatch."""
         base_url = self.validate_text_endpoint()
-        request = {
+        request: dict[str, Any] = {
             "model": model,
             "messages": [
                 {"role": "system", "content": instruction},
@@ -142,6 +151,10 @@ class MagnitudeClient:
         }
         if base_url == DEFAULT_BASE_URL and model == QWEN35_4B_GGUF:
             request.update(reasoning_effort="none", max_tokens=768, temperature=0)
+        if temperature is not None:
+            request["temperature"] = temperature
+        if top_p is not None:
+            request["top_p"] = top_p
         if constrain_summary:
             if not self.supports_summary_constraint(model):
                 raise MagnitudeError("unsupported_summary_constraint", "Provider schema was verified only on local Magnitude with the pinned Qwen GGUF.")
