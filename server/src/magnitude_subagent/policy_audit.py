@@ -1,0 +1,181 @@
+"""Shared tool policy decision contract and minimal durable audit trail."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from .agent_runner import AgentMode, is_destructive_command
+
+PolicyOutcome = Literal["allow", "deny"]
+PermissionLevel = Literal["allow", "ask", "deny"]
+
+_WRITE_TOOLS = frozenset({"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "delete_file"})
+_READ_TOOLS = frozenset({"read_file", "list_dir", "find_by_name", "grep_search", "view_file", "view_file_outline", "view_code_item"})
+_WEB_TOOLS = frozenset({"search_web", "read_url_content", "fetch_url"})
+_SHELL_TOOLS = frozenset({"run_command"})
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    """Normalized decision returned by the shared invocation policy contract."""
+
+    decision: PolicyOutcome
+    rule: str
+    reason: str
+    route: str
+    tool_name: str
+    mode: str
+    timestamp: str
+
+    def to_dict(self) -> dict[str, str]:
+        return asdict(self)
+
+
+def evaluate_tool_policy(
+    tool_name: str,
+    args: dict[str, Any] | None = None,
+    *,
+    mode: AgentMode,
+    allow_shell: bool = False,
+    allow_web: bool = False,
+    route: str = "sdk_tool",
+) -> PolicyDecision:
+    """Evaluate a tool invocation against Magnitude's shared mode and safety policy.
+
+    Returns a deterministic `PolicyDecision` without executing the tool or causing
+    any side effects.
+    """
+    ts = datetime.now(timezone.utc).isoformat()
+    tool = (tool_name or "").strip()
+    tool_args = args if isinstance(args, dict) else {}
+
+    if tool in _SHELL_TOOLS:
+        if not (mode == "coding" and allow_shell):
+            return PolicyDecision("deny", "deny_shell_disabled", "Shell execution is disabled for this mode.", route, tool, mode, ts)
+        if is_destructive_command(tool_args):
+            return PolicyDecision("deny", "deny_destructive_shell", "Command matched the destructive shell denylist.", route, tool, mode, ts)
+        return PolicyDecision("allow", "allow_shell_sandbox", "Shell execution permitted under coding sandbox.", route, tool, mode, ts)
+
+    if tool in _WEB_TOOLS:
+        if not allow_web:
+            return PolicyDecision("deny", "deny_web_disabled", "Web tools are disabled for this run.", route, tool, mode, ts)
+        return PolicyDecision("allow", "allow_web_enabled", "Web tool permitted.", route, tool, mode, ts)
+
+    if mode == "chat" and (tool in _WRITE_TOOLS or tool in _READ_TOOLS):
+        return PolicyDecision("deny", "deny_chat_mode", "Workspace file tools are disabled in chat mode.", route, tool, mode, ts)
+
+    if mode == "readonly" and tool in _WRITE_TOOLS:
+        return PolicyDecision("deny", "deny_readonly_mode", "Write tools are disabled in readonly mode.", route, tool, mode, ts)
+
+    return PolicyDecision("allow", "allow_mode_cap", "Tool permitted by active mode policy.", route, tool, mode, ts)
+
+
+def resolve_permission_level(
+    tool_name: str,
+    args: dict[str, Any] | None = None,
+    *,
+    mode: AgentMode,
+    allow_shell: bool = False,
+    allow_web: bool = False,
+) -> PermissionLevel:
+    """Resolve a three-level (`allow`/`ask`/`deny`) permission level for a tool call."""
+    decision = evaluate_tool_policy(
+        tool_name,
+        args,
+        mode=mode,
+        allow_shell=allow_shell,
+        allow_web=allow_web,
+    )
+    if decision.decision == "deny":
+        return "deny"
+    if decision.tool_name in _WRITE_TOOLS or decision.tool_name in _SHELL_TOOLS:
+        return "ask"
+    return "allow"
+
+
+class PolicyAuditStore:
+    """Minimal durable SQLite audit trail for tool policy decisions."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    @contextmanager
+    def _connect(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS policy_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT,
+                    route TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    rule TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    timestamp TEXT NOT NULL
+                )
+            """)
+            yield db
+
+    def record(self, decision: PolicyDecision, conversation_id: str | None = None) -> dict[str, Any]:
+        with self._connect() as db:
+            cur = db.execute(
+                """
+                INSERT INTO policy_audit
+                    (conversation_id, route, tool_name, mode, decision, rule, reason, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    conversation_id,
+                    decision.route,
+                    decision.tool_name,
+                    decision.mode,
+                    decision.decision,
+                    decision.rule,
+                    decision.reason,
+                    decision.timestamp,
+                ),
+            )
+            return {
+                "id": cur.lastrowid,
+                "conversation_id": conversation_id,
+                **decision.to_dict(),
+            }
+
+    def list_events(
+        self,
+        *,
+        conversation_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clamped = max(1, min(int(limit), 200))
+        with self._connect() as db:
+            if conversation_id:
+                rows = db.execute(
+                    """
+                    SELECT id, conversation_id, route, tool_name, mode, decision, rule, reason, timestamp
+                    FROM policy_audit
+                    WHERE conversation_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (conversation_id, clamped),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """
+                    SELECT id, conversation_id, route, tool_name, mode, decision, rule, reason, timestamp
+                    FROM policy_audit
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (clamped,),
+                ).fetchall()
+            return [dict(row) for row in rows]

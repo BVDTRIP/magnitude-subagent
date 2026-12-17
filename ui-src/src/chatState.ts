@@ -33,7 +33,7 @@ export interface Turn {
   timestamp?: number;
 }
 
-export type ChatPanel = 'chat' | 'integrations' | 'models';
+export type ChatPanel = 'chat' | 'integrations' | 'models' | 'memory' | 'workspace';
 
 export interface InstalledModel {
   id: string;
@@ -51,10 +51,41 @@ export interface SessionSummary {
   last_prompt?: string;
 }
 
+export type ConversationExportResult = 'success' | 'failed';
+
+/**
+ * MCP Apps `McpUiDownloadFileResult` only defines `isError?: boolean` and does
+ * not distinguish user cancellation from host denial or I/O failure.
+ */
+export function classifyDownloadFileOutcome(
+  outcome: { isError?: boolean } | null | undefined,
+): ConversationExportResult {
+  return outcome?.isError ? 'failed' : 'success';
+}
+
+export function updateConversationExportSelection(selectedIds: string[], requestedIds: string[]): string[] {
+  const next: string[] = [];
+  for (const id of requestedIds) {
+    if (!next.includes(id) && next.length < 100) next.push(id);
+  }
+  return next;
+}
+
+export function toggleConversationExportSelection(
+  selectedIds: string[],
+  conversationId: string,
+  checked: boolean,
+): string[] {
+  if (!checked) return selectedIds.filter(id => id !== conversationId);
+  if (selectedIds.includes(conversationId) || selectedIds.length >= 100) return selectedIds;
+  return [...selectedIds, conversationId];
+}
+
 export interface MismatchRetryState {
   conversationId: string;
   message: string;
   expectedModel: string;
+  projectMemoryQuery?: string;
 }
 
 export interface ComposerStatus {
