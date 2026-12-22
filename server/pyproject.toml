@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-planner = ["pydantic-ai-slim[openai]==2.81.0"]
+planner = ["pydantic-ai-slim[openai]==2.82.0"]
 
 [project.scripts]
 magnitude-subagent = "magnitude_subagent.main:run"
