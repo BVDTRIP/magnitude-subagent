@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@astryxdesign/cli": "0.7.23",
-    "@astryxdesign/core": "0.7.23",
+    "@astryxdesign/core": "0.7.29",
     "@astryxdesign/theme-neutral": "0.7.23",
     "@heroicons/react": "^2.2.0",
     "@modelcontextprotocol/ext-apps": "^2.0.4",
