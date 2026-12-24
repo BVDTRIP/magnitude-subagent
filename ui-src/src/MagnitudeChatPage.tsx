@@ -19,14 +19,22 @@ import {
   ChatLayout,
 } from '@astryxdesign/core/Chat';
 import { Banner } from '@astryxdesign/core/Banner';
+import { Dialog } from '@astryxdesign/core/Dialog';
+import { Text } from '@astryxdesign/core/Text';
+import { TextArea } from '@astryxdesign/core/TextArea';
+import { TextInput } from '@astryxdesign/core/TextInput';
 import { Button } from '@astryxdesign/core/Button';
 import { useToast } from '@astryxdesign/core/Toast';
 
 import { createResponseGate } from './responseGate';
 import { themes, defaultThemeSlug } from './astryx-themes';
+import type { ChatPersona } from './components/PersonaEditor';
+import { TranscriptImportDialog } from './components/TranscriptImportDialog';
 import { ChatHeader } from './components/ChatHeader';
+import { ProjectMemoryPanel, type MemoryTool } from './components/ProjectMemoryPanel';
 import { IntegrationsPanel } from './components/IntegrationsPanel';
 import { ModelCatalogPanel } from './components/ModelCatalogPanel';
+import { WorkspacePanel } from './components/WorkspacePanel';
 import { ChatTranscript } from './components/ChatTranscript';
 import { LiveRunBanner } from './components/LiveRunBanner';
 import {
@@ -40,8 +48,10 @@ import {
   mergeCompletedTurn,
   newChatDelegationArgs,
   sessionDelegationLabel,
+  classifyDownloadFileOutcome,
   type ChatDelegation,
   type ChatPanel,
+  type ConversationExportResult,
   resolveInitialColorMode,
   resolveTargetSessionId,
   restoreDraftOnFailure,
@@ -96,7 +106,15 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [mismatchRetry, setMismatchRetry] = useState<MismatchRetryState | null>(null);
   const [retryingMismatch, setRetryingMismatch] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
+  const [importOpen, setImportOpen] = useState(false);
+  const [exportingSession, setExportingSession] = useState(false);
+  const [exportPreview, setExportPreview] = useState<{ filename: string; content: string } | null>(null);
+  const [newChatWorkspace, setNewChatWorkspace] = useState('');
+  const [memoryDraft, setMemoryDraft] = useState<{ conversationId: string | null; query: string } | null>(null);
   const [activePanel, setActivePanel] = useState<ChatPanel>('chat');
+  const [personaError, setPersonaError] = useState<string | null>(null);
+  const [personas, setPersonas] = useState<ChatPersona[]>([]);
+  const [newChatPersonaId, setNewChatPersonaId] = useState<string | null>(null);
   const [newChatDelegation, setNewChatDelegation] = useState<ChatDelegation>('off');
   const loadIntegrations = useCallback(async () => {
     const app = appRef.current;
@@ -117,6 +135,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const cancelRequestRef = useRef<object | null>(null);
 
   const updateSelection = useCallback((conversationId: string | null) => {
+    setMemoryDraft(current => current?.conversationId === conversationId ? current : null);
     if (selectedIdRef.current !== conversationId) {
       selectedIdRef.current = conversationId;
       setSelectedConversationId(conversationId);
@@ -225,6 +244,11 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
           setErrorText(data.magnitude.detail || data.magnitude.error);
         }
 
+        const nextPersonas = Array.isArray(data.personas) ? data.personas : [];
+        setPersonas(nextPersonas);
+        setPersonaError(typeof data.persona_error === 'string' ? data.persona_error : null);
+        setNewChatPersonaId(current => nextPersonas.some(persona => persona.id === current) ? current : null);
+
         const nextSessions: SessionSummary[] = Array.isArray(data.sessions) ? data.sessions : [];
         setSessions(nextSessions);
 
@@ -258,8 +282,35 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     [beginRun, loadSession, refreshGate, runGate, selectionGate, updateSelection],
   );
 
+  const callProjectMemory = useCallback(async (name: MemoryTool, args: Record<string, unknown>) => {
+    const app = appRef.current;
+    if (!app) throw new Error('The chat is disconnected.');
+    const result = extractResultPayload(await app.callServerTool({ name, arguments: args }));
+    if (result?.status !== 'ok') throw new Error(result?.detail || 'The server did not confirm the memory operation.');
+    return result;
+  }, []);
+
+  const callWorkspaceTool = useCallback(async (name: string, args: Record<string, unknown>) => {
+    const app = appRef.current;
+    if (!app) throw new Error('The chat is disconnected.');
+    return extractResultPayload(await app.callServerTool({ name, arguments: args }));
+  }, []);
+
+  const mutatePersona = useCallback(async (
+    tool: 'magnitude_save_persona' | 'magnitude_delete_persona',
+    args: Record<string, unknown>,
+  ) => {
+    const app = appRef.current;
+    if (!app) throw new Error('The chat is disconnected.');
+    const result = extractResultPayload(await app.callServerTool({ name: tool, arguments: args }));
+    if (result?.status !== 'ok') {
+      throw new Error(result?.detail || 'The server did not confirm the persona change.');
+    }
+    await refreshSessions(true, false);
+  }, [refreshSessions]);
+
   const applyPayload = useCallback(
-    async (data: Record<string, any>, mayApplyViewSelection = true) => {
+    async (data: Record<string, any>, mayApplyViewSelection = true, projectMemoryQuery?: string) => {
       setErrorText(null);
       const outcome = classifyToolPayloadOutcome(data);
 
@@ -373,6 +424,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
             conversationId: selectedIdRef.current,
             message: failedPrompt,
             expectedModel: String(data.expected_model),
+            projectMemoryQuery,
           });
         } else {
           setMismatchRetry(null);
@@ -588,22 +640,108 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     }
   }, [refreshSessions, runningTaskId, selectedConversationId, selectionGate, showToast, updateSelection]);
 
+  const handleImportSession = useCallback(async (content: string) => {
+    const app = appRef.current;
+    if (!app) throw new Error('The chat is disconnected.');
+    const result = extractResultPayload(await app.callServerTool({
+      name: 'magnitude_import_conversation', arguments: { content },
+    }));
+    if (result?.status !== 'ok' || typeof result.conversation_id !== 'string') {
+      throw new Error(result?.detail || 'The server did not confirm the import.');
+    }
+    await handleSelectSession(result.conversation_id);
+    await refreshSessions(true, false);
+  }, [handleSelectSession, refreshSessions]);
+
+  const deliverExport = async (
+    app: NonNullable<typeof appRef.current>,
+    result: Record<string, any> | null,
+  ): Promise<ConversationExportResult> => {
+    if (!result || result.status !== 'ok' || typeof result.content !== 'string'
+        || typeof result.filename !== 'string' || typeof result.mime_type !== 'string') {
+      throw new Error(result?.detail || 'The server did not return an export.');
+    }
+    if (!app.getHostCapabilities()?.downloadFile) {
+      setExportPreview({ filename: result.filename, content: result.content });
+      return 'success';
+    }
+    const outcome = await app.downloadFile({ contents: [{
+      type: 'resource',
+      resource: {
+        uri: 'file:///' + encodeURIComponent(result.filename),
+        mimeType: result.mime_type,
+        text: result.content,
+      },
+    }] });
+    if (classifyDownloadFileOutcome(outcome) === 'failed') {
+      setErrorText('The host could not complete the download (declined, cancelled, or failed).');
+      return 'failed';
+    }
+    return 'success';
+  };
+
+  const handleExportSession = useCallback(async (format: 'json' | 'markdown') => {
+    const app = appRef.current;
+    if (!app || !selectedIdRef.current || exportingSession || activeTaskRef.current || sendingRef.current) return;
+    setExportingSession(true);
+    setErrorText(null);
+    try {
+      const result = extractResultPayload(await app.callServerTool({
+        name: 'magnitude_export_conversation', arguments: { conversation_id: selectedIdRef.current, format },
+      }));
+      await deliverExport(app, result);
+    } catch (reason) {
+      setErrorText(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setExportingSession(false);
+    }
+  }, [exportingSession]);
+
+  const handleExportConversations = useCallback(async (conversationIds: string[]): Promise<ConversationExportResult> => {
+    const app = appRef.current;
+    const selectedIds = [...conversationIds];
+    if (!app || selectedIds.length < 1 || selectedIds.length > 100 || exportingSession
+        || activeTaskRef.current || sendingRef.current) return 'failed';
+    setExportingSession(true);
+    setErrorText(null);
+    try {
+      const result = extractResultPayload(await app.callServerTool({
+        name: 'magnitude_export_conversations', arguments: { conversation_ids: selectedIds },
+      }));
+      return await deliverExport(app, result);
+    } catch (reason) {
+      setErrorText(reason instanceof Error ? reason.message : String(reason));
+      return 'failed';
+    } finally {
+      setExportingSession(false);
+    }
+  }, [exportingSession]);
+
   const handleNewChat = useCallback(() => {
     if (activeTaskRef.current || sendingRef.current) return;
     selectionGate.invalidate();
     isNewChatDraftRef.current = true;
+    setNewChatWorkspace('');
+    setMemoryDraft(null);
     updateSelection(null);
     setErrorText(null);
     setMismatchRetry(null);
   }, [selectionGate, updateSelection]);
 
   const handleSendMessage = useCallback(
-    async (value: string, opts?: { autoLoad?: boolean; conversationId?: string | null }) => {
+    async (value: string, opts?: { autoLoad?: boolean; conversationId?: string | null; projectMemoryQuery?: string }) => {
       const app = appRef.current;
       const message = value.trim();
       if (!app || !message || sendingRef.current || activeTaskRef.current || switchingModel) return;
 
       const targetConvId = opts?.conversationId !== undefined ? opts.conversationId : selectedIdRef.current;
+      const workspace = targetConvId ? undefined : newChatWorkspace.trim();
+      let projectMemoryQuery = opts?.projectMemoryQuery;
+      if (!opts?.autoLoad && memoryDraft?.conversationId === targetConvId) {
+        projectMemoryQuery = memoryDraft.query.trim();
+      }
+      if (!targetConvId && !workspace) projectMemoryQuery = undefined;
+      setMemoryDraft(null);
       const runIsCurrent = beginRun();
       setDraft('');
       updateSending(true);
@@ -619,6 +757,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                 conversation_id: targetConvId,
                 message,
                 auto_load: Boolean(opts?.autoLoad),
+                ...(projectMemoryQuery ? { project_memory_query: projectMemoryQuery } : {}),
                 wait_seconds: 30,
               },
             })
@@ -627,7 +766,10 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               arguments: {
                 prompt: message,
                 mode: 'chat',
+                ...(workspace ? { workspace, skills: [] } : {}),
+                ...(projectMemoryQuery ? { project_memory_query: projectMemoryQuery } : {}),
                 profile: 'lightweight',
+                ...(newChatPersonaId ? { persona_id: newChatPersonaId } : {}),
                 ...newChatDelegationArgs(newChatDelegation),
                 wait_seconds: 30,
               },
@@ -646,7 +788,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                 : 'Unexpected response from Magnitude subagent.'),
           );
         } else if (data) {
-          await applyPayload(data);
+          await applyPayload(data, true, projectMemoryQuery);
         }
       } catch (err) {
         if (!runIsCurrent()) return;
@@ -656,7 +798,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [applyPayload, beginRun, finishRun, newChatDelegation, switchingModel, updatePendingPrompt, updateSending],
+    [applyPayload, beginRun, finishRun, memoryDraft, newChatDelegation, newChatPersonaId, newChatWorkspace, switchingModel, updatePendingPrompt, updateSending],
   );
 
   const handleRetryMismatch = useCallback(async () => {
@@ -667,6 +809,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
       await handleSendMessage(retryTarget.message, {
         autoLoad: true,
         conversationId: retryTarget.conversationId,
+        projectMemoryQuery: retryTarget.projectMemoryQuery,
       });
     } finally {
       setRetryingMismatch(false);
@@ -706,6 +849,8 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   }, [applyPayload, runGate]);
 
   const metaMode = selectedMeta?.mode ? String(selectedMeta.mode) : '';
+  const isArchive = metaMode === 'archive'
+    || sessions.some(session => session.conversation_id === selectedConversationId && session.mode === 'archive');
   const metaWorkspace = selectedMeta?.workspace ? String(selectedMeta.workspace) : '';
 
   const isBusy = Boolean(runningTaskId) || sending || switchingModel;
@@ -732,12 +877,21 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
               metaMode={metaMode}
               metaWorkspace={metaWorkspace}
               newChatDelegation={newChatDelegation}
+              personas={personas}
+              personaError={personaError}
+              onMutatePersona={mutatePersona}
+              newChatPersonaId={newChatPersonaId}
+              onChangeNewChatPersona={setNewChatPersonaId}
               onChangeNewChatDelegation={setNewChatDelegation}
               sessionDelegation={sessionDelegationLabel(selectedMeta)}
               onSelectModel={handleLoadModel}
               onSelectSession={handleSelectSession}
               onNewChat={handleNewChat}
               onDeleteSession={handleDeleteSession}
+              onImportSession={() => setImportOpen(true)}
+              onExportSession={handleExportSession}
+              onExportConversations={handleExportConversations}
+              exportingSession={exportingSession}
               onRefreshSessions={() => refreshSessions(true)}
               activePanel={activePanel}
               onSelectPanel={setActivePanel}
@@ -790,6 +944,33 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                       activeModel={activeModel} busy={isBusy} onRefresh={() => refreshSessions(true, false)}
                       onLoad={handleLoadModel} />
                   </StackItem>
+                ) : activePanel === 'memory' ? (
+                  <StackItem size="fill" isScrollable>
+                    <ProjectMemoryPanel
+                      key={metaWorkspace}
+                      initialWorkspace={metaWorkspace}
+                      selectedConversationId={selectedConversationId}
+                      call={callProjectMemory}
+                    />
+                  </StackItem>
+                ) : activePanel === 'workspace' ? (
+                  <StackItem size="fill" isScrollable>
+                    <WorkspacePanel
+                      initialWorkspace={metaWorkspace || newChatWorkspace.trim()}
+                      selectedConversationId={selectedConversationId}
+                      personas={personas}
+                      isBusy={isBusy}
+                      callTool={callWorkspaceTool}
+                      onTrackAsyncRun={async (prompt, payload) => {
+                        beginRun();
+                        updatePendingPrompt(prompt);
+                        updateSending(true);
+                        setActivePanel('chat');
+                        await applyPayload(payload, true);
+                      }}
+                      onRefreshSessions={() => refreshSessions(true, false)}
+                    />
+                  </StackItem>
                 ) : activePanel === 'integrations' ? (
                   <StackItem size="fill" isScrollable>
                     <IntegrationsPanel load={loadIntegrations} />
@@ -799,24 +980,45 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                   <ChatLayout
                     density="compact"
                     scrollRef={chatScrollRef}
-                    composer={
-                      <ChatComposer
-                        density="compact"
-                        value={draft}
-                        onChange={setDraft}
-                        onSubmit={(val) => void handleSendMessage(val)}
-                        onStop={() => void handleCancelTask()}
-                        isStopShown={Boolean(runningTaskId)}
-                        isDisabled={(sending && !runningTaskId) || switchingModel}
-                        status={composerStatus}
-                        statusPosition="top"
-                        placeholder={
-                          selectedConversationId
-                            ? 'Send a follow-up to the Magnitude subagent...'
-                            : 'Start a new local Magnitude chat...'
-                        }
-                      />
-                    }
+                    composer={isArchive ? (
+                      <VStack padding={2}><Text size="sm" color="secondary">Archived conversation · read-only</Text></VStack>
+                    ) : (
+                      <VStack gap={1}>
+                        {!selectedConversationId && (
+                          <VStack padding={2}>
+                            <TextInput label="Workspace path" size="sm" isOptional value={newChatWorkspace}
+                              isDisabled={isBusy} onChange={value => {
+                                setNewChatWorkspace(value);
+                                setMemoryDraft(null);
+                              }} />
+                          </VStack>
+                        )}
+                        {(selectedConversationId ? metaWorkspace : newChatWorkspace.trim()) && (
+                          <VStack padding={2}>
+                            <TextInput label="Search project memory for the next message" size="sm"
+                              value={memoryDraft?.conversationId === selectedConversationId ? memoryDraft.query : ''}
+                              isDisabled={isBusy}
+                              onChange={query => setMemoryDraft({ conversationId: selectedConversationId, query })} />
+                          </VStack>
+                        )}
+                        <ChatComposer
+                          density="compact"
+                          value={draft}
+                          onChange={setDraft}
+                          onSubmit={(val) => void handleSendMessage(val)}
+                          onStop={() => void handleCancelTask()}
+                          isStopShown={Boolean(runningTaskId)}
+                          isDisabled={(sending && !runningTaskId) || switchingModel}
+                          status={composerStatus}
+                          statusPosition="top"
+                          placeholder={
+                            selectedConversationId
+                              ? 'Send a follow-up to the Magnitude subagent...'
+                              : 'Start a new local Magnitude chat...'
+                          }
+                        />
+                      </VStack>
+                    )}
                   >
                     <ChatTranscript
                       selectedConversationId={selectedConversationId}
@@ -832,6 +1034,17 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
             </LayoutContent>
           }
       />
+      {importOpen && (
+        <TranscriptImportDialog onImport={handleImportSession} onClose={() => setImportOpen(false)} />
+      )}
+      {exportPreview && (
+        <Dialog isOpen onOpenChange={open => { if (!open) setExportPreview(null); }}>
+          <VStack gap={2}>
+            <TextArea label={exportPreview.filename} value={exportPreview.content} isReadOnly rows={12} />
+            <Button label="Close" onClick={() => setExportPreview(null)} />
+          </VStack>
+        </Dialog>
+      )}
     </AppShell>
   );
 }

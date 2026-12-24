@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import closing
+import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -11,7 +13,8 @@ import pytest
 
 from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult, SessionStore
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
-from magnitude_subagent.main import create_server
+from magnitude_subagent.main import PERSONAS, create_server
+from magnitude_subagent.personas import PersonaStore, resolve_persona_instructions
 from magnitude_subagent.task_manager import TaskManager
 
 
@@ -53,6 +56,24 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_mcp_agent_review",
         "magnitude_validate_json_summary",
         "magnitude_load_model",
+        "magnitude_list_personas",
+        "magnitude_list_policy_audit",
+        "magnitude_stage_change",
+        "magnitude_apply_staged_change",
+        "magnitude_discard_staged_change",
+        "magnitude_list_staged_changes",
+        "magnitude_export_conversation",
+        "magnitude_export_conversations",
+        "magnitude_import_conversation",
+        "magnitude_save_project_memory",
+        "magnitude_search_project_memory",
+        "magnitude_delete_project_memory",
+        "magnitude_save_persona",
+        "magnitude_delete_persona",
+        "magnitude_save_workflow_preset",
+        "magnitude_list_workflow_presets",
+        "magnitude_delete_workflow_preset",
+        "magnitude_run_workflow_preset",
         "magnitude_invoke_subagent",
         "magnitude_send_message",
         "magnitude_task_status",
@@ -908,3 +929,519 @@ async def test_constrained_summary_sends_schema_and_rejects_nonconforming_output
     if expected == "completed":
         assert result["structured_output"] == {"summary": "fixture"}
         assert result["json_repaired"] is False
+
+@pytest.mark.asyncio
+async def test_persona_applies_to_run_without_granting_tools(tmp_path):
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    runner = AsyncMock(return_value=AgentRunResult(conversation_id="c1", model="m1", text="ok"))
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path), runner=runner)
+
+    client.get_status = AsyncMock(return_value={"status": "ok"})
+    listing = _extract_payload(await server.call_tool("magnitude_list_personas", {}))
+    chat = _extract_payload(await server.call_tool("magnitude_ui_list_sessions", {}))
+    assert chat["personas"] == listing["personas"]
+    persona = next(p for p in listing["personas"] if p["id"] == "explainer")
+    result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "prompt": "Explain rainfall.", "mode": "chat", "persona_id": "explainer",
+        "system_instructions": "Use metric units.",
+    }))
+    assert result["status"] == "completed"
+    req = runner.await_args.args[0]
+    assert req.system_instructions == persona["instructions"] + "\n\nUse metric units."
+    assert req.mode == "chat"
+    assert not req.allow_shell and not req.allow_web and not req.enable_subagents
+
+    unknown = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "prompt": "Explain rainfall.", "mode": "chat", "persona_id": "missing",
+    }))
+    assert unknown["error"] == "unknown_persona"
+    assert client.resolve_model.await_count == 1
+    assert runner.await_count == 1
+
+@pytest.mark.asyncio
+async def test_custom_persona_lifecycle_across_server_instances(tmp_path):
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="custom-model")
+    client.get_status = AsyncMock(return_value={"status": "ok"})
+    runner = AsyncMock(return_value=AgentRunResult(conversation_id="c1", model="custom-model", text="ok"))
+    first = create_server(magnitude_client=client, session_store=SessionStore(tmp_path))
+    saved = _extract_payload(await first.call_tool("magnitude_save_persona", {
+        "name": " Tutor ", "instructions": "Ask a question before giving an answer.", "model": "custom-model",
+    }))
+    persona_id = saved["persona"]["id"]
+
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path), runner=runner)
+    catalog = _extract_payload(await server.call_tool("magnitude_ui_list_sessions", {}))
+    assert saved["persona"] in catalog["personas"]
+    updated = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "persona_id": persona_id, "name": "Tutor", "instructions": "Use a concrete example.",
+        "model": "custom-model",
+    }))
+    assert updated["persona"]["id"] == persona_id
+    request = {"prompt": "Explain rainfall.", "mode": "chat", "persona_id": persona_id}
+    result = _extract_payload(await server.call_tool("magnitude_invoke_subagent", request))
+    assert result["status"] == "completed"
+    client.resolve_model.assert_awaited_with("custom-model", auto_load=False)
+    assert runner.await_args.args[0].system_instructions == "Use a concrete example."
+
+    await server.call_tool("magnitude_invoke_subagent", {**request, "model": "explicit-model"})
+    client.resolve_model.assert_awaited_with("explicit-model", auto_load=False)
+
+    for target, expected in ((persona_id, "ok"), ("explainer", "error")):
+        deleted = _extract_payload(await server.call_tool("magnitude_delete_persona", {"persona_id": target}))
+        assert deleted["status"] == expected
+    assert _extract_payload(await server.call_tool("magnitude_invoke_subagent", request))["error"] == "unknown_persona"
+
+
+def test_resolve_persona_instructions_live_fallback_and_none(tmp_path):
+    persona_store = PersonaStore(tmp_path / "personas.sqlite3")
+
+    builtin_instructions, builtin_source = resolve_persona_instructions(
+        persona_store, "explainer", "Ignored snapshot."
+    )
+    assert builtin_instructions == PERSONAS["explainer"][1]
+    assert builtin_source == "live"
+
+    saved = persona_store.save("Tutor", "Initial live prompt.", None, None)
+    assert resolve_persona_instructions(persona_store, saved["id"], "Snapshot.") == (
+        "Initial live prompt.",
+        "live",
+    )
+
+    persona_store.save("Tutor", "Edited live prompt.", None, saved["id"])
+    assert resolve_persona_instructions(persona_store, saved["id"], "Snapshot.") == (
+        "Edited live prompt.",
+        "live",
+    )
+
+    assert persona_store.delete(saved["id"]) is True
+    assert resolve_persona_instructions(persona_store, saved["id"], "Snapshot.") == (
+        "Snapshot.",
+        "fallback",
+    )
+    assert resolve_persona_instructions(persona_store, saved["id"], None) == (None, "none")
+    assert resolve_persona_instructions(persona_store, None, None) == (None, "none")
+    assert resolve_persona_instructions(persona_store, None, "Snapshot only.") == (
+        "Snapshot only.",
+        "fallback",
+    )
+
+
+@pytest.mark.asyncio
+async def test_send_message_resolves_live_persona_and_falls_back_when_deleted(tmp_path):
+    cid = "22222222-2222-3333-4444-555555555555"
+    store = SessionStore(tmp_path)
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    client.get_active_models = AsyncMock(return_value=["m1"])
+    runner = AsyncMock(return_value=AgentRunResult(conversation_id=cid, model="m1", text="ok"))
+    server = create_server(magnitude_client=client, session_store=store, runner=runner)
+
+    saved = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "Tutor",
+        "instructions": "Initial live prompt.",
+        "model": "m1",
+    }))
+    persona_id = saved["persona"]["id"]
+    store.save_metadata(cid, {
+        "model": "m1",
+        "mode": "chat",
+        "persona_id": persona_id,
+        "system_instructions": "Snapshot prompt.",
+    })
+
+    await server.call_tool("magnitude_save_persona", {
+        "persona_id": persona_id,
+        "name": "Tutor",
+        "instructions": "Edited live prompt.",
+        "model": "m1",
+    })
+    resumed_live = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid,
+        "message": "Continue.",
+    }))
+    assert resumed_live["status"] == "completed", resumed_live
+    live_req = runner.await_args.args[0]
+    assert live_req.system_instructions == "Edited live prompt."
+    assert live_req.persona_id == persona_id
+
+    deleted = _extract_payload(await server.call_tool("magnitude_delete_persona", {
+        "persona_id": persona_id,
+    }))
+    assert deleted["status"] == "ok"
+
+    resumed_fallback = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid,
+        "message": "Continue after delete.",
+    }))
+    assert resumed_fallback["status"] == "completed", resumed_fallback
+    fallback_req = runner.await_args.args[0]
+    assert fallback_req.system_instructions == "Snapshot prompt."
+    assert fallback_req.persona_id == persona_id
+
+@pytest.mark.asyncio
+async def test_project_memory_persists_and_scopes_all_operations(tmp_path):
+    project, other = tmp_path / "project", tmp_path / "other"
+    for workspace in (project, other):
+        workspace.mkdir()
+    storage = tmp_path / "sessions"
+    server = create_server(session_store=SessionStore(storage))
+    args = {"workspace": str(project), "title": "Caffè", "content": "Use the local fixture.", "source": "project decision"}
+    saved = _extract_payload(await server.call_tool("magnitude_save_project_memory", args))
+    memory_id = saved["memory_id"]
+    restarted = create_server(session_store=SessionStore(storage))
+
+    async def call(tool, **params):
+        return _extract_payload(await restarted.call_tool(f"magnitude_{tool}_project_memory", params))
+
+    found = await call("search", workspace=str(project), query="CAFFÈ")
+    assert [row["id"] for row in found["memories"]] == [memory_id]
+    assert found["memories"][0]["source"] == "project decision"
+    assert (await call("search", workspace=str(other)))["memories"] == []
+    assert (await call("search", workspace=str(project), query="%"))["memories"] == []
+    assert (await call("search", workspace="relative"))["error"] == "invalid_memory"
+    assert (await call("search", workspace=str(project), limit=21))["error"] == "invalid_memory"
+
+    assert (await call("save", **{**args, "workspace": str(other)}, memory_id=memory_id))["error"] == "unknown_memory"
+    assert (await call("delete", workspace=str(other), memory_id=memory_id))["error"] == "unknown_memory"
+    edited = await call("save", **{**args, "content": "Use the updated fixture."}, memory_id=memory_id)
+    assert edited["memory_id"] == memory_id
+    assert (await call("search", workspace=str(project), query="updated"))["memories"][0]["id"] == memory_id
+    assert (await call("delete", workspace=str(project), memory_id=memory_id))["status"] == "ok"
+    assert (await call("search", workspace=str(project)))["memories"] == []
+
+@pytest.mark.asyncio
+async def test_project_memory_context_is_scoped_bounded_and_opt_in(tmp_path):
+    cid = "11111111-2222-3333-4444-555555555555"
+    project, other = tmp_path / "project", tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    store = SessionStore(tmp_path / "sessions")
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    client.get_active_models = AsyncMock(return_value=["m1"])
+    runner = AsyncMock(return_value=AgentRunResult(conversation_id=cid, model="m1", text="ok"))
+    server = create_server(magnitude_client=client, session_store=store, runner=runner)
+
+    for workspace, content in ((project, "A" * 1500), (other, "DO_NOT_INCLUDE")):
+        await server.call_tool("magnitude_save_project_memory", {
+            "workspace": str(workspace), "title": "Calibration", "content": content, "source": "fixture",
+        })
+
+    args = {"prompt": "Find the calibration.", "mode": "readonly", "workspace": str(project)}
+    await server.call_tool("magnitude_invoke_subagent", {**args, "project_memory_query": "calibration"})
+    req = runner.await_args.args[0]
+    assert req.prompt == args["prompt"] and req.system_instructions is None
+    record, = json.loads(req.project_memory_context)
+    assert record["content"] == "A" * 1200
+    assert record["truncated"] and record["source"] == "fixture"
+    await server.call_tool("magnitude_invoke_subagent", args)
+    assert runner.await_args.args[0].project_memory_context is None
+
+    store.save_metadata(cid, {"model": "m1", "mode": "readonly", "workspace": str(project)})
+    resumed = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid, "message": "Retry.", "project_memory_query": "calibration",
+    }))
+    assert resumed["status"] == "completed", resumed
+    assert json.loads(runner.await_args.args[0].project_memory_context) == [record]
+
+    store.save_metadata(cid, {
+        "model": "m1", "mode": "readonly", "workspace": str(project), "base_url": "https://example.com/v1",
+    })
+    rejected = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid, "message": "Retry.", "project_memory_query": "calibration",
+    }))
+    assert rejected["error"] == "invalid_memory"
+    assert runner.await_count == 3
+
+@pytest.mark.asyncio
+async def test_project_memory_ranked_search_prioritizes_coverage_and_title(tmp_path):
+    project, other = tmp_path / "project", tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    server = create_server(session_store=SessionStore(tmp_path / "state"))
+    for workspace, title, content in (
+        (project, "Caffè", "Calibration completed."),
+        (project, "Notes", "Calibration completed for caffè."),
+        (project, "Caffè only", "No second match."),
+        (other, "Calibration caffè", "Private other project entry."),
+    ):
+        result = await server.call_tool("magnitude_save_project_memory", {
+            "workspace": str(workspace), "title": title, "content": content, "source": "fixture",
+        })
+        assert _extract_payload(result)["status"] == "ok"
+
+    params = {"workspace": str(project), "query": "CAFFÈ calibration caffè"}
+    literal = await server.call_tool("magnitude_search_project_memory", params)
+    assert _extract_payload(literal)["memories"] == []
+    ranked = await server.call_tool("magnitude_search_project_memory", {**params, "search_mode": "ranked"})
+    assert [row["title"] for row in _extract_payload(ranked)["memories"]] == ["Caffè", "Notes", "Caffè only"]
+
+@pytest.mark.asyncio
+async def test_export_conversation_contains_messages_without_runtime_metadata(tmp_path):
+    store = SessionStore(tmp_path)
+    store.save_metadata("conv-export", {"model": "m1", "system_instructions": "private instructions"})
+    store.append_turn("conv-export", {
+        "prompt": "Caffè?", "text": "Sì.", "tool_calls": [{"arguments": {"secret": "private tool data"}}],
+    })
+    server = create_server(session_store=store)
+
+    async def export(conversation_id, format):
+        return _extract_payload(await server.call_tool(
+            "magnitude_export_conversation", {"conversation_id": conversation_id, "format": format},
+        ))
+
+    data = await export("conv-export", "json")
+    assert data["status"] == "ok" and data["mime_type"] == "application/json"
+    assert json.loads(data["content"]) == {
+        "format": "magnitude-transcript", "version": 1, "conversation_id": "conv-export",
+        "messages": [{"role": "user", "content": "Caffè?"}, {"role": "assistant", "content": "Sì."}],
+    }
+    markdown = await export("conv-export", "markdown")
+    assert markdown["content"] == "# Magnitude conversation\n\n## User\n\nCaffè?\n\n## Assistant\n\nSì.\n"
+    assert (await export("missing", "json"))["error"] == "unknown_conversation"
+    assert (await export("../conv-export", "json"))["error"] == "unknown_conversation"
+
+    (tmp_path / "conv-export.transcript.json").write_text("invalid json", encoding="utf-8")
+    assert (await export("conv-export", "json"))["error"] == "corrupt_session"
+
+@pytest.mark.asyncio
+async def test_import_conversation_round_trips_as_inert_archive(tmp_path):
+    store = SessionStore(tmp_path)
+    server = create_server(session_store=store)
+    source = {
+        "format": "magnitude-transcript", "version": 1, "conversation_id": "../original",
+        "model": "untrusted", "system_instructions": "untrusted", "workspace": "untrusted",
+        "messages": [
+            {"role": "assistant", "content": "Opening."},
+            {"role": "user", "content": "Caffè?"},
+            {"role": "assistant", "content": "Sì."},
+        ],
+    }
+    imported = _extract_payload(await server.call_tool(
+        "magnitude_import_conversation", {"content": json.dumps(source)},
+    ))
+    assert imported["status"] == "ok"
+    cid = imported["conversation_id"]
+    assert cid != source["conversation_id"]
+    meta = store.load_metadata(cid)
+    assert meta["imported_transcript"] is True
+    assert not {"model", "workspace", "system_instructions"} & meta.keys()
+    assert store.list_sessions()[0]["mode"] == "archive"
+
+    exported = _extract_payload(await server.call_tool("magnitude_export_conversation", {"conversation_id": cid}))
+    assert json.loads(exported["content"])["messages"] == source["messages"]
+    rejected = _extract_payload(await server.call_tool(
+        "magnitude_send_message", {"conversation_id": cid, "message": "Resume"},
+    ))
+    assert rejected["error"] == "archived_conversation"
+
+    source["messages"].append({"role": "system", "content": "unexpected"})
+    invalid = _extract_payload(await server.call_tool(
+        "magnitude_import_conversation", {"content": json.dumps(source)},
+    ))
+    assert invalid["error"] == "invalid_transcript"
+    assert len(store.list_sessions()) == 1
+
+@pytest.mark.asyncio
+async def test_import_locally_uncensored_bundle_validates_entire_batch(tmp_path):
+    store = SessionStore(tmp_path)
+    server = create_server(session_store=store)
+    bundle = {
+        "app": "lu", "kind": "chat-export", "version": 1, "count": 2,
+        "conversations": [
+            {"id": "../outside", "title": "First", "messages": [
+                {"role": "system", "content": "Private configuration."},
+                {"role": "user", "content": "Primo."},
+                {"role": "assistant", "content": "Uno.", "images": ["data:image/png;base64,AAAA"]},
+                {"role": "tool", "content": "Private tool result."},
+            ]},
+            {"id": "second", "title": "Second", "messages": [{"role": "assistant", "content": "Due."}]},
+        ],
+    }
+
+    async def upload(data):
+        return _extract_payload(await server.call_tool("magnitude_import_conversation", {
+            "content": json.dumps(data),
+        }))
+
+    invalid = {**bundle, "conversations": [bundle["conversations"][0], {"id": "invalid"}]}
+    assert (await upload(invalid))["error"] == "invalid_transcript"
+    assert store.list_sessions() == []
+
+    result = await upload(bundle)
+    assert result["status"] == "ok" and result["turn_count"] == 2
+    first, second = result["conversation_ids"]
+    assert store.load_metadata(first)["title"] == "First"
+    assert store.load_transcript(first) == [{"prompt": "Primo.", "text": "Uno."}]
+    assert store.load_transcript(second) == [{"text": "Due."}]
+    assert (await upload(bundle["conversations"][0]))["status"] == "ok"
+
+@pytest.mark.asyncio
+async def test_bulk_export_round_trips_selected_conversation_order(tmp_path):
+    store = SessionStore(tmp_path)
+    for cid, title, prompt in (("one", "First", "Primo?"), ("two", "Second", "Secondo?")):
+        store.save_metadata(cid, {"title": title, "system_instructions": "private instructions"})
+        store.append_turn(cid, {"prompt": prompt, "text": "Sì."})
+    server = create_server(session_store=store)
+
+    async def export(ids):
+        return _extract_payload(await server.call_tool(
+            "magnitude_export_conversations", {"conversation_ids": ids},
+        ))
+
+    assert (await export(["one", "one"]))["error"] == "invalid_export"
+    missing = await export(["two", "missing"])
+    assert missing["error"] == "unknown_conversation" and "content" not in missing
+
+    bundle = await export(["two", "one"])
+    assert bundle["status"] == "ok" and bundle["filename"] == "magnitude-conversations.json"
+    assert "private instructions" not in bundle["content"]
+    imported = _extract_payload(await server.call_tool(
+        "magnitude_import_conversation", {"content": bundle["content"]},
+    ))
+    assert imported["status"] == "ok"
+    ids = imported["conversation_ids"]
+    assert ids != ["two", "one"]
+    assert [store.load_metadata(cid)["title"] for cid in ids] == ["Second", "First"]
+    assert [store.load_transcript(cid)[0]["prompt"] for cid in ids] == ["Secondo?", "Primo?"]
+
+
+@pytest.mark.asyncio
+async def test_persona_sampling_hints_round_trip_store_and_mcp(tmp_path):
+    persona_store = PersonaStore(tmp_path / "personas.sqlite3")
+    saved = persona_store.save(
+        "Precise", "Be concise.", "m1", None, temperature=0.0, top_p=1.0
+    )
+    assert saved["temperature"] == 0.0
+    assert saved["top_p"] == 1.0
+    assert persona_store.get(saved["id"]) == saved
+    assert persona_store.list() == [saved]
+
+    updated = persona_store.save(
+        "Creative", "Be vivid.", "m2", saved["id"], temperature=2.0, top_p=0.85
+    )
+    assert updated["temperature"] == 2.0
+    assert updated["top_p"] == 0.85
+    assert persona_store.get(saved["id"]) == updated
+
+    defaulted = persona_store.save("Default", "Plain.", None, None)
+    assert defaulted["temperature"] is None
+    assert defaulted["top_p"] is None
+
+    server = create_server(session_store=SessionStore(tmp_path / "mcp-sessions"))
+    mcp_saved = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "Analyst",
+        "instructions": "Cite evidence.",
+        "temperature": 0.35,
+        "top_p": 0.9,
+    }))
+    assert mcp_saved["status"] == "ok"
+    assert mcp_saved["persona"]["temperature"] == 0.35
+    assert mcp_saved["persona"]["top_p"] == 0.9
+
+    listed = _extract_payload(await server.call_tool("magnitude_list_personas", {}))
+    assert mcp_saved["persona"] in listed["personas"]
+
+
+@pytest.mark.asyncio
+async def test_persona_sampling_hints_reject_out_of_range_values(tmp_path):
+    persona_store = PersonaStore(tmp_path / "personas.sqlite3")
+    for kwargs in (
+        {"temperature": -0.1},
+        {"temperature": 2.01},
+        {"temperature": float("nan")},
+        {"temperature": True},
+        {"top_p": 0.0},
+        {"top_p": -0.2},
+        {"top_p": 1.01},
+        {"top_p": float("inf")},
+        {"top_p": False},
+    ):
+        with pytest.raises(ValueError):
+            persona_store.save("Bad", "Prompt.", None, None, **kwargs)
+
+    server = create_server(session_store=SessionStore(tmp_path / "mcp-sessions"))
+    bad_temp = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "BadTemp", "instructions": "Prompt.", "temperature": 2.5,
+    }))
+    assert bad_temp["error"] == "invalid_persona"
+
+    bad_top_p = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "BadTopP", "instructions": "Prompt.", "top_p": 0.0,
+    }))
+    assert bad_top_p["error"] == "invalid_persona"
+
+
+def test_persona_store_auto_migrates_legacy_sqlite_schema(tmp_path):
+    db_path = tmp_path / "personas.sqlite3"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("""
+            CREATE TABLE personas (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                instructions TEXT NOT NULL,
+                model TEXT
+            )
+        """)
+        db.execute(
+            "INSERT INTO personas (id, name, instructions, model) VALUES (?, ?, ?, ?)",
+            ("legacy-1", "Legacy", "Keep me intact.", "legacy-model"),
+        )
+        db.commit()
+
+    store = PersonaStore(db_path)
+    legacy = store.get("legacy-1")
+    assert legacy == {
+        "id": "legacy-1",
+        "name": "Legacy",
+        "instructions": "Keep me intact.",
+        "model": "legacy-model",
+        "temperature": None,
+        "top_p": None,
+    }
+    assert store.list() == [legacy]
+
+    new_persona = store.save("Modern", "New prompt.", None, None, temperature=0.6, top_p=0.95)
+    assert new_persona["temperature"] == 0.6
+    assert new_persona["top_p"] == 0.95
+    assert [row["id"] for row in store.list()] == ["legacy-1", new_persona["id"]]
+
+
+@pytest.mark.asyncio
+async def test_complete_text_forwards_sampling_hints_and_preserves_qwen_default(respx_mock, monkeypatch):
+    monkeypatch.setattr("magnitude_subagent.magnitude_client.getproxies", lambda: {})
+    url = "http://127.0.0.1:10100/inference/v1"
+    qwen = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
+    route = respx_mock.post(f"{url}/chat/completions").respond(json={
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+    })
+    client = MagnitudeClient(base_url=url)
+
+    # 1. Pinned Qwen GGUF defaults to temperature=0 when temperature is None, omitting top_p.
+    assert await client.complete_text(qwen, "Hi", "Be brief.") == "ok"
+    payload1 = json.loads(route.calls.last.request.content)
+    assert payload1["temperature"] == 0
+    assert "top_p" not in payload1
+
+    # 2. Explicit temperature and top_p override defaults on Qwen GGUF.
+    assert await client.complete_text(
+        qwen, "Hi", "Be brief.", temperature=0.45, top_p=0.9,
+    ) == "ok"
+    payload2 = json.loads(route.calls.last.request.content)
+    assert payload2["temperature"] == 0.45
+    assert payload2["top_p"] == 0.9
+
+    # 3. Other models omit sampling hints unless explicitly provided.
+    assert await client.complete_text("other-model", "Hi", "Be brief.") == "ok"
+    payload3 = json.loads(route.calls.last.request.content)
+    assert "temperature" not in payload3
+    assert "top_p" not in payload3
+
+    assert await client.complete_text(
+        "other-model", "Hi", "Be brief.", temperature=0.7, top_p=0.85,
+    ) == "ok"
+    payload4 = json.loads(route.calls.last.request.content)
+    assert payload4["temperature"] == 0.7
+    assert payload4["top_p"] == 0.85

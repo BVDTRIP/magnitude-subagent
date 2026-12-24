@@ -1,0 +1,154 @@
+"""Unit tests for the shared policy decision contract and durable audit trail."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from magnitude_subagent.agent_runner import AgentRunRequest, SessionStore, run_agent_turn
+from magnitude_subagent.policy_audit import (
+    PolicyAuditStore,
+    PermissionLevel,
+    evaluate_tool_policy,
+    resolve_permission_level,
+)
+
+
+def test_evaluate_tool_policy_denies_shell_when_disabled_or_destructive() -> None:
+    denied_mode = evaluate_tool_policy("run_command", {"command": "dir"}, mode="readonly", allow_shell=True, route="cli")
+    assert denied_mode.decision == "deny"
+    assert denied_mode.rule == "deny_shell_disabled"
+
+    denied_flag = evaluate_tool_policy("run_command", {"command": "dir"}, mode="coding", allow_shell=False, route="mcp")
+    assert denied_flag.decision == "deny"
+    assert denied_flag.rule == "deny_shell_disabled"
+
+    denied_destructive = evaluate_tool_policy(
+        "run_command", {"command": "rm -rf /"}, mode="coding", allow_shell=True, route="sdk_tool"
+    )
+    assert denied_destructive.decision == "deny"
+    assert denied_destructive.rule == "deny_destructive_shell"
+
+    allowed = evaluate_tool_policy("run_command", {"command": "dir"}, mode="coding", allow_shell=True, route="sdk_tool")
+    assert allowed.decision == "allow"
+    assert allowed.rule == "allow_shell_sandbox"
+
+
+def test_evaluate_tool_policy_enforces_chat_readonly_and_web_caps() -> None:
+    assert evaluate_tool_policy("read_file", mode="chat").rule == "deny_chat_mode"
+    assert evaluate_tool_policy("write_file", mode="chat").rule == "deny_chat_mode"
+    assert evaluate_tool_policy("write_file", mode="readonly").rule == "deny_readonly_mode"
+    assert evaluate_tool_policy("read_file", mode="readonly").decision == "allow"
+    assert evaluate_tool_policy("search_web", mode="coding", allow_web=False).rule == "deny_web_disabled"
+    assert evaluate_tool_policy("search_web", mode="coding", allow_web=True).decision == "allow"
+
+
+def test_policy_audit_store_persists_across_instances_and_filters(tmp_path: Path) -> None:
+    db_path = tmp_path / "policy_audit.db"
+    store1 = PolicyAuditStore(db_path)
+    d1 = evaluate_tool_policy("run_command", {"command": "rm -rf /"}, mode="coding", allow_shell=True, route="mcp")
+    d2 = evaluate_tool_policy("write_file", mode="readonly", route="child_subagent")
+
+    rec1 = store1.record(d1, conversation_id="conv-1")
+    rec2 = store1.record(d2, conversation_id="conv-2")
+    assert rec1["id"] < rec2["id"]
+
+    # Reload from a fresh store instance to verify durability.
+    store2 = PolicyAuditStore(db_path)
+    all_events = store2.list_events(limit=10)
+    assert len(all_events) == 2
+    assert all_events[0]["conversation_id"] == "conv-2"
+    assert all_events[0]["rule"] == "deny_readonly_mode"
+    assert all_events[1]["conversation_id"] == "conv-1"
+    assert all_events[1]["rule"] == "deny_destructive_shell"
+
+    filtered = store2.list_events(conversation_id="conv-1", limit=10)
+    assert len(filtered) == 1
+    assert filtered[0]["tool_name"] == "run_command"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_turn_records_policy_audit_event(tmp_path: Path) -> None:
+    from google.antigravity.types import ToolCall, ToolResult
+
+    class FakeChunkResponse:
+        @property
+        async def chunks(self):
+            yield ToolCall(id="tc1", name="run_command", args={"command": "dir"})
+            await self.hook.run(None, ToolResult(id="tc1", name="run_command", error="denied by policy"))
+            await self.hook.run(None, SimpleNamespace(id="tc2", name=None, error=None, exception=None))
+
+        async def text(self) -> str:
+            return "Done."
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.config = config
+            self.conversation_id = "conv-audit-1"
+            self.hooks = config.hooks or []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt: str):
+            response = FakeChunkResponse()
+            response.hook = self.hooks[0]
+            return response
+
+    store = SessionStore(tmp_path / "sessions")
+    audit_db = tmp_path / "policy_audit.sqlite3"
+    audit = PolicyAuditStore(audit_db)
+    req = AgentRunRequest(
+        prompt="test audit",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+    )
+
+    result = await run_agent_turn(req, store, agent_factory=FakeAgent, policy_audit=audit)
+    assert result.tool_calls == [
+        {"name": "run_command", "args": {"command": "dir"}, "status": "error"},
+    ]
+
+    reloaded = PolicyAuditStore(audit_db)
+    events = reloaded.list_events(conversation_id="conv-audit-1", limit=10)
+    assert len(events) == 2
+    by_tool = {e["tool_name"]: e for e in events}
+    assert set(by_tool.keys()) == {"run_command", "unknown"}
+    assert by_tool["run_command"]["decision"] == "deny"
+    assert by_tool["run_command"]["rule"] == "deny_shell_disabled"
+    assert by_tool["run_command"]["route"] == "sdk_tool"
+    assert by_tool["run_command"]["mode"] == "readonly"
+    assert by_tool["unknown"]["decision"] == "allow"
+    assert by_tool["unknown"]["rule"] == "allow_mode_cap"
+
+
+def test_resolve_permission_level_returns_deny_for_policy_denied_tools() -> None:
+    assert resolve_permission_level("run_command", {"command": "dir"}, mode="readonly", allow_shell=True) == "deny"
+    assert resolve_permission_level("run_command", {"command": "dir"}, mode="chat", allow_shell=True) == "deny"
+    assert resolve_permission_level("run_command", {"command": "dir"}, mode="coding", allow_shell=False) == "deny"
+    assert resolve_permission_level("run_command", {"command": "rm -rf /"}, mode="coding", allow_shell=True) == "deny"
+    assert resolve_permission_level("write_file", mode="readonly") == "deny"
+    assert resolve_permission_level("write_file", mode="chat") == "deny"
+    assert resolve_permission_level("read_file", mode="chat") == "deny"
+    assert resolve_permission_level("search_web", mode="coding", allow_web=False) == "deny"
+
+
+def test_resolve_permission_level_returns_allow_for_readonly_and_web_tools() -> None:
+    for tool in ("read_file", "list_dir", "grep_search"):
+        assert resolve_permission_level(tool, mode="readonly") == "allow"
+        assert resolve_permission_level(tool, mode="coding") == "allow"
+    assert resolve_permission_level("search_web", mode="coding", allow_web=True) == "allow"
+
+
+def test_resolve_permission_level_returns_ask_for_permitted_mutating_and_shell_tools() -> None:
+    for tool in ("write_file", "edit_file", "delete_file"):
+        level: PermissionLevel = resolve_permission_level(tool, mode="coding")
+        assert level == "ask"
+    assert resolve_permission_level(" run_command ", {"command": "dir"}, mode="coding", allow_shell=True) == "ask"

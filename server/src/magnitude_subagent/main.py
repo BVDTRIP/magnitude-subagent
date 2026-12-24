@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import sqlite3
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from mcp.server.mcpserver import MCPServer
 
@@ -28,8 +32,26 @@ from magnitude_subagent.rtk_filter import RtkFilterError, filter_output
 from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
+from magnitude_subagent.personas import PERSONAS, PersonaStore, resolve_persona_instructions
+from magnitude_subagent.policy_audit import PolicyAuditStore, PolicyDecision
+from magnitude_subagent.project_memory import ProjectMemory
+from magnitude_subagent.staged_changes import StagedChangeStore
+from magnitude_subagent.session_export import (
+    export_bundle,
+    export_transcript,
+    parse_transcripts,
+    transcript_fingerprint,
+)
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
+from magnitude_subagent.workflow_presets import WorkflowPresetStore
+
+
+def _persona_catalog() -> list[dict[str, str]]:
+    return [
+        {"id": key, "name": name, "instructions": instructions}
+        for key, (name, instructions) in PERSONAS.items()
+    ]
 
 
 APP_URI = "ui://magnitude-subagent/chat.html"
@@ -71,9 +93,14 @@ def create_server(
     client = magnitude_client or MagnitudeClient()
     tm = task_manager or TaskManager()
     store = session_store or SessionStore()
+    memory = ProjectMemory(store.save_dir / "project-memory.sqlite3")
+    persona_store = PersonaStore(store.save_dir / "personas.sqlite3")
+    policy_audit = PolicyAuditStore(store.save_dir / "policy-audit.sqlite3")
+    staged_changes = StagedChangeStore(store.save_dir / "staged-changes.sqlite3")
+    workflow_presets = WorkflowPresetStore(store.save_dir / "workflow-presets.sqlite3")
 
     async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
-        return await run_agent_turn(req, store, on_progress=on_progress)
+        return await run_agent_turn(req, store, on_progress=on_progress, policy_audit=policy_audit)
 
     async def _summary_runner(req: AgentRunRequest) -> AgentRunResult:
         started = time.monotonic()
@@ -189,7 +216,86 @@ def create_server(
             "magnitude": mag_status,
             "busy": tm.has_active_tasks(),
             "sessions": store.list_sessions(),
+            **_personas_payload(),
         }
+
+    @server.tool()
+    async def magnitude_import_conversation(content: str) -> dict[str, Any]:
+        """Import Magnitude or Locally Uncensored JSON conversations as read-only transcripts."""
+        try:
+            transcripts = parse_transcripts(content)
+        except ValueError as exc:
+            return _error_payload("invalid_transcript", str(exc))
+        imported: list[str] = []
+        existing_ids: list[str] = []
+        imported_turns = 0
+        skipped_duplicates = 0
+        try:
+            for title, turns in transcripts:
+                fingerprint = transcript_fingerprint(turns)
+                existing_id = store.find_session_by_fingerprint(fingerprint)
+                if existing_id is not None:
+                    skipped_duplicates += 1
+                    existing_ids.append(existing_id)
+                    continue
+                imported.append(store.import_transcript(turns, title))
+                imported_turns += len(turns)
+        except OSError:
+            for conversation_id in imported:
+                store.delete_session(conversation_id)
+            return _error_payload("session_store_unavailable", "The transcript could not be saved.")
+        primary_id = imported[0] if imported else (existing_ids[0] if existing_ids else None)
+        return {
+            "status": "ok",
+            "conversation_id": primary_id,
+            "conversation_ids": imported,
+            "skipped_duplicates": skipped_duplicates,
+            "turn_count": imported_turns,
+        }
+
+    def _read_export(conversation_id: str) -> tuple[str | None, list[dict[str, Any]]]:
+        if tm.conversation_busy(conversation_id) is not None:
+            raise MagnitudeError("conversation_busy", "Wait for the current turn to finish before exporting.")
+        try:
+            meta = store.load_metadata(conversation_id)
+        except (json.JSONDecodeError, OSError) as exc:
+            raise MagnitudeError("corrupt_session", "The saved conversation metadata could not be read.") from exc
+        except ValueError as exc:
+            raise MagnitudeError("unknown_conversation", "No saved conversation has that identifier.") from exc
+        try:
+            turns = store.load_transcript(conversation_id, strict=True)
+        except (ValueError, OSError) as exc:
+            raise MagnitudeError("corrupt_session", "The saved transcript could not be read.") from exc
+        title = meta.get("title") if isinstance(meta, dict) else None
+        return title if isinstance(title, str) else None, turns
+
+    @server.tool()
+    async def magnitude_export_conversation(
+        conversation_id: str, format: Literal["json", "markdown"] = "json",
+    ) -> dict[str, Any]:
+        """Export the saved user and assistant messages as portable transcript text."""
+        try:
+            _, turns = _read_export(conversation_id)
+        except MagnitudeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        return {"status": "ok", **export_transcript(conversation_id, turns, format)}
+
+    @server.tool()
+    async def magnitude_export_conversations(conversation_ids: list[str]) -> dict[str, Any]:
+        """Export 1–100 explicitly selected saved conversations as an importable JSON bundle."""
+        if not 1 <= len(conversation_ids) <= 100 or len(set(conversation_ids)) != len(conversation_ids):
+            return _error_payload("invalid_export", "Provide 1–100 distinct conversation IDs.")
+        exports = []
+        for conversation_id in conversation_ids:
+            try:
+                title, turns = _read_export(conversation_id)
+            except MagnitudeError as exc:
+                return _error_payload(exc.code, exc.detail, conversation_id=conversation_id)
+            exports.append((conversation_id, title, turns))
+        try:
+            return {"status": "ok", **export_bundle(exports)}
+        except ValueError as exc:
+            return _error_payload("invalid_export", str(exc))
 
     @server.tool(meta=APP_ONLY_META)
     async def magnitude_ui_get_session(conversation_id: str) -> dict[str, Any]:
@@ -260,6 +366,332 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
+    def _memory_context(query: str, workspace: str | None, endpoint: str) -> str | None:
+        if not workspace or not query.strip():
+            raise ValueError("Project memory requires a workspace and a nonblank search query.")
+        if urlparse(endpoint).hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError("Project memory context requires a loopback model endpoint.")
+        records = memory.search(workspace, query, limit=3, ranked=True)
+        if not records:
+            return None
+        return json.dumps([
+            {
+                "id": row["id"], "title": row["title"], "source": row["source"],
+                "content": row["content"][:1200], "truncated": len(row["content"]) > 1200,
+            }
+            for row in records
+        ], ensure_ascii=False)
+
+    @server.tool()
+    async def magnitude_save_project_memory(
+        workspace: str,
+        title: str,
+        content: str,
+        source: str,
+        memory_id: str | None = None,
+        source_conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Save or replace an explicit local memory in the supplied absolute workspace."""
+        try:
+            saved_id = memory.save(
+                workspace,
+                title,
+                content,
+                source,
+                memory_id,
+                source_conversation_id=source_conversation_id,
+            )
+        except ValueError as exc:
+            return _error_payload("invalid_memory", str(exc))
+        except KeyError:
+            return _error_payload("unknown_memory", "No memory with that ID belongs to this workspace.")
+        except sqlite3.Error:
+            return _error_payload("memory_unavailable", "The project memory database is unavailable.")
+        return {"status": "ok", "memory_id": saved_id}
+
+    @server.tool()
+    async def magnitude_search_project_memory(
+        workspace: str, query: str = "", limit: int = 5, search_mode: Literal["literal", "ranked"] = "literal",
+    ) -> dict[str, Any]:
+        """Find workspace memories by literal text or ranked term matches. Empty queries list recent entries."""
+        try:
+            records = memory.search(workspace, query, limit, ranked=search_mode == "ranked")
+        except ValueError as exc:
+            return _error_payload("invalid_memory", str(exc))
+        except sqlite3.Error:
+            return _error_payload("memory_unavailable", "The project memory database is unavailable.")
+        return {"status": "ok", "memories": records}
+
+    @server.tool()
+    async def magnitude_delete_project_memory(workspace: str, memory_id: str) -> dict[str, Any]:
+        """Delete a memory belonging to the supplied workspace."""
+        try:
+            deleted = memory.delete(workspace, memory_id)
+        except ValueError as exc:
+            return _error_payload("invalid_memory", str(exc))
+        except sqlite3.Error:
+            return _error_payload("memory_unavailable", "The project memory database is unavailable.")
+        if not deleted:
+            return _error_payload("unknown_memory", "No memory with that ID belongs to this workspace.")
+        return {"status": "ok", "memory_id": memory_id}
+
+    def _personas_payload() -> dict[str, Any]:
+        try:
+            return {"personas": _persona_catalog() + persona_store.list()}
+        except sqlite3.Error:
+            return {
+                "personas": _persona_catalog(),
+                "persona_error": "The custom persona database is unavailable.",
+            }
+
+    @server.tool()
+    async def magnitude_save_persona(
+        name: str,
+        instructions: str,
+        model: str | None = None,
+        persona_id: str | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+    ) -> dict[str, Any]:
+        """Create a custom persona or replace an existing custom persona by ID."""
+        try:
+            persona = persona_store.save(
+                name,
+                instructions,
+                model,
+                persona_id,
+                temperature=temperature,
+                top_p=top_p,
+            )
+        except ValueError as exc:
+            return _error_payload("invalid_persona", str(exc))
+        except KeyError:
+            return _error_payload("unknown_persona", "Select an existing custom persona.")
+        except sqlite3.Error:
+            return _error_payload("persona_store_unavailable", "The custom persona database is unavailable.")
+        return {"status": "ok", "persona": persona}
+
+    @server.tool()
+    async def magnitude_delete_persona(persona_id: str) -> dict[str, Any]:
+        """Delete a custom persona. Existing conversations retain their instructions."""
+        try:
+            deleted = persona_store.delete(persona_id)
+        except sqlite3.Error:
+            return _error_payload("persona_store_unavailable", "The custom persona database is unavailable.")
+        if not deleted:
+            return _error_payload("unknown_persona", "Select an existing custom persona.")
+        return {"status": "ok", "persona_id": persona_id}
+
+    @server.tool()
+    async def magnitude_list_personas() -> dict[str, Any]:
+        """List built-in and custom instruction profiles for new subagent sessions."""
+        return {"status": "ok", **_personas_payload()}
+
+    @server.tool()
+    async def magnitude_save_workflow_preset(
+        name: str,
+        engine: str,
+        mode: str,
+        prompt_template: str,
+        persona_id: str | None = None,
+        max_model_calls: int = 20,
+        preset_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a declarative workflow preset over an existing subagent runtime."""
+        try:
+            preset = workflow_presets.save(
+                name=name,
+                engine=engine,
+                mode=mode,
+                prompt_template=prompt_template,
+                persona_id=persona_id,
+                max_model_calls=max_model_calls,
+                preset_id=preset_id,
+            )
+        except ValueError as exc:
+            return _error_payload("invalid_workflow_preset", str(exc))
+        except KeyError:
+            return _error_payload("unknown_workflow_preset", "Select an existing workflow preset.")
+        except sqlite3.Error:
+            return _error_payload("workflow_preset_store_unavailable", "The workflow preset database is unavailable.")
+        return {"status": "ok", "preset": preset}
+
+    @server.tool()
+    async def magnitude_list_workflow_presets() -> dict[str, Any]:
+        """List saved declarative workflow presets."""
+        try:
+            presets = workflow_presets.list()
+        except sqlite3.Error:
+            return _error_payload("workflow_preset_store_unavailable", "The workflow preset database is unavailable.")
+        return {"status": "ok", "presets": presets}
+
+    @server.tool()
+    async def magnitude_delete_workflow_preset(preset_id: str) -> dict[str, Any]:
+        """Delete a saved declarative workflow preset by ID."""
+        try:
+            deleted = workflow_presets.delete(preset_id)
+        except sqlite3.Error:
+            return _error_payload("workflow_preset_store_unavailable", "The workflow preset database is unavailable.")
+        if not deleted:
+            return _error_payload("unknown_workflow_preset", "Select an existing workflow preset.")
+        return {"status": "ok", "preset_id": preset_id}
+
+    @server.tool()
+    async def magnitude_run_workflow_preset(
+        preset_id: str,
+        prompt: str,
+        workspace: str | None = None,
+        model: str | None = None,
+        auto_load: bool = False,
+    ) -> dict[str, Any]:
+        """Run a saved declarative workflow preset using its configured engine."""
+        try:
+            preset = workflow_presets.get(preset_id)
+        except sqlite3.Error:
+            return _error_payload("workflow_preset_store_unavailable", "The workflow preset database is unavailable.")
+        if preset is None:
+            return _error_payload("unknown_workflow_preset", "Select an existing workflow preset.")
+        template = preset["prompt_template"]
+        rendered = template.replace("{prompt}", prompt) if "{prompt}" in template else f"{template}\n\n{prompt}"
+        engine = preset["engine"]
+        if engine == "agent":
+            return await magnitude_invoke_subagent(
+                prompt=rendered,
+                workspace=workspace,
+                model=model,
+                auto_load=auto_load,
+                mode=preset["mode"],
+                persona_id=preset["persona_id"],
+                max_model_calls=preset["max_model_calls"],
+            )
+        if engine == "deepagents":
+            return await magnitude_deepagents_plan(
+                prompt=rendered,
+                model=model,
+                auto_load=auto_load,
+            )
+        if engine == "mcp_agent":
+            return await magnitude_mcp_agent_review(
+                prompt=rendered,
+                model=model,
+                auto_load=auto_load,
+            )
+        return _error_payload("invalid_workflow_preset", f"Unsupported workflow preset engine '{engine}'.")
+
+    @server.tool()
+    async def magnitude_list_policy_audit(
+        conversation_id: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List recent durable tool-policy decisions recorded for this session store."""
+        return {
+            "status": "ok",
+            "events": policy_audit.list_events(conversation_id=conversation_id, limit=limit),
+        }
+
+    @server.tool()
+    async def magnitude_stage_change(
+        workspace: str,
+        rel_path: str,
+        new_content: str,
+    ) -> dict[str, Any]:
+        """Stage a workspace file edit with unified diff preview without modifying disk."""
+        try:
+            change = staged_changes.stage(workspace, rel_path, new_content)
+        except ValueError as exc:
+            return _error_payload("invalid_staged_change", str(exc))
+        except sqlite3.Error:
+            return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
+        return {"status": "ok", "change": change}
+
+    @server.tool()
+    async def magnitude_apply_staged_change(
+        change_id: str,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a staged change to disk if its base SHA-256 hash still matches."""
+        ts = datetime.now(timezone.utc).isoformat()
+        try:
+            change = staged_changes.apply(change_id)
+        except KeyError:
+            return _error_payload("unknown_staged_change", "No staged change with that ID exists.")
+        except ValueError as exc:
+            detail = str(exc)
+            if detail.startswith("stale_file:"):
+                policy_audit.record(
+                    PolicyDecision(
+                        "deny",
+                        "deny_stale_file",
+                        detail,
+                        "mcp",
+                        "magnitude_apply_staged_change",
+                        "coding",
+                        ts,
+                    ),
+                    conversation_id=conversation_id,
+                )
+                return _error_payload("stale_file", detail)
+            return _error_payload("invalid_staged_change", detail)
+        except (OSError, sqlite3.Error) as exc:
+            return _error_payload("staged_changes_unavailable", f"Failed to apply staged change: {exc}")
+        policy_audit.record(
+            PolicyDecision(
+                "allow",
+                "allow_staged_apply",
+                f"Applied staged change {change_id} ({change['rel_path']}).",
+                "mcp",
+                "magnitude_apply_staged_change",
+                "coding",
+                ts,
+            ),
+            conversation_id=conversation_id,
+        )
+        return {"status": "ok", "change": change}
+
+    @server.tool()
+    async def magnitude_discard_staged_change(
+        change_id: str,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Discard a pending staged change without modifying disk."""
+        ts = datetime.now(timezone.utc).isoformat()
+        try:
+            discarded = staged_changes.discard(change_id)
+        except sqlite3.Error:
+            return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
+        if not discarded:
+            return _error_payload("unknown_staged_change", "No pending staged change with that ID exists.")
+        policy_audit.record(
+            PolicyDecision(
+                "allow",
+                "allow_staged_discard",
+                f"Discarded staged change {change_id}.",
+                "mcp",
+                "magnitude_discard_staged_change",
+                "coding",
+                ts,
+            ),
+            conversation_id=conversation_id,
+        )
+        return {"status": "ok", "change_id": change_id, "discarded": True}
+
+    @server.tool()
+    async def magnitude_list_staged_changes(
+        workspace: str | None = None,
+        status: str = "staged",
+    ) -> dict[str, Any]:
+        """List staged workspace changes, optionally filtered by workspace and status."""
+        try:
+            changes = staged_changes.list(
+                workspace=workspace,
+                status=None if status == "all" else status,
+            )
+        except ValueError as exc:
+            return _error_payload("invalid_staged_change", str(exc))
+        except sqlite3.Error:
+            return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
+        return {"status": "ok", "changes": changes}
+
     @server.tool(meta=INLINE_UI_META)
     async def magnitude_invoke_subagent(
         prompt: str,
@@ -283,9 +715,39 @@ def create_server(
         output_mode: OutputMode = "text",
         constrain_summary: bool = False,
         subagent_roles: list[str] | None = None,
+        persona_id: str | None = None,
+        project_memory_query: str | None = None,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
+        if persona_id is not None:
+            builtin = PERSONAS.get(persona_id)
+            if builtin is not None:
+                instructions = builtin[1]
+            else:
+                try:
+                    custom = persona_store.get(persona_id)
+                except sqlite3.Error:
+                    return _error_payload("persona_store_unavailable", "The custom persona database is unavailable.")
+                if custom is None:
+                    return _error_payload("unknown_persona", "Select an ID from magnitude_list_personas.")
+                instructions = custom["instructions"]
+                if model is None:
+                    model = custom["model"]
+            if system_instructions:
+                instructions = f"{instructions}\n\n{system_instructions}"
+            system_instructions = instructions
+
         json_summary = output_mode == "json_summary"
+        memory_context = None
+        if project_memory_query is not None:
+            if json_summary:
+                return _error_payload("invalid_request", "Project memory is unavailable in json_summary mode.")
+            try:
+                memory_context = _memory_context(project_memory_query, workspace, client.base_url)
+            except ValueError as exc:
+                return _error_payload("invalid_memory", str(exc))
+            except sqlite3.Error:
+                return _error_payload("memory_unavailable", "The project memory database is unavailable.")
         if constrain_summary and not json_summary:
             return _error_payload("invalid_request", "constrain_summary requires json_summary.")
         if json_summary and (
@@ -319,6 +781,7 @@ def create_server(
 
             req = AgentRunRequest(
                 prompt=prompt,
+                project_memory_context=memory_context,
                 model=resolved_model,
                 base_url=client.base_url,
                 workspace=workspace,
@@ -327,6 +790,7 @@ def create_server(
                 skills=skills,
                 mcp_servers=mcp_servers,
                 system_instructions=system_instructions,
+                persona_id=persona_id,
                 allow_shell=allow_shell,
                 allow_web=allow_web,
                 max_tool_calls=max_tool_calls,
@@ -379,7 +843,9 @@ def create_server(
             await tm.release_reservation(token)
 
     @server.tool()
-    async def magnitude_mcp_agent_review(prompt: str, model: str | None = None, wait_seconds: int = 30) -> dict[str, Any]:
+    async def magnitude_mcp_agent_review(
+        prompt: str, model: str | None = None, wait_seconds: int = 30, auto_load: bool = False,
+    ) -> dict[str, Any]:
         """Run explicit MCP Agent security/API/test review and synthesis using inline text."""
         from magnitude_subagent.mcp_agent_workflows import configured_runtime, run_review, validate_request
 
@@ -395,7 +861,7 @@ def create_server(
             return {"status": "busy", **conflict}
         try:
             try:
-                resolved = await client.resolve_model(model, auto_load=False)
+                resolved = await client.resolve_model(model, auto_load=auto_load)
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
             req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
@@ -408,7 +874,9 @@ def create_server(
             await tm.release_reservation(token)
 
     @server.tool()
-    async def magnitude_deepagents_plan(prompt: str, model: str | None = None, wait_seconds: int = 30) -> dict[str, Any]:
+    async def magnitude_deepagents_plan(
+        prompt: str, model: str | None = None, wait_seconds: int = 30, auto_load: bool = False,
+    ) -> dict[str, Any]:
         """Run an explicit single-turn Deep Agents plan with virtual scratch only."""
         from magnitude_subagent.deepagents_adapter import configured_runtime, run_deepagents_plan, validate_request
 
@@ -424,7 +892,7 @@ def create_server(
             return {"status": "busy", **conflict}
         try:
             try:
-                resolved = await client.resolve_model(model, auto_load=False)
+                resolved = await client.resolve_model(model, auto_load=auto_load)
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
             req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
@@ -501,6 +969,7 @@ def create_server(
         message: str,
         auto_load: bool = False,
         wait_seconds: int = 30,
+        project_memory_query: str | None = None,
     ) -> dict[str, Any]:
         """Continue an existing Magnitude subagent conversation by conversation_id."""
         token, conflict = await tm.try_reserve(
@@ -518,11 +987,24 @@ def create_server(
             except OSError as exc:
                 return _error_payload("corrupt_session", str(exc))
 
+            if isinstance(meta, dict) and meta.get("imported_transcript") is True:
+                return _error_payload("archived_conversation", "Imported transcripts are read-only.")
+
             if not isinstance(meta, dict) or not meta.get("model"):
                 return _error_payload(
                     "corrupt_session",
                     f"Session metadata for '{conversation_id}' is missing required 'model' field.",
                 )
+
+            endpoint = str(meta.get("base_url") or client.base_url)
+            memory_context = None
+            if project_memory_query is not None:
+                try:
+                    memory_context = _memory_context(project_memory_query, meta.get("workspace"), endpoint)
+                except ValueError as exc:
+                    return _error_payload("invalid_memory", str(exc))
+                except sqlite3.Error:
+                    return _error_payload("memory_unavailable", "The project memory database is unavailable.")
 
             expected_model = str(meta["model"])
             try:
@@ -561,16 +1043,28 @@ def create_server(
                     f"Session metadata for '{conversation_id}' has invalid numeric field: {exc}",
                 )
 
+            raw_persona_id = meta.get("persona_id")
+            persona_id_val = raw_persona_id if isinstance(raw_persona_id, str) else None
+            fallback_instructions = meta.get("system_instructions")
+            try:
+                resolved_instructions, _ = resolve_persona_instructions(
+                    persona_store, persona_id_val, fallback_instructions,
+                )
+            except sqlite3.Error:
+                resolved_instructions = fallback_instructions
+
             req = AgentRunRequest(
                 prompt=message,
+                project_memory_context=memory_context,
                 model=expected_model,
-                base_url=str(meta.get("base_url") or client.base_url),
+                base_url=endpoint,
                 workspace=meta.get("workspace"),
                 mode=mode_val,
                 profile=profile_val,
                 skills=meta.get("skills"),
                 mcp_servers=meta.get("mcp_servers"),
-                system_instructions=meta.get("system_instructions"),
+                system_instructions=resolved_instructions,
+                persona_id=persona_id_val,
                 allow_shell=bool(meta.get("allow_shell", False)),
                 allow_web=bool(meta.get("allow_web", False)),
                 max_tool_calls=max_tool_calls_val,
