@@ -5,7 +5,9 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
+import sqlite3
 from typing import Any, Literal
 
 from .agent_runner import AgentMode, is_destructive_command
@@ -182,6 +184,13 @@ class PolicyAuditStore:
                 "conversation_id": conversation_id,
                 **decision.to_dict(),
             }
+
+    def record_safe(self, decision: PolicyDecision, conversation_id: str | None = None) -> dict[str, Any] | None:
+        try:
+            return self.record(decision, conversation_id=conversation_id)
+        except sqlite3.Error as exc:
+            logging.getLogger(__name__).warning("Policy audit write skipped: %s", exc)
+            return None
 
     def list_events(
         self,
