@@ -52,11 +52,12 @@ def validate_loopback_url(url: str, *, allow_remote: bool = False) -> str:
     except (ValueError, httpx.InvalidURL):
         raise CodemodeError("invalid_endpoint", f"Malformed Codemode endpoint URL: '{url}'.") from None
 
-    if parsed_httpx.scheme != parsed.scheme.lower():
+    host = parsed.hostname.lower()
+    httpx_host = (parsed_httpx.host or "").lower()
+    if parsed_httpx.scheme != parsed.scheme.lower() or httpx_host != host:
         raise CodemodeError("invalid_endpoint", f"Malformed Codemode endpoint URL: '{url}'.")
 
-    host = parsed.hostname.lower()
-    if not allow_remote and host not in _LOOPBACK_HOSTS:
+    if not allow_remote and (host not in _LOOPBACK_HOSTS or httpx_host not in _LOOPBACK_HOSTS):
         raise CodemodeError(
             "remote_endpoint_forbidden",
             f"Refusing non-loopback Codemode URL '{url}'. "
@@ -103,7 +104,7 @@ def _parse_sse_jsonrpc(body: str, request_id: int) -> dict[str, Any]:
         if event.get("id") == request_id and ("result" in event or "error" in event):
             return event
     for event in reversed(events):
-        if "result" in event or "error" in event:
+        if event.get("id") is None and "error" in event:
             return event
     raise CodemodeError("invalid_response", "SSE response did not contain a valid JSON-RPC payload.")
 
@@ -184,14 +185,15 @@ class CodemodeClient:
         )
         self.allow_remote = resolved_allow_remote
         self.base_url = validate_loopback_url(raw_url, allow_remote=resolved_allow_remote)
-        self.auth_token = (
-            auth_token if auth_token is not None else os.environ.get("MAGNITUDE_CODEMODE_TOKEN")
-        )
+        raw_token = auth_token if auth_token is not None else os.environ.get("MAGNITUDE_CODEMODE_TOKEN")
+        stripped_token = raw_token.strip() if isinstance(raw_token, str) else ""
+        self.auth_token: str | None = stripped_token or None
         self._rpc_ids = itertools.count(1)
 
     def _headers(self) -> dict[str, str]:
-        if self.auth_token:
-            return {"Authorization": f"Bearer {self.auth_token}"}
+        token = self.auth_token.strip() if isinstance(self.auth_token, str) else ""
+        if token:
+            return {"Authorization": f"Bearer {token}"}
         return {}
 
     def _make_http_client(
@@ -225,7 +227,7 @@ class CodemodeClient:
         except httpx.HTTPError as exc:
             raise CodemodeError("codemode_unreachable", f"Codemode transport error for {path}: {exc}") from exc
 
-        if response.status_code >= 400:
+        if not (200 <= response.status_code < 300):
             snippet = response.text[:200].strip()
             detail = f"Codemode HTTP {response.status_code} for {path}"
             if snippet:
