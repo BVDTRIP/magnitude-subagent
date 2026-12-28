@@ -39,7 +39,8 @@ _GENERIC_STEMS = frozenset({"__init__", "index", "mod", "lib", "main"})
 _PY_FROM_RE = re.compile(r"^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z0-9_.]+)\s+import\s+([^\n#]+)", re.MULTILINE)
 _PY_IMPORT_RE = re.compile(r"^\s*import\s+([^\n#]+)", re.MULTILINE)
 _JS_FROM_RE = re.compile(
-    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]"""
+    r"""^\s*(?:import|export)\s+(?:(?:[^\n'";{]{0,80}\{[^'";}]{0,400}\}|[^\n'";]{0,200}?)\s+from\s+)?['"]([^'"]+)['"]""",
+    re.MULTILINE,
 )
 _JS_CALL_IMPORT_RE = re.compile(r"""(?:require|import)\(\s*['"]([^'"]+)['"]\s*\)""")
 _RUST_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;", re.MULTILINE)
@@ -173,7 +174,7 @@ def _resolve_import_targets(
                 candidates.append(f"{joined}{suffix}")
                 candidates.append(f"{joined}/index{suffix}")
         else:
-            cleaned = target.lstrip("@/")
+            cleaned = target.removeprefix("@/")
             candidates.append(cleaned)
             for suffix in (".ts", ".tsx", ".js", ".jsx", ".mjs"):
                 candidates.append(f"{cleaned}{suffix}")
@@ -234,11 +235,13 @@ def build_repo_map(
                 return _copy_result(entry[1])
 
     file_records: list[tuple[str, str, str]] = []
+    visited = 0
     for root, dirnames, filenames in os.walk(resolved, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for fname in sorted(filenames):
-            if len(file_records) >= clamped_max_files:
+            if visited >= clamped_max_files:
                 break
+            visited += 1
             full_path = Path(root) / fname
             if full_path.is_symlink():
                 continue
@@ -252,7 +255,7 @@ def build_repo_map(
             except (OSError, ValueError):
                 continue
             file_records.append((rel_posix, ext, text))
-        if len(file_records) >= clamped_max_files:
+        if visited >= clamped_max_files:
             break
 
     path_set = {rel for rel, _, _ in file_records}
