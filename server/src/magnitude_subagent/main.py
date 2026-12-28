@@ -31,6 +31,7 @@ from magnitude_subagent.agent_runner import (
 from magnitude_subagent.ast_preview import AstPreviewError, search_python
 from magnitude_subagent.capability_orchestrator import format_capability_brief, orchestrate_agent_turn
 from magnitude_subagent.codemode_client import CodemodeClient, CodemodeError
+from magnitude_subagent.context_compaction import compact_turns
 from magnitude_subagent.rtk_filter import RtkFilterError, filter_output
 from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
@@ -43,6 +44,7 @@ from magnitude_subagent.policy_audit import (
     resolve_permission_level,
 )
 from magnitude_subagent.project_memory import ProjectMemory
+from magnitude_subagent.repo_map import build_repo_map, render_repo_map_section
 from magnitude_subagent.staged_changes import StagedChangeStore
 from magnitude_subagent.session_export import (
     export_bundle,
@@ -216,6 +218,48 @@ def create_server(
             return {"status": "ok", **search_python(source, pattern, replacement)}
         except AstPreviewError as exc:
             return _error_payload(exc.code, str(exc))
+
+    @server.tool()
+    async def magnitude_repo_map(
+        workspace: str,
+        query: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Build a ranked repository import map and compact rendered overview for an absolute workspace."""
+        clamped_limit = max(1, min(int(limit), 100))
+        try:
+            res = build_repo_map(workspace, query=query, limit=clamped_limit)
+        except ValueError as exc:
+            return _error_payload("invalid_workspace", str(exc))
+        return {"status": "ok", **res, "rendered": render_repo_map_section(res)}
+
+    @server.tool()
+    async def magnitude_compact_context(
+        conversation_id: str,
+        keep_recent: int = 4,
+        max_chars: int = 8000,
+    ) -> dict[str, Any]:
+        """Summarize older saved conversation turns while keeping the most recent turns intact."""
+        try:
+            meta = store.load_metadata(conversation_id)
+        except (json.JSONDecodeError, OSError):
+            return _error_payload("corrupt_session", "The saved conversation metadata could not be read.")
+        except ValueError as exc:
+            detail = str(exc)
+            if detail.startswith("Invalid conversation_id"):
+                return _error_payload("invalid_conversation", detail)
+            return _error_payload("unknown_conversation", detail)
+        if not isinstance(meta, dict):
+            return _error_payload("corrupt_session", "The saved conversation metadata is invalid.")
+        try:
+            turns = store.load_transcript(conversation_id, strict=True)
+        except (ValueError, OSError):
+            return _error_payload("corrupt_session", "The saved transcript could not be read.")
+
+        clamped_keep = max(0, min(int(keep_recent), 50))
+        clamped_max_chars = max(200, min(int(max_chars), 32000))
+        compacted = compact_turns(turns, keep_recent=clamped_keep, max_chars=clamped_max_chars)
+        return {"status": "ok", "conversation_id": conversation_id, **compacted}
 
     @server.tool(title="Magnitude Chat", meta=PANE_UI_META)
     async def magnitude_open_chat(conversation_id: str | None = None) -> dict[str, Any]:
