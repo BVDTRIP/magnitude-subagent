@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import json
-import logging
 import math
 import os
 import re
-import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -792,10 +790,7 @@ async def run_agent_turn(
                 route="sdk_tool",
             )
             conv_id = str(getattr(active_agent, "conversation_id", None) or req.conversation_id or "") or None
-            try:
-                policy_audit.record(decision, conversation_id=conv_id)
-            except sqlite3.Error as exc:
-                logging.getLogger(__name__).warning("Policy audit write skipped: %s", exc)
+            policy_audit.record_safe(decision, conversation_id=conv_id)
         _emit("tool_result")
 
     config.hooks = [*(config.hooks or ()), observe_tool_result]

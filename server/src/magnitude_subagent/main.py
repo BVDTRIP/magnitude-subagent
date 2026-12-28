@@ -119,12 +119,6 @@ def create_server(
             return _error_payload("invalid_request", f"wait_seconds must be 0..{maximum}")
         return None
 
-    def _record_audit_safe(decision: PolicyDecision, conversation_id: str | None = None) -> None:
-        try:
-            policy_audit.record(decision, conversation_id=conversation_id)
-        except sqlite3.Error as exc:
-            logging.getLogger(__name__).warning("Policy audit write skipped: %s", exc)
-
     async def _summary_runner(req: AgentRunRequest) -> AgentRunResult:
         started = time.monotonic()
         instruction = (
@@ -662,7 +656,7 @@ def create_server(
         except ValueError as exc:
             detail = str(exc)
             if detail.startswith("stale_file:"):
-                _record_audit_safe(
+                policy_audit.record_safe(
                     PolicyDecision(
                         "deny",
                         "deny_stale_file",
@@ -678,7 +672,7 @@ def create_server(
             return _error_payload("invalid_staged_change", detail)
         except (OSError, sqlite3.Error) as exc:
             return _error_payload("staged_changes_unavailable", f"Failed to apply staged change: {exc}")
-        _record_audit_safe(
+        policy_audit.record_safe(
             PolicyDecision(
                 "allow",
                 "allow_staged_apply",
@@ -705,7 +699,7 @@ def create_server(
             return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
         if not discarded:
             return _error_payload("unknown_staged_change", "No pending staged change with that ID exists.")
-        _record_audit_safe(
+        policy_audit.record_safe(
             PolicyDecision(
                 "allow",
                 "allow_staged_discard",
@@ -906,11 +900,11 @@ def create_server(
         model: str | None,
         wait_seconds: int,
         auto_load: bool,
-        prepare: Callable[[], None],
-        execute: Callable[[AgentRunRequest, Any], Awaitable[AgentRunResult]],
+        prepare: Callable[[], Any],
+        execute: Callable[[AgentRunRequest, Any, Any], Awaitable[AgentRunResult]],
     ) -> dict[str, Any]:
         try:
-            prepare()
+            runtime = prepare()
         except MagnitudeError as exc:
             return _error_payload(exc.code, exc.detail)
         wait_error = _validate_wait_seconds(wait_seconds, maximum=30)
@@ -925,8 +919,12 @@ def create_server(
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
             req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
+
+            async def runner(request: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
+                return await execute(request, runtime, on_progress)
+
             return await tm.start_task(
-                req, execute, wait_seconds=wait_seconds, reservation_token=token, exclusive_task=True
+                req, runner, wait_seconds=wait_seconds, reservation_token=token, exclusive_task=True
             )
         finally:
             await tm.release_reservation(token)
@@ -938,19 +936,18 @@ def create_server(
         """Run explicit MCP Agent security/API/test review and synthesis using inline text."""
         from magnitude_subagent.mcp_agent_workflows import configured_runtime, run_review, validate_request
 
-        python: Path | None = None
-
-        def _prepare() -> None:
-            nonlocal python
+        def _prepare() -> Path:
             validate_request(client, prompt)
-            python = configured_runtime()
-
-        async def _execute(request: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
-            assert python is not None
-            return await run_review(request, client, python, on_progress)
+            return configured_runtime()
 
         return await _run_exclusive_workflow(
-            "mcp-agent-review", prompt, model, wait_seconds, auto_load, _prepare, _execute
+            "mcp-agent-review",
+            prompt,
+            model,
+            wait_seconds,
+            auto_load,
+            _prepare,
+            lambda request, python, on_progress=None: run_review(request, client, python, on_progress),
         )
 
     @server.tool()
@@ -960,19 +957,18 @@ def create_server(
         """Run an explicit single-turn Deep Agents plan with virtual scratch only."""
         from magnitude_subagent.deepagents_adapter import configured_runtime, run_deepagents_plan, validate_request
 
-        python: Path | None = None
-
-        def _prepare() -> None:
-            nonlocal python
+        def _prepare() -> Path:
             validate_request(client, prompt)
-            python = configured_runtime()
-
-        async def _execute(request: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
-            assert python is not None
-            return await run_deepagents_plan(request, client, python, on_progress)
+            return configured_runtime()
 
         return await _run_exclusive_workflow(
-            "deepagents-plan", prompt, model, wait_seconds, auto_load, _prepare, _execute
+            "deepagents-plan",
+            prompt,
+            model,
+            wait_seconds,
+            auto_load,
+            _prepare,
+            lambda request, python, on_progress=None: run_deepagents_plan(request, client, python, on_progress),
         )
 
     @server.tool()
@@ -980,20 +976,18 @@ def create_server(
         """Run explicit local PAL chat, single turn, no workspace or tools. Requires configured sidecar."""
         from magnitude_subagent.pal_adapter import configured_runtime, run_pal_chat, validate_request
 
-        source: Path | None = None
-        python: Path | None = None
-
-        def _prepare() -> None:
-            nonlocal source, python
+        def _prepare() -> tuple[Path, Path]:
             validate_request(client, prompt)
-            source, python = configured_runtime()
-
-        async def _execute(request: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
-            assert source is not None and python is not None
-            return await run_pal_chat(request, client, source, python, on_progress)
+            return configured_runtime()
 
         return await _run_exclusive_workflow(
-            "pal-chat", prompt, model, wait_seconds, False, _prepare, _execute
+            "pal-chat",
+            prompt,
+            model,
+            wait_seconds,
+            False,
+            _prepare,
+            lambda request, runtime, on_progress=None: run_pal_chat(request, client, runtime[0], runtime[1], on_progress),
         )
 
     @server.tool()
