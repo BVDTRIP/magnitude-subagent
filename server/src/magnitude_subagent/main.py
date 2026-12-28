@@ -107,6 +107,10 @@ def create_server(
     policy_audit = PolicyAuditStore(store.save_dir / "policy-audit.sqlite3")
     staged_changes = StagedChangeStore(store.save_dir / "staged-changes.sqlite3")
     workflow_presets = WorkflowPresetStore(store.save_dir / "workflow-presets.sqlite3")
+    try:
+        workflow_presets.seed_builtin_presets()
+    except sqlite3.Error as exc:
+        logging.getLogger(__name__).warning("Failed to seed built-in workflow presets: %s", exc)
 
     def _get_codemode_client() -> CodemodeClient:
         return codemode_client if codemode_client is not None else CodemodeClient()
