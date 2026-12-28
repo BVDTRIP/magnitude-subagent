@@ -16,11 +16,24 @@ from .db import connect_db
 PolicyOutcome = Literal["allow", "deny"]
 PermissionLevel = Literal["allow", "ask", "deny"]
 
+CODEMODE_READONLY_TOOLS = frozenset({
+    "magnitude_search_capabilities",
+    "magnitude_get_capability_details",
+    "magnitude_orchestrate_turn",
+    "search_capabilities",
+    "get_capability_details",
+    "get_execution_status",
+})
+CODEMODE_MUTATING_TOOLS = frozenset({
+    "magnitude_execute_capability",
+    "execute",
+})
+
 _WRITE_TOOLS = frozenset({"write_file", "create_file", "edit_file", "replace_file_content", "multi_replace_file_content", "delete_file"})
-_READ_TOOLS = frozenset({"read_file", "list_dir", "list_directory", "search_directory", "find_file", "find_by_name", "grep_search", "view_file", "view_file_outline", "view_code_item"})
+_READ_TOOLS = frozenset({"read_file", "list_dir", "list_directory", "search_directory", "find_file", "find_by_name", "grep_search", "view_file", "view_file_outline", "view_code_item"}) | CODEMODE_READONLY_TOOLS
 _WEB_TOOLS = frozenset({"search_web", "read_url_content", "fetch_url"})
 _SHELL_TOOLS = frozenset({"run_command"})
-_KNOWN_TOOLS = _SHELL_TOOLS | _WEB_TOOLS | _WRITE_TOOLS | _READ_TOOLS
+_KNOWN_TOOLS = _SHELL_TOOLS | _WEB_TOOLS | _WRITE_TOOLS | _READ_TOOLS | CODEMODE_MUTATING_TOOLS
 
 
 @dataclass(frozen=True)
@@ -69,10 +82,10 @@ def evaluate_tool_policy(
             return PolicyDecision("deny", "deny_web_disabled", "Web tools are disabled for this run.", route, tool, mode, ts)
         return PolicyDecision("allow", "allow_web_enabled", "Web tool permitted.", route, tool, mode, ts)
 
-    if mode == "chat" and (tool in _WRITE_TOOLS or tool in _READ_TOOLS):
+    if mode == "chat" and (tool in _WRITE_TOOLS or tool in _READ_TOOLS or tool in CODEMODE_MUTATING_TOOLS):
         return PolicyDecision("deny", "deny_chat_mode", "Workspace file tools are disabled in chat mode.", route, tool, mode, ts)
 
-    if mode == "readonly" and tool in _WRITE_TOOLS:
+    if mode == "readonly" and (tool in _WRITE_TOOLS or tool in CODEMODE_MUTATING_TOOLS):
         return PolicyDecision("deny", "deny_readonly_mode", "Write tools are disabled in readonly mode.", route, tool, mode, ts)
 
     if route == "sdk_tool" and tool not in _KNOWN_TOOLS:
@@ -124,6 +137,7 @@ def resolve_permission_level(
         return "deny"
     if (
         decision.tool_name in _WRITE_TOOLS
+        or decision.tool_name in CODEMODE_MUTATING_TOOLS
         or decision.tool_name in _SHELL_TOOLS
         or decision.rule == "allow_unknown_coding_tool"
         or decision.reason == "allow_unknown_coding_tool"
