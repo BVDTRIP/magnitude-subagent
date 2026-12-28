@@ -255,7 +255,7 @@ def test_stage_and_apply_reject_symlinks_junctions_and_reparse_points(tmp_path: 
     def fake_lstat(path, *args, **kwargs):
         res = real_lstat(path, *args, **kwargs)
         if Path(path) == file_target:
-            if getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+            if getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0) and hasattr(res, "st_file_attributes"):
                 return FakeStat(res, mode=res.st_mode, attrs=res.st_file_attributes | reparse_flag)
             return FakeStat(res, mode=(res.st_mode & ~0o170000) | stat.S_IFLNK, attrs=0)
         return res

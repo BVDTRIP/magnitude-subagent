@@ -877,9 +877,15 @@ async def test_run_agent_turn_reuses_prebuilt_agent_config(tmp_path, monkeypatch
         main_build_calls += 1
         return real_build(*args, **kwargs)
 
+    real_run_agent_turn = run_agent_turn
+
+    async def fake_run_agent_turn(*args, **kwargs):
+        kwargs.setdefault("agent_factory", FakeAgent)
+        return await real_run_agent_turn(*args, **kwargs)
+
     monkeypatch.setattr(main_mod, "build_agent_config", counting_build)
     monkeypatch.setattr(runner_mod, "build_agent_config", counting_build)
-    monkeypatch.setattr(runner_mod, "Agent", FakeAgent)
+    monkeypatch.setattr(main_mod, "run_agent_turn", fake_run_agent_turn)
 
     client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
     client.resolve_model = AsyncMock(return_value="m1")

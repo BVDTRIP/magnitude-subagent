@@ -16,7 +16,7 @@
 - **License boundary (ADR 001):** Preserve MIT license; implement behavior natively, never copy AGPL-3.0 code from `locally-uncensored`.
 - **Read-only child isolation:** `researcher`/`reviewer` roles must never gain write/shell privileges; preserve `max_subagent_depth` clamping (`1..3`).
 - **Verification gate:** Every task must pass `uv --directory server run pytest -v -W error --basetemp="<dedicated_dir>"` and `uv --directory server run --no-sync magnitude-subagent doctor --offline --json`.
-- **Worktree isolation:** Commit only on `feat/locally-uncensored-migration` in `C:\Users\BVD\.codex\worktrees\locally-uncensored-migration\magnitude-subagent`; never push or merge without explicit authorization.
+- **Worktree isolation:** Commit only on `feat/locally-uncensored-migration` in `<worktree-root>/magnitude-subagent`; never push or merge without explicit authorization.
 
 ## Review Focus
 
