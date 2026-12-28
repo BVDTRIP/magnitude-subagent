@@ -149,3 +149,28 @@ async def test_opt_in_planner_rejects_invalid_tool_arguments_without_unbounded_r
     with pytest.raises(MagnitudeError, match="planner_failed"):
         await make_documentation_plan_with_word_count(client, "ready", "Clarify the README")
     assert len(requests) == 2
+
+
+async def test_missing_tool_preserves_error_code(monkeypatch):
+    pytest.importorskip("pydantic_ai")
+    import httpx
+
+    monkeypatch.setattr("magnitude_subagent.magnitude_client.getproxies", lambda: {})
+
+    def reply(request):
+        return httpx.Response(200, json={
+            "id": "planner-no-tool", "object": "chat.completion", "created": 0, "model": "ready",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "Skipped the tool.",
+            }}],
+        })
+
+    class MockAsyncClient(httpx.AsyncClient):
+        def __init__(self, **kw):
+            super().__init__(transport=httpx.MockTransport(reply), **kw)
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockAsyncClient)
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1", api_key="")
+    with pytest.raises(MagnitudeError) as caught:
+        await make_documentation_plan_with_word_count(client, "ready", "Clarify the README")
+    assert caught.value.code == "planner_tool_missing"

@@ -49,7 +49,7 @@ async def make_documentation_plan_with_word_count(client: MagnitudeClient, model
 
 async def _make_documentation_plan(
     client: MagnitudeClient, model: str, brief: str, *, allow_tool: bool,
-) -> DocumentationPlan:
+) -> tuple[DocumentationPlan, int | None]:
     base_url = validate_planner_request(client, brief)
     try:
         import pydantic_ai
@@ -138,6 +138,8 @@ async def _make_documentation_plan(
                 model_settings=model_settings,
             )
             return result.output, count if allow_tool else None
+    except MagnitudeError:
+        raise
     except Exception:
         raise MagnitudeError("planner_failed", "The local model did not return a valid documentation outline.") from None
 

@@ -86,6 +86,7 @@ class AgentRunRequest:
     skills: list[str] | None = None
     mcp_servers: list[str] | None = None
     system_instructions: str | None = None
+    custom_system_instructions: str | None = None
     persona_id: str | None = None
     allow_shell: bool = False
     allow_web: bool = False
@@ -893,6 +894,7 @@ async def run_agent_turn(
                 "skills": req.skills,
                 "mcp_servers": req.mcp_servers,
                 "system_instructions": req.system_instructions,
+                "custom_system_instructions": req.custom_system_instructions,
                 "persona_id": req.persona_id,
                 "allow_shell": req.allow_shell,
                 "allow_web": req.allow_web,

@@ -719,6 +719,7 @@ def create_server(
         project_memory_query: str | None = None,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
+        custom_system_instructions = system_instructions
         if persona_id is not None:
             builtin = PERSONAS.get(persona_id)
             if builtin is not None:
@@ -790,6 +791,7 @@ def create_server(
                 skills=skills,
                 mcp_servers=mcp_servers,
                 system_instructions=system_instructions,
+                custom_system_instructions=custom_system_instructions,
                 persona_id=persona_id,
                 allow_shell=allow_shell,
                 allow_web=allow_web,
@@ -1046,12 +1048,23 @@ def create_server(
             raw_persona_id = meta.get("persona_id")
             persona_id_val = raw_persona_id if isinstance(raw_persona_id, str) else None
             fallback_instructions = meta.get("system_instructions")
+            raw_custom_instructions = meta.get("custom_system_instructions")
+            custom_instructions_val = (
+                raw_custom_instructions if isinstance(raw_custom_instructions, str) and raw_custom_instructions else None
+            )
             try:
-                resolved_instructions, _ = resolve_persona_instructions(
+                resolved_instructions, source = resolve_persona_instructions(
                     persona_store, persona_id_val, fallback_instructions,
                 )
             except sqlite3.Error:
                 resolved_instructions = fallback_instructions
+                source = "fallback" if fallback_instructions else "none"
+            if source == "live" and custom_instructions_val:
+                resolved_instructions = (
+                    f"{resolved_instructions}\n\n{custom_instructions_val}"
+                    if resolved_instructions
+                    else custom_instructions_val
+                )
 
             req = AgentRunRequest(
                 prompt=message,
@@ -1064,6 +1077,7 @@ def create_server(
                 skills=meta.get("skills"),
                 mcp_servers=meta.get("mcp_servers"),
                 system_instructions=resolved_instructions,
+                custom_system_instructions=custom_instructions_val,
                 persona_id=persona_id_val,
                 allow_shell=bool(meta.get("allow_shell", False)),
                 allow_web=bool(meta.get("allow_web", False)),

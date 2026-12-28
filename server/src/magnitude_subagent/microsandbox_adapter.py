@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 import time
 import uuid
 
@@ -36,7 +35,7 @@ def configured_runtime() -> tuple[Path, Path]:
     try:
         if marker.read_text(encoding="utf-8").strip() != IMAGE:
             raise ValueError()
-        lock_text = lock.read_text(encoding="utf-8")
+        lock_text = lock.read_text(encoding="utf-8").replace("\r\n", "\n")
         if not re.search(r"(?m)^microsandbox==0\.8\.4 \\\\?$", lock_text):
             # Keep the version pin independent from platform-specific wheel hash lines.
             if not re.search(r"(?m)^microsandbox==0\.8\.4\s+\\$", lock_text):
@@ -47,10 +46,11 @@ def configured_runtime() -> tuple[Path, Path]:
         manifest_key = hashlib.sha256(IMAGE.encode("utf-8")).hexdigest()
         manifest_file = cache / "manifests" / f"{manifest_key}.json"
         layer_file = cache / "layers" / f"{LAYER_DIGEST.replace(':', '_')}.erofs"
-        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        manifest_text = manifest_file.read_text(encoding="utf-8")
+        manifest = json.loads(manifest_text)
         if manifest.get("manifest_digest") != MANIFEST_DIGEST:
             raise ValueError()
-        if LAYER_DIGEST not in manifest_file.read_text(encoding="utf-8") or not layer_file.is_file():
+        if LAYER_DIGEST not in manifest_text or not layer_file.is_file():
             raise ValueError()
     except (OSError, ValueError, json.JSONDecodeError, RecursionError):
         raise RuntimeError("microsandbox_unavailable: runtime pin or cached image mismatch") from None

@@ -1,3 +1,6 @@
+import hashlib
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -50,3 +53,47 @@ def test_inventory_configured_probe_is_not_live_health(tmp_path, monkeypatch):
     assert item["installed_versions"] == {}
     assert "probe" in item["scope"].lower()
     assert "not" in item["limit"].lower()
+
+
+def test_lockfile_validation_handles_crlf(tmp_path, monkeypatch):
+    import os
+
+    root = tmp_path / "msb"
+    python = root / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"")
+    (root / "fixture-image.txt").write_text(microsandbox_adapter.IMAGE, encoding="utf-8")
+    lock = root / "requirements.lock"
+    lock.write_bytes(
+        b"microsandbox==0.8.4 \\\r\n"
+        b"    --hash=sha256:abc\r\n"
+        b"microsandbox-core==0.8.4 \\\r\n"
+        b"    --hash=sha256:def\r\n"
+    )
+    manifest_key = hashlib.sha256(microsandbox_adapter.IMAGE.encode("utf-8")).hexdigest()
+    manifest_file = root / "runtime" / "cache" / "manifests" / f"{manifest_key}.json"
+    manifest_file.parent.mkdir(parents=True)
+    manifest_file.write_text(
+        json.dumps({
+            "manifest_digest": microsandbox_adapter.MANIFEST_DIGEST,
+            "layers": [microsandbox_adapter.LAYER_DIGEST],
+        }),
+        encoding="utf-8",
+    )
+    layer_file = root / "runtime" / "cache" / "layers" / f"{microsandbox_adapter.LAYER_DIGEST.replace(':', '_')}.erofs"
+    layer_file.parent.mkdir(parents=True)
+    layer_file.write_bytes(b"")
+
+    orig_read_text = Path.read_text
+
+    def raw_crlf_read_text(self: Path, *args, **kwargs) -> str:
+        if self == lock.resolve():
+            return self.read_bytes().decode("utf-8")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", raw_crlf_read_text)
+    monkeypatch.setenv("MAGNITUDE_MICROSANDBOX_ROOT", str(root))
+
+    resolved_root, resolved_python = microsandbox_adapter.configured_runtime()
+    assert resolved_root == root.resolve()
+    assert resolved_python == python.resolve()
