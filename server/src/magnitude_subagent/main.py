@@ -940,14 +940,39 @@ def create_server(
             return _error_payload("capability_denied", decision.reason)
         token_value = (approval_token or "").strip()
         if level == "ask" and not token_value:
-            policy_audit.record_safe(decision, conversation_id=conversation_id)
+            policy_audit.record_safe(
+                PolicyDecision(
+                    "deny",
+                    "deny_approval_required",
+                    "Explicit approval_token required in coding mode.",
+                    decision.route,
+                    decision.tool_name,
+                    decision.mode,
+                    decision.timestamp,
+                ),
+                conversation_id=conversation_id,
+            )
             return {
                 "status": "pending_approval",
                 "error": "approval_required",
                 "capability_id": capability_id,
                 "detail": "An explicit operator approval_token is required to execute capabilities in coding mode.",
             }
-        policy_audit.record_safe(decision, conversation_id=conversation_id)
+        if level == "ask" and token_value:
+            policy_audit.record_safe(
+                PolicyDecision(
+                    "allow",
+                    "allow_with_approval_token",
+                    decision.reason,
+                    decision.route,
+                    decision.tool_name,
+                    decision.mode,
+                    decision.timestamp,
+                ),
+                conversation_id=conversation_id,
+            )
+        else:
+            policy_audit.record_safe(decision, conversation_id=conversation_id)
         exec_args: dict[str, Any] = {
             "mode": "single",
             "capability_id": capability_id,
@@ -1295,8 +1320,12 @@ def create_server(
             except OSError as exc:
                 return _error_payload("corrupt_session", str(exc))
 
-            if isinstance(meta, dict) and meta.get("imported_transcript") is True:
-                return _error_payload("archived_conversation", "Imported transcripts are read-only.")
+            if isinstance(meta, dict) and (
+                meta.get("imported_transcript") is True
+                or meta.get("archive") is True
+                or meta.get("mode") == "archive"
+            ):
+                return _error_payload("archived_conversation", "Archived conversations and imported transcripts are read-only.")
 
             if not isinstance(meta, dict) or not meta.get("model"):
                 return _error_payload(
