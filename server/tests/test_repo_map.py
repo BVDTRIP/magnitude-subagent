@@ -125,3 +125,68 @@ def test_build_repo_map_ttl_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     now[0] += 61.0
     refreshed = build_repo_map(str(tmp_path), ttl_seconds=60.0)
     assert [f["path"] for f in refreshed["files"]] == ["first.py", "second.py"]
+
+
+def test_build_repo_map_js_alias_prefix_and_scoped_packages(tmp_path: Path) -> None:
+    types_dir = tmp_path / "src" / "types"
+    types_dir.mkdir(parents=True)
+    (types_dir / "node.ts").write_text("export interface NodeInfo { id: string }\n", encoding="utf-8")
+    (tmp_path / "src" / "other.ts").write_text("export const other = 1;\n", encoding="utf-8")
+    (tmp_path / "src" / "pkg_user.ts").write_text(
+        "import type { Process } from '@types/node';\n",
+        encoding="utf-8",
+    )
+
+    # Scoped npm package @types/node must NOT boost src/types/node.ts.
+    without_alias = build_repo_map(str(tmp_path), ttl_seconds=0.0)
+    scores_without = {item["path"]: item["score"] for item in without_alias["files"]}
+    assert scores_without["src/types/node.ts"] == 0.0
+
+    # Local @/types/node alias MUST boost src/types/node.ts.
+    (tmp_path / "src" / "alias_user.ts").write_text(
+        "import type { NodeInfo } from '@/types/node';\n",
+        encoding="utf-8",
+    )
+    with_alias = build_repo_map(str(tmp_path), ttl_seconds=0.0)
+    scores_with = {item["path"]: item["score"] for item in with_alias["files"]}
+    assert scores_with["src/types/node.ts"] == 1.0
+
+
+def test_build_repo_map_js_from_regex_avoids_false_positives_and_supports_multiline(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "y.ts").write_text("export const y = 1;\n", encoding="utf-8")
+    (tmp_path / "baz.ts").write_text("export const baz = 1;\n", encoding="utf-8")
+    (tmp_path / "leaf.ts").write_text("export const a = 1;\nexport const b = 2;\n", encoding="utf-8")
+    (tmp_path / "consumer.ts").write_text(
+        "reimport x from './y';\n"
+        "export const x = 1;\n"
+        "// migrated from\n"
+        "const s = './baz';\n"
+        "import {\n"
+        "  a,\n"
+        "  b,\n"
+        "} from './leaf';\n",
+        encoding="utf-8",
+    )
+
+    res = build_repo_map(str(tmp_path), ttl_seconds=0.0)
+    scores = {item["path"]: item["score"] for item in res["files"]}
+    assert scores["y.ts"] == 0.0
+    assert scores["baz.ts"] == 0.0
+    assert scores["leaf.ts"] == 1.0
+
+
+def test_build_repo_map_max_files_caps_total_visited_files(tmp_path: Path) -> None:
+    (tmp_path / "01_asset.txt").write_text("ignored asset 1\n", encoding="utf-8")
+    (tmp_path / "02_config.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "03_first.py").write_text("def first():\n    pass\n", encoding="utf-8")
+    (tmp_path / "04_second.py").write_text("def second():\n    pass\n", encoding="utf-8")
+
+    # Visiting 2 files hits two non-source files and stops before 03_first.py.
+    capped_two = build_repo_map(str(tmp_path), max_files=2, ttl_seconds=0.0)
+    assert capped_two["count"] == 0
+
+    # Visiting 3 files reaches 03_first.py and stops before 04_second.py.
+    capped_three = build_repo_map(str(tmp_path), max_files=3, ttl_seconds=0.0)
+    assert [item["path"] for item in capped_three["files"]] == ["03_first.py"]
