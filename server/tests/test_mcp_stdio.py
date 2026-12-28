@@ -47,8 +47,11 @@ async def test_production_stdio_contract(tmp_path):
         inventory = await smoke.call_tool(session, "magnitude_ui_integrations", {})
         assert inventory["status"] == "ok"
         assert inventory["live_health_checked"] is False
-        assert len(inventory["integrations"]) == 10
-        assert {item["id"] for item in inventory["integrations"] if item["state"] == "offline_only"} == {"bfcl"}
+        assert len(inventory["integrations"]) == 13
+        assert {"codemode", "capability-wiki", "rizzo-flow"}.issubset(
+            {item["id"] for item in inventory["integrations"]}
+        )
+        assert {item["id"] for item in inventory["integrations"] if item["state"] == "offline_only"} == {"bfcl", "capability-wiki", "rizzo-flow"}
         assert all(item["state"] == "unavailable" for item in inventory["integrations"] if item["id"] in {"pal", "deepagents", "mcp-agent"})
 
 
