@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
+import os
 from typing import Any
 
 from magnitude_subagent import rtk_filter, pal_adapter, deepagents_adapter, mcp_agent_workflows, microsandbox_adapter
+from magnitude_subagent.codemode_client import CodemodeError, validate_loopback_url
 from magnitude_subagent.magnitude_client import MagnitudeError
 
 
@@ -76,6 +78,16 @@ def integration_inventory() -> list[dict[str, Any]]:
         microsandbox_state = "present"
     except (RuntimeError, OSError):
         microsandbox_state = "blocked"
+    codemode_url = os.environ.get("MAGNITUDE_CODEMODE_URL", "").strip()
+    if not codemode_url:
+        codemode_state = "unavailable"
+    else:
+        allow_remote = os.environ.get("MAGNITUDE_ALLOW_REMOTE", "").strip().lower() in ("1", "true", "yes")
+        try:
+            validate_loopback_url(codemode_url, allow_remote=allow_remote)
+            codemode_state = "present"
+        except CodemodeError:
+            codemode_state = "blocked"
     result.extend([
         probe("bfcl", "BFCL", "2026.3.23", "Versioned local tool-call fixture and offline scorer.",
               "Explicit local inference CLI for three single-turn fixtures. No full benchmark coverage."),
@@ -94,5 +106,17 @@ def integration_inventory() -> list[dict[str, Any]]:
             "scope": "Opt-in fixed two-guest isolation probe; MAGNITUDE_MICROSANDBOX_ROOT.",
             "limit": "Runtime presence is not live health or SDK shell isolation. Network enforcement is not verified. No host fallback.",
         },
+        {
+            "id": "codemode", "name": "Codemode Gateway", "version": "local",
+            "state": codemode_state, "installed_versions": {},
+            "scope": "Opt-in capability routing and MCP gateway; MAGNITUDE_CODEMODE_URL (defaults to http://127.0.0.1:4319).",
+            "limit": "Config and loopback URL check only; not live health or daemon reachability.",
+        },
+        probe("capability-wiki", "Agent Capability Wiki", "local",
+              "Local skill discovery catalog for smart routing.",
+              "Routed via Codemode /orchestrate when enabled; no live health checked here."),
+        probe("rizzo-flow", "Rizzo Flow (System One)", "local",
+              "Optional zero-token intent router; MAGNITUDE_RIZZO_URL.",
+              "Zero-token routing invoked by Codemode /orchestrate when enabled; fails open if offline."),
     ])
     return result
