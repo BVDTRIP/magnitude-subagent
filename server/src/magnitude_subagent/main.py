@@ -46,6 +46,7 @@ from magnitude_subagent.policy_audit import (
 )
 from magnitude_subagent.project_memory import ProjectMemory
 from magnitude_subagent.repo_map import build_repo_map, render_repo_map_section
+from magnitude_subagent.search_providers import search_provider_catalog
 from magnitude_subagent.staged_changes import StagedChangeStore
 from magnitude_subagent.session_export import (
     export_bundle,
@@ -388,6 +389,37 @@ def create_server(
             return {"status": "ok", **export_bundle(exports)}
         except ValueError as exc:
             return _error_payload("invalid_export", str(exc))
+
+    @server.tool()
+    async def magnitude_fork_conversation(
+        conversation_id: str,
+        up_to_turn: int,
+    ) -> dict[str, Any]:
+        """Fork a saved conversation up to a 1-indexed turn boundary without altering the original."""
+        conflict = tm.conversation_busy(conversation_id)
+        if conflict is not None:
+            return {"status": "busy", **conflict}
+        try:
+            fork_id = store.fork_session(conversation_id, up_to_turn)
+        except (json.JSONDecodeError, OSError):
+            return _error_payload("corrupt_session", "The saved conversation could not be read or forked.")
+        except ValueError as exc:
+            detail = str(exc)
+            if detail.startswith("Invalid conversation_id"):
+                return _error_payload("invalid_conversation", detail)
+            if detail.startswith("Unknown conversation_id"):
+                return _error_payload("unknown_conversation", detail)
+            if detail.startswith("up_to_turn"):
+                return _error_payload("invalid_turn_index", detail)
+            return _error_payload("corrupt_session", detail)
+        return {
+            "status": "ok",
+            "conversation_id": fork_id,
+            "forked_from": conversation_id,
+            "forked_at_turn": up_to_turn,
+            "turn_count": up_to_turn,
+            "archive": True,
+        }
 
     @server.tool(meta=APP_ONLY_META)
     async def magnitude_ui_get_session(conversation_id: str) -> dict[str, Any]:
@@ -863,6 +895,11 @@ def create_server(
         except CodemodeError as exc:
             return _error_payload(exc.code, exc.detail)
         return {"status": "ok", "result": res}
+
+    @server.tool()
+    async def magnitude_search_providers() -> dict[str, Any]:
+        """List supported web search providers and key presence status without exposing secrets."""
+        return {"status": "ok", "providers": search_provider_catalog()}
 
     @server.tool()
     async def magnitude_get_capability_details(

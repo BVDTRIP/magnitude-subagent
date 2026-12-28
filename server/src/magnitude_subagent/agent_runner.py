@@ -320,6 +320,43 @@ class SessionStore:
         sessions.sort(key=lambda s: s["updated_at"], reverse=True)
         return sessions[:limit]
 
+    def fork_session(self, conversation_id: str, up_to_turn: int) -> str:
+        """Create an archived fork containing the first `up_to_turn` turns without mutating the source."""
+        self._validate_conversation_id(conversation_id)
+        meta = self.load_metadata(conversation_id)
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid metadata for conversation_id '{conversation_id}'.")
+        turns = self.load_transcript(conversation_id, strict=True)
+        if isinstance(up_to_turn, bool) or not isinstance(up_to_turn, int) or not 1 <= up_to_turn <= len(turns):
+            raise ValueError(f"up_to_turn must be an integer between 1 and {len(turns)}.")
+
+        fork_id = f"fork-{uuid4().hex}"
+        forked_turns = [dict(turn) for turn in turns[:up_to_turn]]
+        forked_meta = dict(meta)
+        forked_meta.pop("fingerprint", None)
+        forked_meta.update(
+            {
+                "forked_from": conversation_id,
+                "forked_at_turn": up_to_turn,
+                "archive": True,
+                "source_format": "magnitude_fork",
+                "turn_count": len(forked_turns),
+                "last_prompt": str(forked_turns[-1].get("prompt", ""))[:140] if forked_turns else "",
+                "last_reply": str(forked_turns[-1].get("text", ""))[:140] if forked_turns else "",
+            }
+        )
+
+        transcript_path = self._transcript_path(fork_id)
+        meta_path = self._meta_path(fork_id)
+        try:
+            write_text_atomic(transcript_path, json.dumps(forked_turns, indent=2))
+            self.save_metadata(fork_id, forked_meta)
+        except OSError:
+            meta_path.unlink(missing_ok=True)
+            transcript_path.unlink(missing_ok=True)
+            raise
+        return fork_id
+
     def delete_session(self, conversation_id: str) -> bool:
         """Delete stored metadata, transcript, and SDK SQLite trajectory files for a conversation."""
         safe_id = self._validate_conversation_id(conversation_id)
