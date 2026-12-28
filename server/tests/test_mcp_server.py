@@ -1775,6 +1775,10 @@ async def test_execute_capability_requires_approval_token_in_coding_mode(
     )
     assert audit["status"] == "ok"
     assert len(audit["events"]) == 4
+    decisions = {(ev["decision"], ev["rule"]) for ev in audit["events"]}
+    assert decisions == {("deny", "deny_approval_required"), ("allow", "allow_with_approval_token")}
+    assert sum(1 for ev in audit["events"] if ev["decision"] == "deny") == 3
+    assert sum(1 for ev in audit["events"] if ev["decision"] == "allow") == 1
     assert secret_token not in json.dumps(audit)
 
 

@@ -922,3 +922,62 @@ async def test_run_agent_turn_reuses_prebuilt_agent_config(tmp_path, monkeypatch
         "wait_seconds": 5,
     })
     assert main_build_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_extract_tool_meta_falls_back_to_call_name_when_result_name_missing(tmp_path):
+    from google.antigravity.types import StopReason, ToolCall, ToolResult, UsageMetadata
+    from magnitude_subagent.policy_audit import PolicyAuditStore
+
+    class FakeChunkResponse:
+        stop_reason = StopReason.MAX_TOOL_CALLS_EXCEEDED
+        usage_metadata = UsageMetadata(prompt_token_count=4, candidates_token_count=2)
+
+        @property
+        def chunks(self):
+            return self._gen()
+
+        async def _gen(self):
+            yield ToolCall(id="tc-miss", name="read_file", args={"path": "missing.txt"}, step_index=0)
+            await self.hook.run(None, ToolResult(id="tc-miss", name="", error="FileNotFoundError: No such file or directory"))
+
+        async def text(self) -> str:
+            return "Handled."
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.conversation_id = "conv-fallback-name"
+            self.hooks = config.hooks or []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt: str):
+            response = FakeChunkResponse()
+            response.hook = self.hooks[0]
+            return response
+
+    store = SessionStore(tmp_path / "sessions")
+    audit = PolicyAuditStore(tmp_path / "audit.sqlite3")
+    req = AgentRunRequest(
+        prompt="read missing",
+        model="qwen3.8",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="readonly",
+    )
+    res = await run_agent_turn(req, store, agent_factory=FakeAgent, policy_audit=audit)
+    assert res.tool_calls == [
+        {
+            "name": "read_file",
+            "args": {"path": "missing.txt"},
+            "status": "error",
+            "hint": "Path not found. Check spelling or list the parent directory first.",
+        }
+    ]
+    rows = audit.list_events(conversation_id="conv-fallback-name")
+    assert any(r["tool_name"] == "read_file" and r["decision"] == "allow" for r in rows)
+    assert not any(r["tool_name"] == "unknown" for r in rows)

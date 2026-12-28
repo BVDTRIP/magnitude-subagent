@@ -336,6 +336,7 @@ class SessionStore:
         forked_meta.pop("fingerprint", None)
         forked_meta.update(
             {
+                "mode": "archive",
                 "forked_from": conversation_id,
                 "forked_at_turn": up_to_turn,
                 "archive": True,
@@ -869,10 +870,15 @@ async def run_agent_turn(
         tool_name = (raw_name if isinstance(raw_name, str) else str(raw_name or "")).strip() or "unknown"
         raw_args = getattr(result, "args", None)
         result_id = getattr(result, "id", None)
-        if raw_args is None and result_id is not None:
+        if result_id is not None:
             call_entry = calls_by_id.get(result_id)
             if isinstance(call_entry, dict):
-                raw_args = call_entry.get("args")
+                if tool_name == "unknown":
+                    fallback_name = call_entry.get("name")
+                    if isinstance(fallback_name, str) and fallback_name.strip():
+                        tool_name = fallback_name.strip()
+                if raw_args is None:
+                    raw_args = call_entry.get("args")
         tool_args = raw_args if isinstance(raw_args, dict) else None
         err_parts = [
             str(part).strip()

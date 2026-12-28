@@ -75,6 +75,7 @@ def test_fork_session_copies_prefix_and_leaves_original_untouched(tmp_path):
     assert fork_meta["forked_from"] == orig_id
     assert fork_meta["forked_at_turn"] == 2
     assert fork_meta["archive"] is True
+    assert fork_meta["mode"] == "archive"
     assert fork_meta["source_format"] == "magnitude_fork"
     assert fork_meta["turn_count"] == 2
     assert fork_meta["last_prompt"] == "prompt 2"
@@ -236,8 +237,20 @@ async def test_mcp_fork_and_search_providers_tools_registered(tmp_path, monkeypa
     assert forked["forked_from"] == "conv-1"
     assert forked["forked_at_turn"] == 1
     assert forked["archive"] is True
+    assert store.load_metadata(forked["conversation_id"])["mode"] == "archive"
     assert len(store.load_transcript(forked["conversation_id"], strict=True)) == 1
     assert len(store.load_transcript("conv-1", strict=True)) == 2
+
+    resumed = _extract_payload(
+        await server.call_tool(
+            "magnitude_send_message",
+            {"conversation_id": forked["conversation_id"], "message": "should fail"},
+        )
+    )
+    assert resumed["status"] == "error"
+    assert resumed["error"] == "archived_conversation"
+    assert len(store.load_transcript(forked["conversation_id"], strict=True)) == 1
+    assert store.load_metadata(forked["conversation_id"])["forked_from"] == "conv-1"
 
     bad_fork = _extract_payload(
         await server.call_tool(
