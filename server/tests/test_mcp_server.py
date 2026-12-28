@@ -11,7 +11,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult, SessionStore
+from magnitude_subagent.agent_runner import AgentRunRequest, AgentRunResult, SessionStore, build_agent_config
+from magnitude_subagent.codemode_client import CodemodeClient
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.main import PERSONAS, create_server
 from magnitude_subagent.personas import PersonaStore, resolve_persona_instructions
@@ -74,6 +75,10 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_list_workflow_presets",
         "magnitude_delete_workflow_preset",
         "magnitude_run_workflow_preset",
+        "magnitude_orchestrate_turn",
+        "magnitude_search_capabilities",
+        "magnitude_get_capability_details",
+        "magnitude_execute_capability",
         "magnitude_invoke_subagent",
         "magnitude_send_message",
         "magnitude_task_status",
@@ -1562,3 +1567,403 @@ async def test_json_summary_forwards_custom_persona_sampling_hints(tmp_path: Pat
     }))
     assert res["status"] == "completed"
     assert seen_kwargs == [{"temperature": 0.25, "top_p": 0.8}]
+
+
+@pytest.mark.asyncio
+async def test_codemode_tools_registered_and_fail_open_when_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock,
+) -> None:
+    import httpx
+
+    # Lazy-init guarantee: invalid/remote MAGNITUDE_CODEMODE_URL must not crash create_server().
+    monkeypatch.setenv("MAGNITUDE_CODEMODE_URL", "https://remote.example.com")
+    monkeypatch.delenv("MAGNITUDE_ALLOW_REMOTE", raising=False)
+    lazy_server = create_server(session_store=SessionStore(tmp_path / "lazy"))
+    tool_names = {t.name for t in await lazy_server.list_tools()}
+    assert {
+        "magnitude_orchestrate_turn",
+        "magnitude_search_capabilities",
+        "magnitude_get_capability_details",
+        "magnitude_execute_capability",
+    } <= tool_names
+
+    # Invalid env config still fails structured when a Codemode tool is actually invoked.
+    bad_env_res = _extract_payload(
+        await lazy_server.call_tool("magnitude_search_capabilities", {"query": "git"})
+    )
+    assert bad_env_res["status"] == "error"
+    assert bad_env_res["error"] == "remote_endpoint_forbidden"
+
+    # Loopback client with offline daemon returns structured error payloads and smart_routing fails open.
+    monkeypatch.delenv("MAGNITUDE_CODEMODE_URL", raising=False)
+    respx_mock.post("http://127.0.0.1:4319/orchestrate").mock(
+        side_effect=httpx.ConnectError("connection refused")
+    )
+    respx_mock.post("http://127.0.0.1:4319/mcp").mock(
+        side_effect=httpx.ConnectError("connection refused")
+    )
+
+    mag_client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    mag_client.resolve_model = AsyncMock(return_value="m1")
+
+    async def fake_runner(req: AgentRunRequest) -> AgentRunResult:
+        return AgentRunResult(conversation_id="conv-offline", model=req.model, text="ok")
+
+    cm_client = CodemodeClient(base_url="http://127.0.0.1:4319")
+    server = create_server(
+        magnitude_client=mag_client,
+        session_store=SessionStore(tmp_path / "offline"),
+        runner=fake_runner,
+        codemode_client=cm_client,
+    )
+
+    orch_err = _extract_payload(
+        await server.call_tool("magnitude_orchestrate_turn", {"task": "inspect auth module"})
+    )
+    assert orch_err["status"] == "error"
+    assert orch_err["error"] == "codemode_unreachable"
+
+    search_err = _extract_payload(
+        await server.call_tool("magnitude_search_capabilities", {"query": "git"})
+    )
+    assert search_err["status"] == "error"
+    assert search_err["error"] == "codemode_unreachable"
+
+    details_err = _extract_payload(
+        await server.call_tool("magnitude_get_capability_details", {"capability_ids": ["git__status"]})
+    )
+    assert details_err["status"] == "error"
+    assert details_err["error"] == "codemode_unreachable"
+
+    # smart_routing=True must fail open when Codemode is unreachable.
+    invoked = _extract_payload(
+        await server.call_tool(
+            "magnitude_invoke_subagent",
+            {
+                "prompt": "inspect auth module",
+                "mode": "chat",
+                "smart_routing": True,
+                "wait_seconds": 5,
+            },
+        )
+    )
+    assert invoked["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_execute_capability_denied_in_readonly_with_zero_http_calls(
+    tmp_path: Path,
+    respx_mock,
+) -> None:
+    mcp_route = respx_mock.post("http://127.0.0.1:4319/mcp").respond(200, json={})
+    cm_client = CodemodeClient(base_url="http://127.0.0.1:4319")
+    server = create_server(
+        session_store=SessionStore(tmp_path),
+        codemode_client=cm_client,
+    )
+
+    for mode in ("readonly", "chat"):
+        res = _extract_payload(
+            await server.call_tool(
+                "magnitude_execute_capability",
+                {
+                    "capability_id": "git__commit",
+                    "arguments": {"message": "test"},
+                    "mode": mode,
+                    "approval_token": "tok-should-not-bypass",
+                    "conversation_id": f"conv-{mode}",
+                },
+            )
+        )
+        assert res["status"] == "error"
+        assert res["error"] == "capability_denied"
+        assert "tok-should-not-bypass" not in json.dumps(res)
+
+    assert not mcp_route.called
+
+    audit = _extract_payload(
+        await server.call_tool("magnitude_list_policy_audit", {"conversation_id": "conv-readonly"})
+    )
+    assert audit["status"] == "ok"
+    assert len(audit["events"]) == 1
+    assert audit["events"][0]["decision"] == "deny"
+    assert audit["events"][0]["route"] == "codemode_gateway"
+    assert audit["events"][0]["tool_name"] == "magnitude_execute_capability"
+
+
+@pytest.mark.asyncio
+async def test_execute_capability_requires_approval_token_in_coding_mode(
+    tmp_path: Path,
+    respx_mock,
+) -> None:
+    mcp_route = respx_mock.post("http://127.0.0.1:4319/mcp").respond(
+        200,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "structuredContent": {"executionId": "exec_1", "status": "COMPLETED"}
+            },
+        },
+    )
+    cm_client = CodemodeClient(base_url="http://127.0.0.1:4319")
+    server = create_server(
+        session_store=SessionStore(tmp_path),
+        codemode_client=cm_client,
+    )
+
+    for blank_token in (None, "", "   "):
+        pending = _extract_payload(
+            await server.call_tool(
+                "magnitude_execute_capability",
+                {
+                    "capability_id": "git__status",
+                    "arguments": {"repo": "."},
+                    "mode": "coding",
+                    "approval_token": blank_token,
+                    "conversation_id": "conv-coding-ask",
+                },
+            )
+        )
+        assert pending["status"] == "pending_approval"
+        assert pending["error"] == "approval_required"
+        assert pending["capability_id"] == "git__status"
+
+    assert not mcp_route.called
+
+    # With explicit approval_token, executes once via Codemode /mcp and never leaks the token.
+    secret_token = "op-approve-secret-xyz"
+    executed = _extract_payload(
+        await server.call_tool(
+            "magnitude_execute_capability",
+            {
+                "capability_id": "git__status",
+                "arguments": {"repo": "."},
+                "mode": "coding",
+                "approval_token": f"  {secret_token}  ",
+                "conversation_id": "conv-coding-ask",
+            },
+        )
+    )
+    assert executed["status"] == "ok"
+    assert executed["result"] == {"executionId": "exec_1", "status": "COMPLETED"}
+    assert secret_token not in json.dumps(executed)
+
+    assert mcp_route.call_count == 1
+    sent_rpc = json.loads(mcp_route.calls.last.request.content)
+    assert sent_rpc["method"] == "tools/call"
+    assert sent_rpc["params"] == {
+        "name": "execute",
+        "arguments": {
+            "mode": "single",
+            "capability_id": "git__status",
+            "arguments": {"repo": "."},
+            "approval_token": secret_token,
+        },
+    }
+
+    audit = _extract_payload(
+        await server.call_tool("magnitude_list_policy_audit", {"conversation_id": "conv-coding-ask"})
+    )
+    assert audit["status"] == "ok"
+    assert len(audit["events"]) == 4
+    assert secret_token not in json.dumps(audit)
+
+
+@pytest.mark.asyncio
+async def test_invoke_subagent_smart_routing_attaches_capability_brief_without_mutating_system(
+    tmp_path: Path,
+    respx_mock,
+) -> None:
+    orch_route = respx_mock.post("http://127.0.0.1:4319/orchestrate").respond(
+        200,
+        json={
+            "primaryDomain": "testing",
+            "strategy": "workflow",
+            "shouldPlanFirst": True,
+            "selectedSkills": [{"name": "mcp-testing", "canonicalId": "skill::antigravity_plugins/mcp-testing"}],
+            "selectedMcpTools": [{"canonicalId": "fastsh__run"}],
+        },
+    )
+
+    store = SessionStore(tmp_path / "sessions")
+    mag_client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    mag_client.resolve_model = AsyncMock(return_value="m1")
+    mag_client.get_active_models = AsyncMock(return_value=["m1"])
+    captured_requests: list[AgentRunRequest] = []
+
+    conv_id = "conv-smart-" + ("0" * 24)
+
+    async def fake_runner(req: AgentRunRequest) -> AgentRunResult:
+        captured_requests.append(req)
+        return AgentRunResult(conversation_id=conv_id, model=req.model, text="done")
+
+    cm_client = CodemodeClient(base_url="http://127.0.0.1:4319")
+    server = create_server(
+        magnitude_client=mag_client,
+        session_store=store,
+        runner=fake_runner,
+        codemode_client=cm_client,
+    )
+
+    # json_summary + smart_routing=True must fail fast with invalid_request and zero HTTP calls.
+    bad_summary = _extract_payload(
+        await server.call_tool(
+            "magnitude_invoke_subagent",
+            {
+                "prompt": "Summarize test failures",
+                "mode": "chat",
+                "output_mode": "json_summary",
+                "smart_routing": True,
+            },
+        )
+    )
+    assert bad_summary["status"] == "error"
+    assert bad_summary["error"] == "invalid_request"
+    assert not orch_route.called
+
+    # Coding turn with smart_routing=True attaches capability_brief without mutating system_instructions.
+    invoked = _extract_payload(
+        await server.call_tool(
+            "magnitude_invoke_subagent",
+            {
+                "prompt": "Inspect failing pytest cases in server/tests",
+                "workspace": str(tmp_path),
+                "mode": "coding",
+                "system_instructions": "Base system prompt.",
+                "smart_routing": True,
+                "wait_seconds": 5,
+            },
+        )
+    )
+    assert invoked["status"] == "completed"
+    assert orch_route.call_count == 1
+    assert len(captured_requests) == 1
+
+    req = captured_requests[0]
+    assert req.smart_routing is True
+    assert req.capability_brief is not None
+    assert "<capability_brief>" in req.capability_brief
+    assert "strategy: plan_first" in req.capability_brief
+    assert "mcp-testing" in req.capability_brief
+    assert req.system_instructions == "Base system prompt."
+    assert "<capability_brief>" not in (req.system_instructions or "")
+    cfg, _ = build_agent_config(req, store.save_dir)
+    assert "<capability_brief>" not in (cfg.system_instructions or "")
+
+    # Follow-up via magnitude_send_message with smart_routing=True also attaches brief cleanly.
+    store.save_metadata(
+        conv_id,
+        {
+            "model": "m1",
+            "base_url": "http://127.0.0.1:10100/inference/v1",
+            "workspace": str(tmp_path),
+            "mode": "coding",
+            "profile": "lightweight",
+            "system_instructions": "Base system prompt.",
+        },
+    )
+    sent = _extract_payload(
+        await server.call_tool(
+            "magnitude_send_message",
+            {
+                "conversation_id": conv_id,
+                "message": "Run the focused test file now",
+                "smart_routing": True,
+                "wait_seconds": 5,
+            },
+        )
+    )
+    assert sent["status"] == "completed"
+    assert orch_route.call_count == 2
+    assert len(captured_requests) == 2
+    follow_req = captured_requests[1]
+    assert follow_req.smart_routing is True
+    assert follow_req.capability_brief is not None
+    assert "<capability_brief>" in follow_req.capability_brief
+    assert follow_req.system_instructions == "Base system prompt."
+
+
+@pytest.mark.asyncio
+async def test_codemode_discovery_tools_clamp_limits_and_preserve_smoke_tool_meta(
+    tmp_path: Path,
+    respx_mock,
+) -> None:
+    import sys
+
+    orch_route = respx_mock.post("http://127.0.0.1:4319/orchestrate").respond(
+        200,
+        json={"primaryDomain": "coding", "strategy": "direct"},
+    )
+    mcp_route = respx_mock.post("http://127.0.0.1:4319/mcp").respond(
+        200,
+        json={"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"items": []}}},
+    )
+
+    server = create_server(
+        session_store=SessionStore(tmp_path),
+        codemode_client=CodemodeClient(base_url="http://127.0.0.1:4319"),
+    )
+
+    orch = _extract_payload(
+        await server.call_tool(
+            "magnitude_orchestrate_turn",
+            {
+                "task": "check repo",
+                "mode": "readonly",
+                "workspace": str(tmp_path),
+                "max_skills": 99,
+                "max_tools": 0,
+            },
+        )
+    )
+    assert orch["status"] == "ok"
+    assert "strategy: direct" in orch["brief"]
+    orch_sent = json.loads(orch_route.calls.last.request.content)
+    assert orch_sent == {
+        "task": "check repo",
+        "surface": "agent",
+        "workspaceHints": {"hasSourceRepo": True},
+        "maxSkills": 10,
+        "maxTools": 1,
+    }
+
+    search = _extract_payload(
+        await server.call_tool(
+            "magnitude_search_capabilities",
+            {"query": "git", "limit": 100, "include_cold": False},
+        )
+    )
+    assert search["status"] == "ok"
+    search_sent = json.loads(mcp_route.calls.last.request.content)
+    assert search_sent["params"] == {
+        "name": "search_capabilities",
+        "arguments": {"query": "git", "limit": 25, "include_cold": False},
+    }
+
+    ids = [f"srv__t{i}" for i in range(25)]
+    details = _extract_payload(
+        await server.call_tool(
+            "magnitude_get_capability_details",
+            {"capability_ids": ids, "include_raw_schema": True},
+        )
+    )
+    assert details["status"] == "ok"
+    details_sent = json.loads(mcp_route.calls.last.request.content)
+    assert details_sent["params"] == {
+        "name": "get_capability_details",
+        "arguments": {"capability_ids": ids[:20], "include_raw_schema": True},
+    }
+
+    # Verify smoke_mcp_e2e.TOOL_META matches server tool metadata (preserving single UI entrypoint).
+    scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+    sys.path.insert(0, scripts_dir)
+    try:
+        import smoke_mcp_e2e  # type: ignore[import-not-found]
+    finally:
+        sys.path.remove(scripts_dir)
+
+    actual_meta = {t.name: t.meta or {} for t in await server.list_tools()}
+    assert actual_meta == smoke_mcp_e2e.TOOL_META
