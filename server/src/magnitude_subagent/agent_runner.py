@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,8 +18,10 @@ from google.antigravity.hooks import policy, post_tool_call
 
 from magnitude_subagent.ast_preview import ast_grep_python
 from magnitude_subagent.db import write_text_atomic
+from magnitude_subagent.loop_guard import LoopGuard
 from magnitude_subagent.rtk_filter import rtk_git_status
 from magnitude_subagent.session_export import transcript_fingerprint
+from magnitude_subagent.tool_error_hints import explain_tool_error
 from magnitude_subagent.config_loader import (
     load_allowlisted_mcp_servers,
     resolve_skills_paths,
@@ -107,6 +110,41 @@ class AgentRunRequest:
     top_p: float | None = None
 
 
+_MUTATING_TOOLS = frozenset(
+    {
+        "write_file",
+        "create_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "delete_file",
+        "execute",
+        "magnitude_execute_capability",
+    }
+)
+
+
+def _extract_failed_executables(tool_name: str, tool_args: dict[str, Any] | None) -> list[str]:
+    if tool_name != "run_command" or not isinstance(tool_args, dict):
+        return []
+    raw_cmd = ""
+    for key in ("CommandLine", "command", "command_line", "cmd"):
+        val = tool_args.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_cmd = val.strip()
+            break
+    if not raw_cmd:
+        return []
+    try:
+        tokens = shlex.split(raw_cmd, posix=False)
+    except ValueError:
+        tokens = raw_cmd.split()
+    if not tokens:
+        return []
+    first = tokens[0].strip("\"'")
+    return [first] if first else []
+
+
 @dataclass
 class AgentRunResult:
     conversation_id: str
@@ -120,6 +158,7 @@ class AgentRunResult:
     stop_reason: str | None = None
     child_results: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, Any] | None = None
+    loop_guard_alerts: list[dict[str, str]] = field(default_factory=list)
 
 
 class SessionStore:
@@ -762,52 +801,88 @@ async def run_agent_turn(
     calls_by_id: dict[str, dict[str, Any]] = {}
     child_results: dict[str, dict[str, Any]] = {}
     result_status_by_id: dict[str, str] = {}
+    result_hint_by_id: dict[str, str] = {}
+    loop_guard = LoopGuard()
+    loop_guard_alerts: list[dict[str, str]] = []
     thought_buf = ""
     text_buf = ""
+    pending_narration = ""
     thought_chars = 0
     text_chars = 0
 
     def _emit(phase: str) -> None:
         if on_progress is None:
             return
-        on_progress(
-            {
-                "phase": phase,
-                "tool_calls": [dict(call) for call in tool_calls_log],
-                "thought_chars": thought_chars,
-                "thought_preview": "" if req.enable_subagents else thought_buf[-240:],
-                "text_chars": text_chars,
-                "text_preview": "" if req.enable_subagents else text_buf[-240:],
-            }
-        )
+        payload: dict[str, Any] = {
+            "phase": phase,
+            "tool_calls": [dict(call) for call in tool_calls_log],
+            "thought_chars": thought_chars,
+            "thought_preview": "" if req.enable_subagents else thought_buf[-240:],
+            "text_chars": text_chars,
+            "text_preview": "" if req.enable_subagents else text_buf[-240:],
+        }
+        if phase == "tool_result" and loop_guard_alerts:
+            payload["loop_guard_alerts"] = [dict(alert) for alert in loop_guard_alerts]
+        on_progress(payload)
 
-    def record_result(result: types.ToolResult) -> None:
+    def _extract_tool_meta(result: types.ToolResult) -> tuple[str, dict[str, Any] | None, str]:
+        raw_name = getattr(result, "name", None)
+        if hasattr(raw_name, "value"):
+            raw_name = raw_name.value
+        tool_name = (raw_name if isinstance(raw_name, str) else str(raw_name or "")).strip() or "unknown"
+        raw_args = getattr(result, "args", None)
+        result_id = getattr(result, "id", None)
+        if raw_args is None and result_id is not None:
+            call_entry = calls_by_id.get(result_id)
+            if isinstance(call_entry, dict):
+                raw_args = call_entry.get("args")
+        tool_args = raw_args if isinstance(raw_args, dict) else None
+        err_parts = [
+            str(part).strip()
+            for part in (getattr(result, "error", None), getattr(result, "exception", None))
+            if part is not None and str(part).strip()
+        ]
+        err_str = "; ".join(err_parts)
+        return tool_name, tool_args, err_str
+
+    def record_result(result: types.ToolResult) -> tuple[str, dict[str, Any] | None, str]:
+        tool_name, tool_args, err_str = _extract_tool_meta(result)
         if result.id is None:
-            return
+            return tool_name, tool_args, err_str
         status = "error" if result.error is not None or result.exception is not None else "complete"
         result_status_by_id[result.id] = status
+        hint = explain_tool_error(tool_name, err_str) if err_str else None
+        if hint is not None:
+            result_hint_by_id[result.id] = hint
         if result.id in calls_by_id:
             calls_by_id[result.id]["status"] = status
+            if hint is not None:
+                calls_by_id[result.id]["hint"] = hint
+        return tool_name, tool_args, err_str
 
     active_agent: Any = None
 
     @post_tool_call
     async def observe_tool_result(result: types.ToolResult) -> None:
-        record_result(result)
+        nonlocal pending_narration
+        tool_name, tool_args, err_str = record_result(result)
+        had_error = result.error is not None or result.exception is not None
+        mutating = tool_name in _MUTATING_TOOLS
+        failed_executables = _extract_failed_executables(tool_name, tool_args) if had_error else []
+        narration_step = pending_narration
+        pending_narration = ""
+        verdict = loop_guard.observe_batch(
+            [{"name": tool_name, "args": tool_args or {}}],
+            had_error=had_error,
+            mutating=mutating,
+            failed_executables=failed_executables,
+            narration=narration_step,
+        )
+        if verdict.get("action") != "ok":
+            loop_guard_alerts.append(verdict)
         if policy_audit is not None:
             from magnitude_subagent.policy_audit import evaluate_tool_policy
 
-            raw_name = getattr(result, "name", None)
-            if hasattr(raw_name, "value"):
-                raw_name = raw_name.value
-            tool_name = (raw_name if isinstance(raw_name, str) else str(raw_name or "")).strip() or "unknown"
-            raw_args = getattr(result, "args", None)
-            result_id = getattr(result, "id", None)
-            if raw_args is None and result_id is not None:
-                call_entry = calls_by_id.get(result_id)
-                if isinstance(call_entry, dict):
-                    raw_args = call_entry.get("args")
-            tool_args = raw_args if isinstance(raw_args, dict) else None
             decision = evaluate_tool_policy(
                 tool_name,
                 tool_args,
@@ -865,6 +940,8 @@ async def run_agent_turn(
                         calls_by_id[chunk.id] = call
                         if chunk.id in result_status_by_id:
                             call["status"] = result_status_by_id[chunk.id]
+                        if chunk.id in result_hint_by_id:
+                            call["hint"] = result_hint_by_id[chunk.id]
                     _emit("tool_call")
                 elif isinstance(chunk, types.ToolResult):
                     record_result(chunk)
@@ -874,6 +951,7 @@ async def run_agent_turn(
                     if isinstance(delta, str) and delta:
                         text_chars += len(delta)
                         text_buf = (text_buf + delta)[-600:]
+                        pending_narration = (pending_narration + delta)[-600:]
                         _emit("responding")
         else:
             async for call in response.tool_calls:
@@ -977,4 +1055,5 @@ async def run_agent_turn(
         child_results=list(child_results.values()),
         sandbox_active=sandbox_active,
         elapsed_seconds=elapsed,
+        loop_guard_alerts=loop_guard_alerts,
     )
