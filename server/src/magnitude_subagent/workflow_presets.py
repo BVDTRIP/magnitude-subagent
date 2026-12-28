@@ -4,12 +4,35 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from .db import connect_db
 
 VALID_ENGINES = ("agent", "deepagents", "mcp_agent")
 VALID_MODES = ("coding", "readonly", "chat")
+
+BUILTIN_AGENTIC_PEV_ID = "preset-builtin-agentic-pev"
+BUILTIN_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": BUILTIN_AGENTIC_PEV_ID,
+        "name": "Agentic Plan, Execute & Verify",
+        "engine": "agent",
+        "mode": "coding",
+        "persona_id": None,
+        "max_model_calls": 40,
+        "prompt_template": (
+            "Follow this structured Plan, Execute & Verify workflow for the task below.\n\n"
+            "1. Plan: Inspect relevant files and decompose the task into concrete steps, interfaces, "
+            "and acceptance criteria.\n"
+            "2. Discover Capabilities: Identify applicable workspace skills and MCP tools before editing.\n"
+            "3. Delegate by Role: When subagents are enabled, delegate architecture/planning to `architect`, "
+            "minimal workspace edits to `coder`, and independent gap/regression verification to `verifier`.\n"
+            "4. Verify with Evidence: Run targeted tests or checks and report only directly observed results.\n\n"
+            "Task:\n{prompt}"
+        ),
+    },
+)
 
 
 class WorkflowPresetStore:
@@ -112,3 +135,25 @@ class WorkflowPresetStore:
     def delete(self, preset_id: str) -> bool:
         with self._connect() as db:
             return db.execute("DELETE FROM workflow_presets WHERE id = ?", (preset_id,)).rowcount == 1
+
+    def seed_builtin_presets(self) -> int:
+        """Idempotently insert built-in workflow presets without modifying user presets."""
+        inserted = 0
+        with self._connect() as db:
+            for preset in BUILTIN_PRESETS:
+                cur = db.execute(
+                    "INSERT OR IGNORE INTO workflow_presets "
+                    "(id, name, engine, mode, persona_id, prompt_template, max_model_calls) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        preset["id"],
+                        preset["name"],
+                        preset["engine"],
+                        preset["mode"],
+                        preset["persona_id"],
+                        preset["prompt_template"],
+                        preset["max_model_calls"],
+                    ),
+                )
+                inserted += cur.rowcount
+        return inserted

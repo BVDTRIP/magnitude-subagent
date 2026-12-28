@@ -101,7 +101,7 @@ def payload(result):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["reviewer", "planner", "qa"])
+@pytest.mark.parametrize("role", ["reviewer", "planner", "qa", "architect", "verifier"])
 async def test_mcp_roles_persist_and_resume_without_widening(tmp_path, role):
     store = SessionStore(tmp_path / "sessions")
     observed = []
@@ -164,3 +164,55 @@ def test_full_profile_selected_role_uses_sdk_default_behavior(tmp_path):
                                 tmp_path / "sessions")
     assert cfg.subagents[0].capabilities.agent_behavior == types.AgentBehavior.AUTONOMOUS
     assert cfg.capabilities.allowed_subagents == ["reviewer"]
+
+
+def test_architect_and_verifier_roles_are_strictly_readonly(tmp_path):
+    cfg, _ = build_agent_config(
+        request(
+            tmp_path,
+            mode="coding",
+            allow_shell=True,
+            allow_web=True,
+            enable_subagents=True,
+            max_subagent_depth=3,
+            subagent_roles=["architect", "coder", "verifier"],
+        ),
+        tmp_path / "sessions",
+    )
+    roles = {child.name: child for child in cfg.subagents}
+    assert set(roles) == {"architect", "coder", "verifier"}
+    assert set(cfg.capabilities.allowed_subagents) == {"architect", "coder", "verifier"}
+
+    for role_name in ("architect", "verifier"):
+        caps = roles[role_name].capabilities
+        tools = set(caps.enabled_tools or [])
+        assert types.BuiltinTools.VIEW_FILE in tools
+        assert types.BuiltinTools.CREATE_FILE not in tools
+        assert types.BuiltinTools.EDIT_FILE not in tools
+        assert types.BuiltinTools.RUN_COMMAND not in tools
+        assert caps.run_command_config is None
+        assert caps.allowed_subagents is not None
+        assert "coder" not in caps.allowed_subagents
+        assert set(caps.allowed_subagents) == {"architect", "verifier"}
+
+    coder_tools = set(roles["coder"].capabilities.enabled_tools or [])
+    assert types.BuiltinTools.EDIT_FILE in coder_tools
+    assert types.BuiltinTools.RUN_COMMAND in coder_tools
+    assert set(roles["coder"].capabilities.allowed_subagents) == {"architect", "coder", "verifier"}
+
+
+def test_default_subagent_roles_preserve_existing_behavior(tmp_path):
+    cfg, _ = build_agent_config(
+        request(
+            tmp_path,
+            mode="coding",
+            enable_subagents=True,
+            subagent_roles=None,
+        ),
+        tmp_path / "sessions",
+    )
+    names = [child.name for child in cfg.subagents]
+    assert names == ["researcher", "reviewer", "coder"]
+    assert "architect" not in names
+    assert "verifier" not in names
+

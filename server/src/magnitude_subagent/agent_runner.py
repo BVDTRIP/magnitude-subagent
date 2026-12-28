@@ -372,7 +372,7 @@ def _build_child_subagents(
     )
 
     if roles is not None:
-        allowed_names.extend(["planner", "qa"])
+        allowed_names.extend(["planner", "qa", "architect", "verifier"])
         if (
             not isinstance(roles, list)
             or not roles
@@ -437,6 +437,22 @@ def _build_child_subagents(
             "Read-only QA agent focused on acceptance criteria and verification evidence.",
             "Check the acceptance criteria against the available evidence. Report which checks "
             "passed, failed, or were not run. Identify missing tests without editing files.",
+        ),
+        (
+            "architect",
+            "Read-only architecture and planning subagent for decomposing tasks, designing interfaces, "
+            "and mapping dependencies without editing files.",
+            "You are a read-only software architect. Analyze the codebase, design clean module "
+            "boundaries and interfaces, and produce an ordered implementation plan with affected "
+            "files, risks, and verification steps. Never edit files or run shell commands.",
+        ),
+        (
+            "verifier",
+            "Read-only verification and gap-audit subagent for checking claims, tests, edge cases, "
+            "and acceptance criteria against observed evidence.",
+            "You are an independent read-only verifier. Audit implementation changes against "
+            "requirements and acceptance criteria, check for edge cases, regressions, and missing "
+            "tests, and report only directly observed evidence. Never edit files or run shell commands.",
         ),
     ):
         if name in allowed_names:
@@ -547,10 +563,19 @@ def _format_lightweight_skills_hint(skills_paths: list[str]) -> str:
     )
 
 
+_ROLE_DELEGATION_HINTS: dict[str, str] = {
+    "architect": "architect=read-only architecture and implementation plan",
+    "coder": "coder=surgical workspace edits and checks",
+    "verifier": "verifier=read-only independent verification and gap audit",
+}
+
+
 def _delegation_guidance(allowed_names: list[str]) -> str:
     names = ", ".join(allowed_names)
+    hints = [_ROLE_DELEGATION_HINTS[name] for name in allowed_names if name in _ROLE_DELEGATION_HINTS]
+    role_guide = f" Role responsibilities: {'; '.join(hints)}." if hints else ""
     return (
-        f"Preconfigured subagent types: {names}. Do not redefine these types. "
+        f"Preconfigured subagent types: {names}. Do not redefine these types.{role_guide} "
         "Use invoke_subagent with the exact TypeName, a distinct Role label, and a concrete Prompt. "
         "When asked to delegate, delegate instead of doing it yourself. "
         "The SDK sends a completion notification automatically; do not poll repeatedly, "

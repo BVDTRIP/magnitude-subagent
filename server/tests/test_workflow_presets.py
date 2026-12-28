@@ -125,7 +125,9 @@ async def test_mcp_workflow_preset_tools(tmp_path: Path) -> None:
     server = create_server(session_store=SessionStore(tmp_path / "state"))
 
     initial = _extract_payload(await server.call_tool("magnitude_list_workflow_presets", {}))
-    assert initial == {"status": "ok", "presets": []}
+    assert initial["status"] == "ok"
+    builtin_presets = initial["presets"]
+    assert [p["id"] for p in builtin_presets] == ["preset-builtin-agentic-pev"]
 
     invalid = _extract_payload(
         await server.call_tool(
@@ -160,7 +162,9 @@ async def test_mcp_workflow_preset_tools(tmp_path: Path) -> None:
     assert preset["engine"] == "mcp_agent"
 
     listed = _extract_payload(await server.call_tool("magnitude_list_workflow_presets", {}))
-    assert listed == {"status": "ok", "presets": [preset]}
+    assert listed["status"] == "ok"
+    assert preset in listed["presets"]
+    assert len(listed["presets"]) == len(builtin_presets) + 1
 
     missing_update = _extract_payload(
         await server.call_tool(
@@ -189,7 +193,7 @@ async def test_mcp_workflow_preset_tools(tmp_path: Path) -> None:
     assert deleted_again["error"] == "unknown_workflow_preset"
 
     after = _extract_payload(await server.call_tool("magnitude_list_workflow_presets", {}))
-    assert after == {"status": "ok", "presets": []}
+    assert after == {"status": "ok", "presets": builtin_presets}
 
 
 @pytest.mark.asyncio
@@ -334,3 +338,50 @@ async def test_mcp_run_workflow_preset_executes_agent_and_rejects_unknown(tmp_pa
     assert ma_res["status"] == "completed"
     assert ma_res["text"] == "ma-review"
     assert mcp_agent_workflows.run_review.await_args.args[0].prompt == "Review carefully.\n\nCheck API diff"
+
+
+def test_seed_builtin_presets_is_idempotent(tmp_path: Path) -> None:
+    store = WorkflowPresetStore(tmp_path / "workflow-presets.sqlite3")
+    user_preset = store.save(
+        name="User Custom Preset",
+        engine="agent",
+        mode="readonly",
+        prompt_template="Check {prompt}",
+        max_model_calls=10,
+    )
+
+    first_inserted = store.seed_builtin_presets()
+    second_inserted = store.seed_builtin_presets()
+
+    assert first_inserted == 1
+    assert second_inserted == 0
+
+    builtin = store.get("preset-builtin-agentic-pev")
+    assert builtin is not None
+    assert builtin["name"] == "Agentic Plan, Execute & Verify"
+    assert builtin["engine"] == "agent"
+    assert builtin["mode"] == "coding"
+    assert builtin["persona_id"] is None
+    assert builtin["max_model_calls"] == 40
+    assert "{prompt}" in builtin["prompt_template"]
+    for keyword in ("architect", "coder", "verifier"):
+        assert keyword in builtin["prompt_template"].lower()
+
+    assert store.get(user_preset["id"]) == user_preset
+
+
+def test_create_server_seeds_builtin_preset_and_handles_sqlite_error(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+
+    store = SessionStore(tmp_path / "state")
+    create_server(session_store=store)
+    preset_store = WorkflowPresetStore(store.save_dir / "workflow-presets.sqlite3")
+    assert preset_store.get("preset-builtin-agentic-pev") is not None
+
+    def _raise_sqlite_error(self) -> int:
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(WorkflowPresetStore, "seed_builtin_presets", _raise_sqlite_error)
+    server = create_server(session_store=SessionStore(tmp_path / "state2"))
+    assert server is not None
+
