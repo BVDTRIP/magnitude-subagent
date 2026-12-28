@@ -233,3 +233,83 @@ async def test_remote_catalog_requires_explicit_model_without_using_local_cli(re
     with pytest.raises(MagnitudeError, match="remote_model_load_unsupported"):
         await client.load_model("remote-model")
     client._list_cli_models.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_http_catalog_blocks_redirects(respx_mock):
+    redirect_route = respx_mock.get("http://127.0.0.1:10100/inference/v1/models").respond(
+        302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
+    )
+    target_route = respx_mock.get("http://169.254.169.254/latest/meta-data/").respond(
+        200, json={"data": [{"id": "hijacked"}]}
+    )
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+
+    async with client._make_http_client(1.0) as http_client:
+        assert http_client.follow_redirects is False
+        assert http_client.trust_env is False
+
+    with pytest.raises(MagnitudeError) as exc:
+        await client._get_http_catalog()
+    assert exc.value.code == "magnitude_unreachable"
+    assert redirect_route.call_count == 1
+    assert target_route.call_count == 0
+
+
+def test_validate_text_endpoint_respects_no_proxy(monkeypatch):
+    for var in ("http_proxy", "https_proxy", "all_proxy", "ALL_PROXY", "no_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy:8080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    assert client.validate_text_endpoint() == "http://127.0.0.1:10100/inference/v1"
+
+
+def test_supports_summary_constraint_localhost_alias():
+    from magnitude_subagent.magnitude_client import QWEN35_4B_GGUF
+
+    assert MagnitudeClient(base_url="http://localhost:10100/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is True
+    assert MagnitudeClient(base_url="http://[::1]:10100/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is True
+    assert MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is True
+    assert MagnitudeClient(base_url="http://localhost:10101/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_outcome",
+    [
+        httpx.ConnectError("transient connect failure"),
+        httpx.Response(503, json={"error": "loading"}),
+    ],
+)
+async def test_get_http_catalog_retries_once_on_connect_error_or_503(respx_mock, monkeypatch, first_outcome):
+    url = "http://127.0.0.1:10100/inference/v1"
+    effects = [
+        first_outcome,
+        httpx.Response(200, json={"data": [{"id": "model-ready"}]}),
+    ]
+    route = respx_mock.get(f"{url}/models").mock(side_effect=effects)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    client = MagnitudeClient(base_url=url)
+    catalog = await client._get_http_catalog()
+    assert catalog == {"model-ready": {"id": "model-ready"}}
+    assert route.call_count == 2
+    assert sleeps == [0.25]
+
+
+@pytest.mark.asyncio
+async def test_complete_text_does_not_retry_on_503_or_connect_error(respx_mock):
+    url = "http://127.0.0.1:10100/inference/v1"
+    route = respx_mock.post(f"{url}/chat/completions").respond(503, json={"error": "busy"})
+    client = MagnitudeClient(base_url=url)
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.complete_text("m1", "hi", "sys")
+    assert route.call_count == 1
+

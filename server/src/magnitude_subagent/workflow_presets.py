@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
+
+from .db import connect_db
 
 VALID_ENGINES = ("agent", "deepagents", "mcp_agent")
 VALID_MODES = ("coding", "readonly", "chat")
@@ -16,12 +17,10 @@ class WorkflowPresetStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._init_schema()
 
-    @contextmanager
-    def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.row_factory = sqlite3.Row
+    def _init_schema(self) -> None:
+        with closing(connect_db(self.path)) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS workflow_presets (
                     id TEXT PRIMARY KEY,
@@ -33,6 +32,10 @@ class WorkflowPresetStore:
                     max_model_calls INTEGER NOT NULL
                 )
             """)
+
+    @contextmanager
+    def _connect(self):
+        with closing(connect_db(self.path)) as db, db:
             yield db
 
     def list(self) -> list[dict]:

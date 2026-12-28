@@ -40,6 +40,7 @@ import { LiveRunBanner } from './components/LiveRunBanner';
 import {
   isTerminalCancellationResult,
   classifyToolPayloadOutcome,
+  createCompletedTurn,
   createPartialTurn,
   computeNextPollDelayMs,
   deriveComposerStatus,
@@ -48,6 +49,7 @@ import {
   mergeCompletedTurn,
   newChatDelegationArgs,
   sessionDelegationLabel,
+  shouldClearErrorOnPayloadOutcome,
   classifyDownloadFileOutcome,
   type ChatDelegation,
   type ChatPanel,
@@ -56,6 +58,7 @@ import {
   resolveTargetSessionId,
   restoreDraftOnFailure,
   shortModel,
+  triggerIdleSync,
   type ColorMode,
   type InstalledModel,
   type LiveProgress,
@@ -311,8 +314,10 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
 
   const applyPayload = useCallback(
     async (data: Record<string, any>, mayApplyViewSelection = true, projectMemoryQuery?: string) => {
-      setErrorText(null);
       const outcome = classifyToolPayloadOutcome(data);
+      if (shouldClearErrorOnPayloadOutcome(outcome)) {
+        setErrorText(null);
+      }
 
       if (outcome === 'view') {
         if (data.magnitude?.status === 'ok') {
@@ -380,14 +385,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
           isNewChatDraftRef.current = false;
           selectionGate.invalidate();
           updateSelection(convId);
-          const syntheticTurn: Turn = {
-            prompt: completedPrompt || '(delegated prompt)',
-            text: data.text || '',
-            tool_calls: Array.isArray(data.tool_calls) ? data.tool_calls : [],
-            model: data.model,
-            sandbox_active: data.sandbox_active,
-            elapsed_seconds: data.elapsed_seconds,
-          };
+          const syntheticTurn = createCompletedTurn(completedPrompt, data);
           setTranscript((prev) => mergeCompletedTurn(prev, syntheticTurn));
         }
         if (convId) await refreshSessions(true, mayUpdateSelection);
@@ -571,9 +569,15 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   // Visibility-aware 4s idle auto-sync so runs triggered from the main chat appear automatically.
   useEffect(() => {
     const id = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && !runningTaskId && !sending && !switchingModel) {
-        void refreshSessions(true);
-      }
+      triggerIdleSync(
+        {
+          visibilityState: document.visibilityState,
+          runningTaskId,
+          sending,
+          switchingModel,
+        },
+        refreshSessions,
+      );
     }, 4000);
     return () => window.clearInterval(id);
   }, [refreshSessions, runningTaskId, sending, switchingModel]);

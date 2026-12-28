@@ -16,6 +16,7 @@ from google.antigravity import Agent, LocalOpenAIAgentConfig, types
 from google.antigravity.hooks import policy, post_tool_call
 
 from magnitude_subagent.ast_preview import ast_grep_python
+from magnitude_subagent.db import write_text_atomic
 from magnitude_subagent.rtk_filter import rtk_git_status
 from magnitude_subagent.session_export import transcript_fingerprint
 from magnitude_subagent.config_loader import (
@@ -85,6 +86,7 @@ class AgentRunRequest:
     skills: list[str] | None = None
     mcp_servers: list[str] | None = None
     system_instructions: str | None = None
+    custom_system_instructions: str | None = None
     persona_id: str | None = None
     allow_shell: bool = False
     allow_web: bool = False
@@ -146,9 +148,7 @@ class SessionStore:
         enriched = dict(meta)
         enriched["conversation_id"] = conversation_id
         enriched["updated_at"] = time.time()
-        self._meta_path(conversation_id).write_text(
-            json.dumps(enriched, indent=2), encoding="utf-8"
-        )
+        write_text_atomic(self._meta_path(conversation_id), json.dumps(enriched, indent=2))
 
     def load_metadata(self, conversation_id: str) -> dict[str, Any]:
         path = self._meta_path(conversation_id)
@@ -178,9 +178,7 @@ class SessionStore:
         entry = dict(turn)
         entry.setdefault("timestamp", time.time())
         turns.append(entry)
-        self._transcript_path(conversation_id).write_text(
-            json.dumps(turns, indent=2), encoding="utf-8"
-        )
+        write_text_atomic(self._transcript_path(conversation_id), json.dumps(turns, indent=2))
         meta_path = self._meta_path(conversation_id)
         if meta_path.is_file():
             try:
@@ -190,7 +188,7 @@ class SessionStore:
                     meta["last_prompt"] = str(entry.get("prompt", ""))[:140]
                     meta["last_reply"] = str(entry.get("text", ""))[:140]
                     meta["updated_at"] = time.time()
-                    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                    write_text_atomic(meta_path, json.dumps(meta, indent=2))
             except (OSError, ValueError):
                 pass
 
@@ -720,10 +718,16 @@ async def run_agent_turn(
     agent_factory: Any = Agent,
     on_progress: Any = None,
     policy_audit: PolicyAuditStore | None = None,
+    *,
+    agent_config: LocalOpenAIAgentConfig | None = None,
 ) -> AgentRunResult:
     """Execute one turn against a Magnitude-backed Antigravity SDK Agent."""
     started = time.monotonic()
-    config, sandbox_requested = build_agent_config(req, session_store.save_dir)
+    if agent_config is not None:
+        config = agent_config
+        sandbox_requested = bool(req.mode == "coding" and req.allow_shell)
+    else:
+        config, sandbox_requested = build_agent_config(req, session_store.save_dir)
 
     tool_calls_log: list[dict[str, Any]] = []
     calls_by_id: dict[str, dict[str, Any]] = {}
@@ -896,6 +900,7 @@ async def run_agent_turn(
                 "skills": req.skills,
                 "mcp_servers": req.mcp_servers,
                 "system_instructions": req.system_instructions,
+                "custom_system_instructions": req.custom_system_instructions,
                 "persona_id": req.persona_id,
                 "allow_shell": req.allow_shell,
                 "allow_web": req.allow_web,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .agent_runner import AgentMode, is_destructive_command
+from .db import connect_db
 
 PolicyOutcome = Literal["allow", "deny"]
 PermissionLevel = Literal["allow", "ask", "deny"]
@@ -18,6 +18,7 @@ _WRITE_TOOLS = frozenset({"write_file", "edit_file", "replace_file_content", "mu
 _READ_TOOLS = frozenset({"read_file", "list_dir", "find_by_name", "grep_search", "view_file", "view_file_outline", "view_code_item"})
 _WEB_TOOLS = frozenset({"search_web", "read_url_content", "fetch_url"})
 _SHELL_TOOLS = frozenset({"run_command"})
+_KNOWN_TOOLS = _SHELL_TOOLS | _WEB_TOOLS | _WRITE_TOOLS | _READ_TOOLS
 
 
 @dataclass(frozen=True)
@@ -72,28 +73,59 @@ def evaluate_tool_policy(
     if mode == "readonly" and tool in _WRITE_TOOLS:
         return PolicyDecision("deny", "deny_readonly_mode", "Write tools are disabled in readonly mode.", route, tool, mode, ts)
 
+    if route == "sdk_tool" and tool not in _KNOWN_TOOLS:
+        if mode in ("chat", "readonly"):
+            return PolicyDecision(
+                "deny",
+                "deny_unknown_tool",
+                "Unknown SDK tools are disabled in chat and readonly modes.",
+                route,
+                tool,
+                mode,
+                ts,
+            )
+        return PolicyDecision(
+            "allow",
+            "allow_unknown_coding_tool",
+            "Unknown SDK tool permitted in coding mode with approval required.",
+            route,
+            tool,
+            mode,
+            ts,
+        )
+
     return PolicyDecision("allow", "allow_mode_cap", "Tool permitted by active mode policy.", route, tool, mode, ts)
 
 
 def resolve_permission_level(
     tool_name: str,
-    args: dict[str, Any] | None = None,
+    args_or_decision: dict[str, Any] | PolicyDecision | None = None,
     *,
-    mode: AgentMode,
+    mode: AgentMode | None = None,
     allow_shell: bool = False,
     allow_web: bool = False,
 ) -> PermissionLevel:
     """Resolve a three-level (`allow`/`ask`/`deny`) permission level for a tool call."""
-    decision = evaluate_tool_policy(
-        tool_name,
-        args,
-        mode=mode,
-        allow_shell=allow_shell,
-        allow_web=allow_web,
-    )
+    if isinstance(args_or_decision, PolicyDecision):
+        decision = args_or_decision
+    else:
+        if mode is None:
+            raise TypeError("resolve_permission_level() missing required keyword-only argument: 'mode'")
+        decision = evaluate_tool_policy(
+            tool_name,
+            args_or_decision,
+            mode=mode,
+            allow_shell=allow_shell,
+            allow_web=allow_web,
+        )
     if decision.decision == "deny":
         return "deny"
-    if decision.tool_name in _WRITE_TOOLS or decision.tool_name in _SHELL_TOOLS:
+    if (
+        decision.tool_name in _WRITE_TOOLS
+        or decision.tool_name in _SHELL_TOOLS
+        or decision.rule == "allow_unknown_coding_tool"
+        or decision.reason == "allow_unknown_coding_tool"
+    ):
         return "ask"
     return "allow"
 
@@ -103,12 +135,10 @@ class PolicyAuditStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._init_schema()
 
-    @contextmanager
-    def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.row_factory = sqlite3.Row
+    def _init_schema(self) -> None:
+        with closing(connect_db(self.path)) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS policy_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,6 +152,10 @@ class PolicyAuditStore:
                     timestamp TEXT NOT NULL
                 )
             """)
+
+    @contextmanager
+    def _connect(self):
+        with closing(connect_db(self.path)) as db, db:
             yield db
 
     def record(self, decision: PolicyDecision, conversation_id: str | None = None) -> dict[str, Any]:

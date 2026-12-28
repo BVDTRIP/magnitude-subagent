@@ -43,12 +43,14 @@ async def run_worker(python: Path, worker: Path, payload: bytes, home: Path, env
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     ))
     process = None
+    spawn_failed = False
     try:
         try:
             process = await asyncio.shield(spawn)
         except asyncio.CancelledError:
             raise
         except Exception:
+            spawn_failed = True
             raise WorkerError("worker_start", "spawn_failed") from None
         assert process.stdin is not None and process.stdout is not None
         try:
@@ -72,9 +74,9 @@ async def run_worker(python: Path, worker: Path, payload: bytes, home: Path, env
             raise _worker_error(bytes(data)) or WorkerError("worker_exit", "nonzero_exit")
         return bytes(data)
     finally:
-        if process is None:
+        if process is None and not spawn_failed:
             process = await spawn
-        if process.returncode is None:
+        if process is not None and process.returncode is None:
             try:
                 process.kill()
             except ProcessLookupError:

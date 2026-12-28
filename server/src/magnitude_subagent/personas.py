@@ -1,9 +1,10 @@
 import math
-import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
+
+from .db import connect_db
 
 
 PERSONAS: dict[str, tuple[str, str]] = {
@@ -38,11 +39,10 @@ class PersonaStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._init_schema()
 
-    @contextmanager
-    def _connect(self):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.row_factory = sqlite3.Row
+    def _init_schema(self) -> None:
+        with closing(connect_db(self.path)) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS personas (
                     id TEXT PRIMARY KEY,
@@ -57,6 +57,10 @@ class PersonaStore:
             for column in ("temperature", "top_p"):
                 if column not in cols:
                     db.execute(f"ALTER TABLE personas ADD COLUMN {column} REAL")
+
+    @contextmanager
+    def _connect(self):
+        with closing(connect_db(self.path)) as db, db:
             yield db
 
     def list(self) -> list[dict]:

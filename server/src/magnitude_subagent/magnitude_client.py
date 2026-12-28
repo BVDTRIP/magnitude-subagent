@@ -9,7 +9,7 @@ import time
 from copy import deepcopy
 from typing import Any
 from urllib.parse import urlparse
-from urllib.request import getproxies
+from urllib.request import getproxies, proxy_bypass
 
 import httpx
 
@@ -20,6 +20,22 @@ from magnitude_subagent.structured_output import SUMMARY_SCHEMA, InvalidStructur
 DEFAULT_BASE_URL = "http://127.0.0.1:10100/inference/v1"
 QWEN35_4B_GGUF = "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_default_loopback_endpoint(url: str) -> bool:
+    parsed = urlparse(url)
+    default = urlparse(DEFAULT_BASE_URL)
+    return (
+        parsed.scheme == default.scheme
+        and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+        and parsed.port == default.port
+        and parsed.path == default.path
+        and not parsed.params
+        and not parsed.query
+        and not parsed.fragment
+        and parsed.username is None
+        and parsed.password is None
+    )
 
 
 def _validate_base_url(url: str) -> str:
@@ -107,6 +123,19 @@ class MagnitudeClient:
             return {"Authorization": f"Bearer {self.api_key}"}
         return {}
 
+    def _make_http_client(
+        self,
+        timeout: float,
+        extra_headers: dict[str, str] | None = None,
+    ) -> httpx.AsyncClient:
+        headers = {**self._headers(), **(extra_headers or {})}
+        return httpx.AsyncClient(
+            timeout=timeout,
+            headers=headers,
+            follow_redirects=False,
+            trust_env=False,
+        )
+
     def validate_text_endpoint(self) -> str:
         """Fail closed before sending credentials or prompts to a proxied endpoint."""
         try:
@@ -122,12 +151,14 @@ class MagnitudeClient:
         except (ValueError, MagnitudeError, httpx.InvalidURL):
             raise MagnitudeError("invalid_structured_base_url", "Invalid structured chat endpoint.") from None
         proxies = getproxies()
-        if proxies.get(endpoint.scheme) or proxies.get("all"):
+        if (proxies.get(endpoint.scheme) or proxies.get("all")) and not (
+            endpoint.host and proxy_bypass(endpoint.host)
+        ):
             raise MagnitudeError("structured_proxy_blocked", "Structured chat is unavailable with an applicable proxy configured.")
         return base_url
 
     def supports_summary_constraint(self, model: str) -> bool:
-        return self.base_url == DEFAULT_BASE_URL and model == QWEN35_4B_GGUF
+        return _is_default_loopback_endpoint(self.base_url) and model == QWEN35_4B_GGUF
 
     async def complete_text(
         self,
@@ -149,7 +180,7 @@ class MagnitudeClient:
             ],
             "stream": False,
         }
-        if base_url == DEFAULT_BASE_URL and model == QWEN35_4B_GGUF:
+        if _is_default_loopback_endpoint(base_url) and model == QWEN35_4B_GGUF:
             request.update(reasoning_effort="none", max_tokens=768, temperature=0)
         if temperature is not None:
             request["temperature"] = temperature
@@ -163,9 +194,9 @@ class MagnitudeClient:
                 "json_schema": {"name": "magnitude_summary", "strict": True, "schema": SUMMARY_SCHEMA},
             }
         body = bytearray()
-        headers = {**self._headers(), "Accept-Encoding": "identity"}
-        async with asyncio.timeout(self.structured_timeout), httpx.AsyncClient(
-            timeout=self.structured_timeout, headers=headers, follow_redirects=False,
+        async with asyncio.timeout(self.structured_timeout), self._make_http_client(
+            self.structured_timeout,
+            {"Accept-Encoding": "identity"},
         ) as client:
             async with client.stream("POST", f"{base_url}/chat/completions", json=request) as response:
                 response.raise_for_status()
@@ -194,21 +225,33 @@ class MagnitudeClient:
 
     async def _get_http_catalog(self) -> dict[str, dict[str, Any]]:
         """Query the native HTTP model catalog, preserving exact model IDs."""
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout, headers=self._headers()) as client:
-                resp = await client.get(f"{self.base_url}/models")
-                resp.raise_for_status()
-                payload = resp.json()
-        except httpx.HTTPError as exc:
-            raise MagnitudeError(
-                "magnitude_unreachable",
-                f"Cannot reach Magnitude at {self.base_url}: {exc}",
-            ) from exc
-        except ValueError as exc:
-            raise MagnitudeError(
-                "magnitude_invalid_response",
-                f"Invalid JSON from Magnitude /models: {exc}",
-            ) from exc
+        payload: Any = None
+        for attempt in range(2):
+            try:
+                async with self._make_http_client(self.timeout) as client:
+                    resp = await client.get(f"{self.base_url}/models")
+                    resp.raise_for_status()
+                    payload = resp.json()
+                break
+            except (httpx.ConnectError, httpx.HTTPStatusError) as exc:
+                is_retryable = isinstance(exc, httpx.ConnectError) or exc.response.status_code == 503
+                if attempt == 0 and is_retryable:
+                    await asyncio.sleep(0.25)
+                    continue
+                raise MagnitudeError(
+                    "magnitude_unreachable",
+                    f"Cannot reach Magnitude at {self.base_url}: {exc}",
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise MagnitudeError(
+                    "magnitude_unreachable",
+                    f"Cannot reach Magnitude at {self.base_url}: {exc}",
+                ) from exc
+            except ValueError as exc:
+                raise MagnitudeError(
+                    "magnitude_invalid_response",
+                    f"Invalid JSON from Magnitude /models: {exc}",
+                ) from exc
 
         data = payload.get("data", []) if isinstance(payload, dict) else []
         if not isinstance(data, list):

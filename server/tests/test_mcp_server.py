@@ -1080,6 +1080,68 @@ async def test_send_message_resolves_live_persona_and_falls_back_when_deleted(tm
     assert fallback_req.system_instructions == "Snapshot prompt."
     assert fallback_req.persona_id == persona_id
 
+
+@pytest.mark.asyncio
+async def test_send_message_preserves_turn1_system_instructions_with_persona(tmp_path):
+    cid = "33333333-2222-3333-4444-555555555555"
+    store = SessionStore(tmp_path)
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    client.get_active_models = AsyncMock(return_value=["m1"])
+    captured: list[AgentRunRequest] = []
+
+    async def recording_runner(req: AgentRunRequest) -> AgentRunResult:
+        captured.append(req)
+        store.save_metadata(cid, {
+            "model": req.model,
+            "mode": req.mode,
+            "persona_id": req.persona_id,
+            "system_instructions": req.system_instructions,
+            "custom_system_instructions": req.custom_system_instructions,
+        })
+        return AgentRunResult(conversation_id=cid, model=req.model, text="ok")
+
+    server = create_server(magnitude_client=client, session_store=store, runner=recording_runner)
+    saved = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "Tutor",
+        "instructions": "Initial persona prompt.",
+        "model": "m1",
+    }))
+    persona_id = saved["persona"]["id"]
+
+    turn1 = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "prompt": "Explain gravity.",
+        "mode": "chat",
+        "persona_id": persona_id,
+        "system_instructions": "Use metric units.",
+    }))
+    assert turn1["status"] == "completed"
+    assert captured[0].system_instructions == "Initial persona prompt.\n\nUse metric units."
+    assert captured[0].custom_system_instructions == "Use metric units."
+
+    await server.call_tool("magnitude_save_persona", {
+        "persona_id": persona_id,
+        "name": "Tutor",
+        "instructions": "Updated persona prompt.",
+        "model": "m1",
+    })
+
+    turn2 = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid,
+        "message": "Now explain inertia.",
+    }))
+    assert turn2["status"] == "completed"
+    assert captured[1].system_instructions == "Updated persona prompt.\n\nUse metric units."
+    assert captured[1].custom_system_instructions == "Use metric units."
+
+    await server.call_tool("magnitude_delete_persona", {"persona_id": persona_id})
+    turn3 = _extract_payload(await server.call_tool("magnitude_send_message", {
+        "conversation_id": cid,
+        "message": "One more example.",
+    }))
+    assert turn3["status"] == "completed"
+    assert captured[2].system_instructions == "Updated persona prompt.\n\nUse metric units."
+
 @pytest.mark.asyncio
 async def test_project_memory_persists_and_scopes_all_operations(tmp_path):
     project, other = tmp_path / "project", tmp_path / "other"

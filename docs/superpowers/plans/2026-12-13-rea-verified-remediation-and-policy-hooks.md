@@ -16,7 +16,7 @@
 - **License boundary (ADR 001):** Preserve MIT license; implement behavior natively, never copy AGPL-3.0 code from `locally-uncensored`.
 - **Read-only child isolation:** `researcher`/`reviewer` roles must never gain write/shell privileges; preserve `max_subagent_depth` clamping (`1..3`).
 - **Verification gate:** Every task must pass `uv --directory server run pytest -v -W error --basetemp="<dedicated_dir>"` and `uv --directory server run --no-sync magnitude-subagent doctor --offline --json`.
-- **Worktree isolation:** Use a dedicated checkout and feature branch. Publish and merge only with explicit authorization.
+- **Worktree isolation:** Commit only on `feat/locally-uncensored-migration` in `<worktree-root>/magnitude-subagent`; never push or merge without explicit authorization.
 
 ## Review Focus
 
@@ -50,7 +50,7 @@ async def test_run_agent_turn_records_policy_audit_event(tmp_path: Path) -> None
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `uv --directory server run pytest -v -W error tests/test_policy_audit.py -k test_run_agent_turn_records_policy_audit_event`
+Run: `uv --directory server run pytest -v -W error tests/test_policy_audit.py -k test_run_agent_turn_records_policy_audit_event`  
 Expected: FAIL (`TypeError: run_agent_turn() got an unexpected keyword argument 'policy_audit'`).
 
 - [ ] **Step 3: Add `policy_audit: PolicyAuditStore | None = None` to `run_agent_turn` and pass it from `main.py`**
@@ -59,7 +59,7 @@ In `agent_runner.py`: accept `policy_audit: PolicyAuditStore | None = None` in `
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `uv --directory server run pytest -v -W error tests/test_policy_audit.py`
+Run: `uv --directory server run pytest -v -W error tests/test_policy_audit.py`  
 Expected: PASS (4 passed).
 
 - [ ] **Step 5: Commit**
@@ -93,7 +93,7 @@ def test_transcript_fingerprint_is_deterministic_and_ignores_extra_keys() -> Non
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `uv --directory server run pytest -v -W error -k test_transcript_fingerprint`
+Run: `uv --directory server run pytest -v -W error -k test_transcript_fingerprint`  
 Expected: FAIL (`ImportError: cannot import name 'transcript_fingerprint'`).
 
 - [ ] **Step 3: Implement `transcript_fingerprint(turns: list[dict[str, str]]) -> str` in `session_export.py`**
@@ -102,7 +102,7 @@ Use `hashlib.sha256` over canonical JSON (`json.dumps([[t["role"], t["content"]]
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `uv --directory server run pytest -v -W error -k test_transcript_fingerprint`
+Run: `uv --directory server run pytest -v -W error -k test_transcript_fingerprint`  
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
