@@ -778,3 +778,33 @@ def test_mcp_server_name_hint_uses_allowlisted_casing_without_credentials(tmp_pa
     assert "gitnexus" in config.system_instructions
     assert "case-sensitive" in config.system_instructions
     assert "private-fixture" not in config.system_instructions
+
+
+def test_session_store_atomic_write(tmp_path, monkeypatch):
+    import os
+
+    store = SessionStore(tmp_path)
+    store.save_metadata("conv-atomic", {"model": "m1", "mode": "chat"})
+    store.append_turn("conv-atomic", {"prompt": "hi", "text": "hello"})
+
+    meta_before = (tmp_path / "conv-atomic.meta.json").read_text(encoding="utf-8")
+    transcript_before = (tmp_path / "conv-atomic.transcript.json").read_text(encoding="utf-8")
+
+    def failing_replace(src, dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+
+    with pytest.raises(OSError, match="simulated replace failure"):
+        store.save_metadata("conv-atomic", {"model": "m2", "mode": "coding"})
+    assert (tmp_path / "conv-atomic.meta.json").read_text(encoding="utf-8") == meta_before
+
+    with pytest.raises(OSError, match="simulated replace failure"):
+        store.append_turn("conv-atomic", {"prompt": "bye", "text": "cya"})
+    assert (tmp_path / "conv-atomic.transcript.json").read_text(encoding="utf-8") == transcript_before
+
+    # No leftover temp files in save_dir
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "conv-atomic.meta.json",
+        "conv-atomic.transcript.json",
+    ]

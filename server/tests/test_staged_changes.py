@@ -358,3 +358,52 @@ async def test_mcp_list_staged_changes_filters_workspace_and_status(tmp_path: Pa
     }))
     assert bad["status"] == "error"
     assert bad["error"] == "invalid_staged_change"
+
+
+def test_concurrent_apply_single_winner_no_clobber(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    import time
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = workspace / "shared.txt"
+    target.write_text("original\n", encoding="utf-8")
+
+    store = StagedChangeStore(tmp_path / "staged-changes.sqlite3")
+    staged = store.stage(str(workspace), "shared.txt", "updated\n")
+
+    real_replace = os.replace
+
+    def slow_replace(src, dst):
+        time.sleep(0.05)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", slow_replace)
+
+    barrier = threading.Barrier(2)
+    results: list[dict] = []
+    errors: list[Exception] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        barrier.wait()
+        try:
+            res = store.apply(staged["id"])
+            with lock:
+                results.append(res)
+        except Exception as exc:
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert len(results) == 1
+    assert results[0]["status"] == "applied"
+    assert len(errors) == 1
+    assert isinstance(errors[0], ValueError)
+    assert "already_applied" in str(errors[0])
+    assert target.read_text(encoding="utf-8") == "updated\n"

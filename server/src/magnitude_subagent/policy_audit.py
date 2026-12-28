@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .agent_runner import AgentMode, is_destructive_command
+from .db import connect_db
 
 PolicyOutcome = Literal["allow", "deny"]
 PermissionLevel = Literal["allow", "ask", "deny"]
@@ -135,12 +135,10 @@ class PolicyAuditStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._init_schema()
 
-    @contextmanager
-    def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.row_factory = sqlite3.Row
+    def _init_schema(self) -> None:
+        with closing(connect_db(self.path)) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS policy_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -154,6 +152,10 @@ class PolicyAuditStore:
                     timestamp TEXT NOT NULL
                 )
             """)
+
+    @contextmanager
+    def _connect(self):
+        with closing(connect_db(self.path)) as db, db:
             yield db
 
     def record(self, decision: PolicyDecision, conversation_id: str | None = None) -> dict[str, Any]:

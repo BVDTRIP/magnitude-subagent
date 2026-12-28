@@ -16,6 +16,7 @@ from google.antigravity import Agent, LocalOpenAIAgentConfig, types
 from google.antigravity.hooks import policy, post_tool_call
 
 from magnitude_subagent.ast_preview import ast_grep_python
+from magnitude_subagent.db import write_text_atomic
 from magnitude_subagent.rtk_filter import rtk_git_status
 from magnitude_subagent.session_export import transcript_fingerprint
 from magnitude_subagent.config_loader import (
@@ -146,9 +147,7 @@ class SessionStore:
         enriched = dict(meta)
         enriched["conversation_id"] = conversation_id
         enriched["updated_at"] = time.time()
-        self._meta_path(conversation_id).write_text(
-            json.dumps(enriched, indent=2), encoding="utf-8"
-        )
+        write_text_atomic(self._meta_path(conversation_id), json.dumps(enriched, indent=2))
 
     def load_metadata(self, conversation_id: str) -> dict[str, Any]:
         path = self._meta_path(conversation_id)
@@ -178,9 +177,7 @@ class SessionStore:
         entry = dict(turn)
         entry.setdefault("timestamp", time.time())
         turns.append(entry)
-        self._transcript_path(conversation_id).write_text(
-            json.dumps(turns, indent=2), encoding="utf-8"
-        )
+        write_text_atomic(self._transcript_path(conversation_id), json.dumps(turns, indent=2))
         meta_path = self._meta_path(conversation_id)
         if meta_path.is_file():
             try:
@@ -190,7 +187,7 @@ class SessionStore:
                     meta["last_prompt"] = str(entry.get("prompt", ""))[:140]
                     meta["last_reply"] = str(entry.get("text", ""))[:140]
                     meta["updated_at"] = time.time()
-                    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                    write_text_atomic(meta_path, json.dumps(meta, indent=2))
             except (OSError, ValueError):
                 pass
 

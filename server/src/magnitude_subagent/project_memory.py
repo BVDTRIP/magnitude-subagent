@@ -6,12 +6,33 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from .db import connect_db
+
 
 class ProjectMemory:
     """An explicit local memory catalog scoped to canonical workspace paths."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with closing(connect_db(self.path)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS project_memory (
+                    workspace TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    source_conversation_id TEXT,
+                    updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                    PRIMARY KEY (workspace, id)
+                )
+            """)
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(project_memory)")}
+            if "source_conversation_id" not in cols:
+                db.execute("ALTER TABLE project_memory ADD COLUMN source_conversation_id TEXT")
 
     @staticmethod
     def scope(workspace: str) -> str:
@@ -28,24 +49,8 @@ class ProjectMemory:
 
     @contextmanager
     def _connect(self):
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.row_factory = sqlite3.Row
+        with closing(connect_db(self.path)) as db, db:
             db.create_function("casefold", 1, str.casefold, deterministic=True)
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS project_memory (
-                    workspace TEXT NOT NULL,
-                    id TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    source_conversation_id TEXT,
-                    updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
-                    PRIMARY KEY (workspace, id)
-                )
-            """)
-            cols = {row["name"] for row in db.execute("PRAGMA table_info(project_memory)")}
-            if "source_conversation_id" not in cols:
-                db.execute("ALTER TABLE project_memory ADD COLUMN source_conversation_id TEXT")
             yield db
 
     def save(

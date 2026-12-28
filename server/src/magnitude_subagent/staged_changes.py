@@ -7,11 +7,12 @@ import hashlib
 import os
 import sqlite3
 import stat
-import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from .db import connect_db, write_text_atomic
 
 
 class StagedChangeStore:
@@ -19,6 +20,23 @@ class StagedChangeStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with closing(connect_db(self.path)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS staged_changes (
+                    id TEXT PRIMARY KEY,
+                    workspace TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    base_sha256 TEXT NOT NULL,
+                    new_content TEXT NOT NULL,
+                    diff TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                    applied_at INTEGER
+                )
+            """)
 
     @staticmethod
     def _reject_reparse_or_symlink(path: Path, label: str) -> None:
@@ -74,22 +92,7 @@ class StagedChangeStore:
 
     @contextmanager
     def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.row_factory = sqlite3.Row
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS staged_changes (
-                    id TEXT PRIMARY KEY,
-                    workspace TEXT NOT NULL,
-                    rel_path TEXT NOT NULL,
-                    base_sha256 TEXT NOT NULL,
-                    new_content TEXT NOT NULL,
-                    diff TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-                    applied_at INTEGER
-                )
-            """)
+        with closing(connect_db(self.path)) as db, db:
             yield db
 
     @staticmethod
@@ -146,40 +149,34 @@ class StagedChangeStore:
             return self._row_to_dict(row)
 
     def apply(self, change_id: str) -> dict[str, Any]:
-        with self._connect() as db:
-            row = db.execute("SELECT * FROM staged_changes WHERE id = ?", (change_id,)).fetchone()
-        if row is None:
-            raise KeyError(change_id)
-        if row["status"] != "staged":
-            raise ValueError(f"already_{row['status']}: change {change_id} is {row['status']}.")
+        with closing(connect_db(self.path)) as db:
+            db.isolation_level = None
+            db.execute("BEGIN IMMEDIATE")
+            existed = False
+            backup_bytes = b""
+            target: Path | None = None
+            replaced = False
+            try:
+                row = db.execute("SELECT * FROM staged_changes WHERE id = ?", (change_id,)).fetchone()
+                if row is None:
+                    raise KeyError(change_id)
+                if row["status"] != "staged":
+                    raise ValueError(f"already_{row['status']}: change {change_id} is {row['status']}.")
 
-        resolved_ws = self._resolve_workspace(row["workspace"])
-        target, _ = self._resolve_target(resolved_ws, row["rel_path"])
+                resolved_ws = self._resolve_workspace(row["workspace"])
+                target, _ = self._resolve_target(resolved_ws, row["rel_path"])
 
-        existed = target.exists()
-        backup_bytes = target.read_bytes() if existed else b""
-        current_sha256 = hashlib.sha256(backup_bytes).hexdigest() if existed else ""
-        if current_sha256 != row["base_sha256"]:
-            raise ValueError(
-                f"stale_file: {row['rel_path']} changed on disk since staging."
-            )
+                existed = target.exists()
+                backup_bytes = target.read_bytes() if existed else b""
+                current_sha256 = hashlib.sha256(backup_bytes).hexdigest() if existed else ""
+                if current_sha256 != row["base_sha256"]:
+                    raise ValueError(
+                        f"stale_file: {row['rel_path']} changed on disk since staging."
+                    )
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=target.parent,
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp:
-                tmp_path = Path(tmp.name)
-                tmp.write(row["new_content"].encode("utf-8"))
-                tmp.flush()
-            os.replace(tmp_path, target)
-            tmp_path = None
-            with self._connect() as db:
+                write_text_atomic(target, row["new_content"])
+                replaced = True
+
                 updated = db.execute(
                     """
                     UPDATE staged_changes
@@ -194,17 +191,18 @@ class StagedChangeStore:
                     "SELECT * FROM staged_changes WHERE id = ?", (change_id,)
                 ).fetchone()
                 assert applied_row is not None
+                db.execute("COMMIT")
                 return self._row_to_dict(applied_row)
-        except Exception:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-            else:
-                # Roll back disk mutation if os.replace already succeeded before DB update failed.
-                if existed:
-                    target.write_bytes(backup_bytes)
-                elif target.exists():
-                    target.unlink()
-            raise
+            except Exception:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                if replaced and target is not None:
+                    # Roll back disk mutation if os.replace already succeeded before DB commit failed.
+                    if existed:
+                        target.write_bytes(backup_bytes)
+                    elif target.exists():
+                        target.unlink()
+                raise
 
     def discard(self, change_id: str) -> bool:
         with self._connect() as db:
