@@ -225,21 +225,33 @@ class MagnitudeClient:
 
     async def _get_http_catalog(self) -> dict[str, dict[str, Any]]:
         """Query the native HTTP model catalog, preserving exact model IDs."""
-        try:
-            async with self._make_http_client(self.timeout) as client:
-                resp = await client.get(f"{self.base_url}/models")
-                resp.raise_for_status()
-                payload = resp.json()
-        except httpx.HTTPError as exc:
-            raise MagnitudeError(
-                "magnitude_unreachable",
-                f"Cannot reach Magnitude at {self.base_url}: {exc}",
-            ) from exc
-        except ValueError as exc:
-            raise MagnitudeError(
-                "magnitude_invalid_response",
-                f"Invalid JSON from Magnitude /models: {exc}",
-            ) from exc
+        payload: Any = None
+        for attempt in range(2):
+            try:
+                async with self._make_http_client(self.timeout) as client:
+                    resp = await client.get(f"{self.base_url}/models")
+                    resp.raise_for_status()
+                    payload = resp.json()
+                break
+            except (httpx.ConnectError, httpx.HTTPStatusError) as exc:
+                is_retryable = isinstance(exc, httpx.ConnectError) or exc.response.status_code == 503
+                if attempt == 0 and is_retryable:
+                    await asyncio.sleep(0.25)
+                    continue
+                raise MagnitudeError(
+                    "magnitude_unreachable",
+                    f"Cannot reach Magnitude at {self.base_url}: {exc}",
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise MagnitudeError(
+                    "magnitude_unreachable",
+                    f"Cannot reach Magnitude at {self.base_url}: {exc}",
+                ) from exc
+            except ValueError as exc:
+                raise MagnitudeError(
+                    "magnitude_invalid_response",
+                    f"Invalid JSON from Magnitude /models: {exc}",
+                ) from exc
 
         data = payload.get("data", []) if isinstance(payload, dict) else []
         if not isinstance(data, list):

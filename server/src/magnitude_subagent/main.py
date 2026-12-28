@@ -22,6 +22,7 @@ from magnitude_subagent.agent_runner import (
     AgentProfile,
     AgentRunRequest,
     AgentRunResult,
+    LocalOpenAIAgentConfig,
     OutputMode,
     SessionStore,
     build_agent_config,
@@ -99,8 +100,19 @@ def create_server(
     staged_changes = StagedChangeStore(store.save_dir / "staged-changes.sqlite3")
     workflow_presets = WorkflowPresetStore(store.save_dir / "workflow-presets.sqlite3")
 
-    async def _default_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
-        return await run_agent_turn(req, store, on_progress=on_progress, policy_audit=policy_audit)
+    async def _default_runner(
+        req: AgentRunRequest,
+        on_progress: Any = None,
+        *,
+        agent_config: LocalOpenAIAgentConfig | None = None,
+    ) -> AgentRunResult:
+        return await run_agent_turn(
+            req,
+            store,
+            on_progress=on_progress,
+            policy_audit=policy_audit,
+            agent_config=agent_config,
+        )
 
     async def _summary_runner(req: AgentRunRequest) -> AgentRunResult:
         started = time.monotonic()
@@ -125,7 +137,14 @@ def create_server(
             structured_output=output, json_repaired=repaired,
         )
 
-    active_runner = runner or _default_runner
+    def _runner_with_config(agent_config: LocalOpenAIAgentConfig | None) -> Callable[..., Awaitable[AgentRunResult]]:
+        if runner is not None:
+            return runner
+
+        async def _configured_runner(req: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
+            return await _default_runner(req, on_progress=on_progress, agent_config=agent_config)
+
+        return _configured_runner
 
     @asynccontextmanager
     async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
@@ -805,15 +824,18 @@ def create_server(
                 constrain_summary=constrain_summary,
                 subagent_roles=subagent_roles,
             )
+            agent_config: LocalOpenAIAgentConfig | None = None
             try:
                 if not json_summary:
-                    build_agent_config(req, store.save_dir)
+                    agent_config, _ = build_agent_config(req, store.save_dir)
             except ValueError as exc:
                 return _error_payload("invalid_request", str(exc))
 
             return await tm.start_task(
-                req, _summary_runner if json_summary else active_runner,
-                wait_seconds=wait_seconds, reservation_token=token
+                req,
+                _summary_runner if json_summary else _runner_with_config(agent_config),
+                wait_seconds=wait_seconds,
+                reservation_token=token,
             )
         finally:
             await tm.release_reservation(token)
@@ -1091,12 +1113,12 @@ def create_server(
                 conversation_id=conversation_id,
             )
             try:
-                build_agent_config(req, store.save_dir)
+                agent_config, _ = build_agent_config(req, store.save_dir)
             except ValueError as exc:
                 return _error_payload("invalid_request", str(exc))
 
             return await tm.start_task(
-                req, active_runner, wait_seconds=wait_seconds, reservation_token=token
+                req, _runner_with_config(agent_config), wait_seconds=wait_seconds, reservation_token=token
             )
         finally:
             await tm.release_reservation(token)

@@ -250,6 +250,18 @@ export function parseChildResults(value: unknown): ChildResultItem[] {
     }));
 }
 
+export function createCompletedTurn(prompt: string | null | undefined, payload: Record<string, unknown>): Turn {
+  return {
+    prompt: prompt || '(delegated prompt)',
+    text: typeof payload.text === 'string' ? payload.text : '',
+    tool_calls: Array.isArray(payload.tool_calls) ? payload.tool_calls : [],
+    child_results: parseChildResults(payload.child_results),
+    model: typeof payload.model === 'string' ? payload.model : undefined,
+    sandbox_active: typeof payload.sandbox_active === 'boolean' ? payload.sandbox_active : undefined,
+    elapsed_seconds: typeof payload.elapsed_seconds === 'number' ? payload.elapsed_seconds : undefined,
+  };
+}
+
 export function createPartialTurn(prompt: string | null | undefined, payload: Record<string, unknown>): Turn {
   const toolCalls: NonNullable<Turn['tool_calls']> = Array.isArray(payload.tool_calls)
     ? payload.tool_calls
@@ -305,6 +317,31 @@ export function classifyToolPayloadOutcome(
     return 'error';
   }
   return 'unknown';
+}
+
+export function shouldClearErrorOnPayloadOutcome(outcome: ToolPayloadOutcome): boolean {
+  return outcome === 'view' || outcome === 'completed';
+}
+
+export function triggerIdleSync(
+  params: {
+    visibilityState: string;
+    runningTaskId: string | null;
+    sending: boolean;
+    switchingModel: boolean;
+  },
+  refreshSessions: (keepSelected: boolean, updateTranscript: boolean) => unknown,
+): boolean {
+  if (
+    params.visibilityState !== 'visible' ||
+    params.runningTaskId ||
+    params.sending ||
+    params.switchingModel
+  ) {
+    return false;
+  }
+  void refreshSessions(true, false);
+  return true;
 }
 
 export function isTerminalCancellationResult(data: { status?: unknown } | null): boolean {

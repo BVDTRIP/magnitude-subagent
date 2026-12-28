@@ -274,3 +274,42 @@ def test_supports_summary_constraint_localhost_alias():
     assert MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is True
     assert MagnitudeClient(base_url="http://localhost:10101/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is False
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_outcome",
+    [
+        httpx.ConnectError("transient connect failure"),
+        httpx.Response(503, json={"error": "loading"}),
+    ],
+)
+async def test_get_http_catalog_retries_once_on_connect_error_or_503(respx_mock, monkeypatch, first_outcome):
+    url = "http://127.0.0.1:10100/inference/v1"
+    effects = [
+        first_outcome,
+        httpx.Response(200, json={"data": [{"id": "model-ready"}]}),
+    ]
+    route = respx_mock.get(f"{url}/models").mock(side_effect=effects)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    client = MagnitudeClient(base_url=url)
+    catalog = await client._get_http_catalog()
+    assert catalog == {"model-ready": {"id": "model-ready"}}
+    assert route.call_count == 2
+    assert sleeps == [0.25]
+
+
+@pytest.mark.asyncio
+async def test_complete_text_does_not_retry_on_503_or_connect_error(respx_mock):
+    url = "http://127.0.0.1:10100/inference/v1"
+    route = respx_mock.post(f"{url}/chat/completions").respond(503, json={"error": "busy"})
+    client = MagnitudeClient(base_url=url)
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.complete_text("m1", "hi", "sys")
+    assert route.call_count == 1
+

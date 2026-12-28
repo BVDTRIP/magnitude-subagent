@@ -808,3 +808,91 @@ def test_session_store_atomic_write(tmp_path, monkeypatch):
         "conv-atomic.meta.json",
         "conv-atomic.transcript.json",
     ]
+
+
+@pytest.mark.asyncio
+async def test_run_agent_turn_reuses_prebuilt_agent_config(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import magnitude_subagent.agent_runner as runner_mod
+    from magnitude_subagent.main import create_server
+
+    class FakeResponse:
+        @property
+        async def tool_calls(self):
+            if False:
+                yield None
+
+        async def text(self) -> str:
+            return "ok"
+
+    seen_configs = []
+
+    class FakeAgent:
+        def __init__(self, config):
+            seen_configs.append(config)
+            self.conversation_id = "conv-prebuilt"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt: str):
+            return FakeResponse()
+
+    store = SessionStore(tmp_path / "sessions")
+    req = AgentRunRequest(
+        prompt="hello",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        mode="chat",
+    )
+    prebuilt, _ = build_agent_config(req, store.save_dir)
+
+    build_calls = 0
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal build_calls
+        build_calls += 1
+        raise AssertionError("build_agent_config should not be called again when agent_config is provided")
+
+    monkeypatch.setattr(runner_mod, "build_agent_config", fail_if_called)
+
+    result = await run_agent_turn(req, store, agent_factory=FakeAgent, agent_config=prebuilt)
+    assert result.text == "ok"
+    assert build_calls == 0
+    assert seen_configs == [prebuilt]
+
+    # Also verify MCP server invoke + send_message build config once per turn.
+    import magnitude_subagent.main as main_mod
+    from magnitude_subagent.magnitude_client import MagnitudeClient
+
+    main_build_calls = 0
+    real_build = build_agent_config
+
+    def counting_build(*args, **kwargs):
+        nonlocal main_build_calls
+        main_build_calls += 1
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(main_mod, "build_agent_config", counting_build)
+    monkeypatch.setattr(runner_mod, "build_agent_config", counting_build)
+    monkeypatch.setattr(runner_mod, "Agent", FakeAgent)
+
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    client.get_active_models = AsyncMock(return_value=["m1"])
+    server = create_server(magnitude_client=client, session_store=store)
+
+    await server.call_tool("magnitude_invoke_subagent", {"prompt": "hi", "mode": "chat", "wait_seconds": 5})
+    assert main_build_calls == 1
+
+    main_build_calls = 0
+    await server.call_tool("magnitude_send_message", {
+        "conversation_id": "conv-prebuilt",
+        "message": "follow up",
+        "wait_seconds": 5,
+    })
+    assert main_build_calls == 1

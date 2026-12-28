@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   isTerminalCancellationResult,
   classifyDownloadFileOutcome,
   classifyToolPayloadOutcome,
+  createCompletedTurn,
   createPartialTurn,
   computeNextPollDelayMs,
   deriveComposerStatus,
@@ -14,9 +15,11 @@ import {
   resolveInitialColorMode,
   resolveTargetSessionId,
   restoreDraftOnFailure,
+  shouldClearErrorOnPayloadOutcome,
   shortModel,
   summarizeArgsTarget,
   toggleConversationExportSelection,
+  triggerIdleSync,
   updateConversationExportSelection,
   type SessionSummary,
   type Turn,
@@ -592,5 +595,105 @@ describe('isTerminalCancellationResult', () => {
       expect(isTerminalCancellationResult({ status })).toBe(false);
     }
     expect(isTerminalCancellationResult(null)).toBe(false);
+  });
+});
+
+describe('createCompletedTurn', () => {
+  it('preserves child_results and turn metadata on completed payload', () => {
+    expect(
+      createCompletedTurn('Delegate analysis', {
+        text: 'Final summary',
+        model: 'local-model',
+        sandbox_active: true,
+        elapsed_seconds: 2.5,
+        tool_calls: [{ name: 'invoke_subagent', args: { role: 'researcher' } }],
+        child_results: [
+          {
+            trajectory_id: 'child-1',
+            parent_trajectory_id: 'root-1',
+            text: 'Findings from child',
+            status: 'completed',
+          },
+        ],
+      }),
+    ).toEqual({
+      prompt: 'Delegate analysis',
+      text: 'Final summary',
+      model: 'local-model',
+      sandbox_active: true,
+      elapsed_seconds: 2.5,
+      tool_calls: [{ name: 'invoke_subagent', args: { role: 'researcher' } }],
+      child_results: [
+        {
+          trajectory_id: 'child-1',
+          parent_trajectory_id: 'root-1',
+          text: 'Findings from child',
+          status: 'completed',
+        },
+      ],
+    });
+  });
+
+  it('defaults child_results and tool_calls to empty arrays when absent', () => {
+    expect(createCompletedTurn(null, { text: 'Done' })).toEqual({
+      prompt: '(delegated prompt)',
+      text: 'Done',
+      tool_calls: [],
+      child_results: [],
+      model: undefined,
+      sandbox_active: undefined,
+      elapsed_seconds: undefined,
+    });
+  });
+});
+
+describe('shouldClearErrorOnPayloadOutcome', () => {
+  it('does not clear errorText on routine running poll ticks', () => {
+    expect(shouldClearErrorOnPayloadOutcome('running')).toBe(false);
+    expect(shouldClearErrorOnPayloadOutcome('error')).toBe(false);
+    expect(shouldClearErrorOnPayloadOutcome('unknown')).toBe(false);
+    expect(shouldClearErrorOnPayloadOutcome('view')).toBe(true);
+    expect(shouldClearErrorOnPayloadOutcome('completed')).toBe(true);
+  });
+});
+
+describe('triggerIdleSync', () => {
+  it('calls refreshSessions(true, false) only when visible and idle (not loading full transcript)', () => {
+    const refreshSessions = vi.fn();
+    expect(
+      triggerIdleSync(
+        { visibilityState: 'visible', runningTaskId: null, sending: false, switchingModel: false },
+        refreshSessions,
+      ),
+    ).toBe(true);
+    expect(refreshSessions).toHaveBeenCalledTimes(1);
+    expect(refreshSessions).toHaveBeenCalledWith(true, false);
+
+    refreshSessions.mockClear();
+    expect(
+      triggerIdleSync(
+        { visibilityState: 'hidden', runningTaskId: null, sending: false, switchingModel: false },
+        refreshSessions,
+      ),
+    ).toBe(false);
+    expect(
+      triggerIdleSync(
+        { visibilityState: 'visible', runningTaskId: 'task-1', sending: false, switchingModel: false },
+        refreshSessions,
+      ),
+    ).toBe(false);
+    expect(
+      triggerIdleSync(
+        { visibilityState: 'visible', runningTaskId: null, sending: true, switchingModel: false },
+        refreshSessions,
+      ),
+    ).toBe(false);
+    expect(
+      triggerIdleSync(
+        { visibilityState: 'visible', runningTaskId: null, sending: false, switchingModel: true },
+        refreshSessions,
+      ),
+    ).toBe(false);
+    expect(refreshSessions).not.toHaveBeenCalled();
   });
 });

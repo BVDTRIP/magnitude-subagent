@@ -718,10 +718,16 @@ async def run_agent_turn(
     agent_factory: Any = Agent,
     on_progress: Any = None,
     policy_audit: PolicyAuditStore | None = None,
+    *,
+    agent_config: LocalOpenAIAgentConfig | None = None,
 ) -> AgentRunResult:
     """Execute one turn against a Magnitude-backed Antigravity SDK Agent."""
     started = time.monotonic()
-    config, sandbox_requested = build_agent_config(req, session_store.save_dir)
+    if agent_config is not None:
+        config = agent_config
+        sandbox_requested = bool(req.mode == "coding" and req.allow_shell)
+    else:
+        config, sandbox_requested = build_agent_config(req, session_store.save_dir)
 
     tool_calls_log: list[dict[str, Any]] = []
     calls_by_id: dict[str, dict[str, Any]] = {}
