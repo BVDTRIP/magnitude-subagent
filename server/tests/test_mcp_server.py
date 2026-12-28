@@ -50,6 +50,8 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_status",
         "magnitude_ast_preview",
         "magnitude_rtk_filter",
+        "magnitude_repo_map",
+        "magnitude_compact_context",
         "magnitude_plan_documentation",
         "magnitude_pal_chat",
         "magnitude_deepagents_plan",
@@ -1967,3 +1969,99 @@ async def test_codemode_discovery_tools_clamp_limits_and_preserve_smoke_tool_met
 
     actual_meta = {t.name: t.meta or {} for t in await server.list_tools()}
     assert actual_meta == smoke_mcp_e2e.TOOL_META
+
+
+@pytest.mark.asyncio
+async def test_repo_map_and_compact_context_mcp_tools(tmp_path: Path) -> None:
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    (workspace / "hub.py").write_text("def shared():\n    return 1\n", encoding="utf-8")
+    (workspace / "user.py").write_text("import hub\n", encoding="utf-8")
+
+    store = SessionStore(tmp_path / "sessions")
+    conv_id = "conv-compact-1"
+    store.save_metadata(conv_id, {"model": "m1", "mode": "coding"})
+    for idx in range(6):
+        store.append_turn(
+            conv_id,
+            {
+                "prompt": f"Prompt {idx} " + ("word " * 20),
+                "text": f"Reply {idx} " + ("answer " * 20),
+                "tool_calls": [{"name": "list_dir"}],
+            },
+        )
+
+    corrupt_id = "conv-corrupt"
+    store.save_metadata(corrupt_id, {"model": "m1", "mode": "coding"})
+    (store.save_dir / f"{corrupt_id}.transcript.json").write_text("{not-json", encoding="utf-8")
+
+    server = create_server(session_store=store)
+
+    ok_map = _extract_payload(
+        await server.call_tool(
+            "magnitude_repo_map",
+            {"workspace": str(workspace), "limit": 999},
+        )
+    )
+    assert ok_map["status"] == "ok"
+    assert ok_map["files"][0]["path"] == "hub.py"
+    assert "Repository map" in ok_map["rendered"]
+
+    bad_map = _extract_payload(
+        await server.call_tool(
+            "magnitude_repo_map",
+            {"workspace": "relative/path"},
+        )
+    )
+    assert bad_map["status"] == "error"
+    assert bad_map["error"] == "invalid_workspace"
+
+    ok_compact = _extract_payload(
+        await server.call_tool(
+            "magnitude_compact_context",
+            {"conversation_id": conv_id, "keep_recent": 99, "max_chars": 50},
+        )
+    )
+    assert ok_compact["status"] == "ok"
+    assert ok_compact["conversation_id"] == conv_id
+    # keep_recent clamped to 50 (>= 6 turns) -> 0 compacted
+    assert ok_compact["compacted_count"] == 0
+    assert len(ok_compact["kept_turns"]) == 6
+
+    compacted = _extract_payload(
+        await server.call_tool(
+            "magnitude_compact_context",
+            {"conversation_id": conv_id, "keep_recent": 2, "max_chars": 50},
+        )
+    )
+    assert compacted["status"] == "ok"
+    assert compacted["compacted_count"] == 4
+    assert len(compacted["kept_turns"]) == 2
+    # max_chars clamped to >= 200
+    assert len(compacted["summary"]) <= 200
+
+    missing = _extract_payload(
+        await server.call_tool(
+            "magnitude_compact_context",
+            {"conversation_id": "does-not-exist"},
+        )
+    )
+    assert missing["status"] == "error"
+    assert missing["error"] == "unknown_conversation"
+
+    unsafe = _extract_payload(
+        await server.call_tool(
+            "magnitude_compact_context",
+            {"conversation_id": "../escape"},
+        )
+    )
+    assert unsafe["status"] == "error"
+
+    corrupt = _extract_payload(
+        await server.call_tool(
+            "magnitude_compact_context",
+            {"conversation_id": corrupt_id},
+        )
+    )
+    assert corrupt["status"] == "error"
+    assert corrupt["error"] == "corrupt_session"
