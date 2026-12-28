@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -101,6 +103,8 @@ class AgentRunRequest:
     enable_rtk: bool = False
     subagent_roles: list[str] | None = None
     project_memory_context: str | None = None
+    temperature: float | None = None
+    top_p: float | None = None
 
 
 @dataclass
@@ -174,7 +178,7 @@ class SessionStore:
 
     def append_turn(self, conversation_id: str, turn: dict[str, Any]) -> None:
         self.save_dir.mkdir(parents=True, exist_ok=True)
-        turns = self.load_transcript(conversation_id)
+        turns = self.load_transcript(conversation_id, strict=True)
         entry = dict(turn)
         entry.setdefault("timestamp", time.time())
         turns.append(entry)
@@ -788,7 +792,10 @@ async def run_agent_turn(
                 route="sdk_tool",
             )
             conv_id = str(getattr(active_agent, "conversation_id", None) or req.conversation_id or "") or None
-            policy_audit.record(decision, conversation_id=conv_id)
+            try:
+                policy_audit.record(decision, conversation_id=conv_id)
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning("Policy audit write skipped: %s", exc)
         _emit("tool_result")
 
     config.hooks = [*(config.hooks or ()), observe_tool_result]

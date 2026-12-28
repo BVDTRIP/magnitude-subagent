@@ -52,7 +52,7 @@ def integration_inventory() -> list[dict[str, Any]]:
                 "Opt-in agent tool for inline Python search and preview.", "No filesystem edits or automatic apply."),
         package("guidance", "Guidance", "0.3.1", {"guidance": "0.3.1", "llguidance": "1.5.0"},
                 "Offline JSON grammar validation.", "Not constrained decoding."),
-        package("pydantic-ai", "Pydantic AI", "2.80.0", {"pydantic-ai-slim": "2.80.0"},
+        package("pydantic-ai", "Pydantic AI", "2.81.0", {"pydantic-ai-slim": "2.81.0"},
                 "Optional typed documentation outline.", "Model compatibility has not been verified live."),
     ]
     state = "unavailable"

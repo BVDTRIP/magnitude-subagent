@@ -180,3 +180,64 @@ def test_unknown_sdk_tool_in_coding_requires_ask() -> None:
         == "ask"
     )
 
+
+def test_evaluate_tool_policy_matches_sdk_builtin_tool_names() -> None:
+    for read_tool in ("list_directory", "search_directory", "find_file", "view_file"):
+        decision = evaluate_tool_policy(read_tool, mode="readonly")
+        assert decision.decision == "allow"
+        assert decision.rule == "allow_mode_cap"
+        assert resolve_permission_level(read_tool, decision) == "allow"
+
+    create_ro = evaluate_tool_policy("create_file", mode="readonly")
+    assert create_ro.decision == "deny"
+    assert create_ro.rule == "deny_readonly_mode"
+
+    create_coding = evaluate_tool_policy("create_file", mode="coding")
+    assert create_coding.decision == "allow"
+    assert create_coding.rule == "allow_mode_cap"
+    assert resolve_permission_level("create_file", create_coding) == "ask"
+
+
+@pytest.mark.asyncio
+async def test_run_agent_turn_survives_policy_audit_sqlite_error(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+    from google.antigravity.types import ToolResult
+
+    class FakeChunkResponse:
+        @property
+        async def chunks(self):
+            await self.hook.run(None, ToolResult(id="tc1", name="view_file"))
+            if False:
+                yield None
+
+        async def text(self) -> str:
+            return "Still finished."
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.conversation_id = "conv-audit-err"
+            self.hooks = config.hooks or []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def chat(self, prompt: str):
+            response = FakeChunkResponse()
+            response.hook = self.hooks[0]
+            return response
+
+    audit = PolicyAuditStore(tmp_path / "policy_audit.sqlite3")
+
+    def boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(audit, "record", boom)
+    store = SessionStore(tmp_path / "sessions")
+    req = AgentRunRequest(prompt="hi", model="m1", base_url="http://127.0.0.1:10100/inference/v1", mode="chat")
+    result = await run_agent_turn(req, store, agent_factory=FakeAgent, policy_audit=audit)
+    assert result.text == "Still finished."
+
+

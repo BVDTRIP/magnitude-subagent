@@ -114,6 +114,17 @@ def create_server(
             agent_config=agent_config,
         )
 
+    def _validate_wait_seconds(value: int, *, maximum: int = 300) -> dict[str, Any] | None:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
+            return _error_payload("invalid_request", f"wait_seconds must be 0..{maximum}")
+        return None
+
+    def _record_audit_safe(decision: PolicyDecision, conversation_id: str | None = None) -> None:
+        try:
+            policy_audit.record(decision, conversation_id=conversation_id)
+        except sqlite3.Error as exc:
+            logging.getLogger(__name__).warning("Policy audit write skipped: %s", exc)
+
     async def _summary_runner(req: AgentRunRequest) -> AgentRunResult:
         started = time.monotonic()
         instruction = (
@@ -122,14 +133,21 @@ def create_server(
         )
         if req.system_instructions:
             instruction = f"{req.system_instructions}\n\n{instruction}"
+        sampling_kwargs: dict[str, Any] = {}
+        if req.temperature is not None:
+            sampling_kwargs["temperature"] = req.temperature
+        if req.top_p is not None:
+            sampling_kwargs["top_p"] = req.top_p
         if req.constrain_summary:
             from magnitude_subagent.guidance_validation import validate_json_summary
 
-            text = await client.complete_text(req.model, req.prompt, instruction, constrain_summary=True)
+            text = await client.complete_text(
+                req.model, req.prompt, instruction, constrain_summary=True, **sampling_kwargs
+            )
             if validate_json_summary(text).get("valid") is not True:
                 raise InvalidStructuredOutput()
         else:
-            text = await client.complete_text(req.model, req.prompt, instruction)
+            text = await client.complete_text(req.model, req.prompt, instruction, **sampling_kwargs)
         output, repaired = parse_json_summary(text)
         return AgentRunResult(
             conversation_id="", model=req.model, text=text,
@@ -349,7 +367,10 @@ def create_server(
         conflict = tm.conversation_busy(conversation_id)
         if conflict is not None:
             return {"status": "busy", **conflict}
-        deleted = store.delete_session(conversation_id)
+        try:
+            deleted = store.delete_session(conversation_id)
+        except ValueError as exc:
+            return _error_payload("invalid_conversation", str(exc))
         if not deleted:
             return _error_payload("unknown_conversation", f"Unknown conversation_id '{conversation_id}'.")
         return {"status": "deleted", "conversation_id": conversation_id}
@@ -603,9 +624,13 @@ def create_server(
         limit: int = 50,
     ) -> dict[str, Any]:
         """List recent durable tool-policy decisions recorded for this session store."""
+        try:
+            events = policy_audit.list_events(conversation_id=conversation_id, limit=limit)
+        except sqlite3.Error:
+            return _error_payload("policy_audit_unavailable", "The policy audit database is unavailable.")
         return {
             "status": "ok",
-            "events": policy_audit.list_events(conversation_id=conversation_id, limit=limit),
+            "events": events,
         }
 
     @server.tool()
@@ -637,7 +662,7 @@ def create_server(
         except ValueError as exc:
             detail = str(exc)
             if detail.startswith("stale_file:"):
-                policy_audit.record(
+                _record_audit_safe(
                     PolicyDecision(
                         "deny",
                         "deny_stale_file",
@@ -653,7 +678,7 @@ def create_server(
             return _error_payload("invalid_staged_change", detail)
         except (OSError, sqlite3.Error) as exc:
             return _error_payload("staged_changes_unavailable", f"Failed to apply staged change: {exc}")
-        policy_audit.record(
+        _record_audit_safe(
             PolicyDecision(
                 "allow",
                 "allow_staged_apply",
@@ -680,7 +705,7 @@ def create_server(
             return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
         if not discarded:
             return _error_payload("unknown_staged_change", "No pending staged change with that ID exists.")
-        policy_audit.record(
+        _record_audit_safe(
             PolicyDecision(
                 "allow",
                 "allow_staged_discard",
@@ -738,7 +763,12 @@ def create_server(
         project_memory_query: str | None = None,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
+        wait_error = _validate_wait_seconds(wait_seconds)
+        if wait_error is not None:
+            return wait_error
         custom_system_instructions = system_instructions
+        persona_temperature: float | None = None
+        persona_top_p: float | None = None
         if persona_id is not None:
             builtin = PERSONAS.get(persona_id)
             if builtin is not None:
@@ -751,6 +781,8 @@ def create_server(
                 if custom is None:
                     return _error_payload("unknown_persona", "Select an ID from magnitude_list_personas.")
                 instructions = custom["instructions"]
+                persona_temperature = custom.get("temperature")
+                persona_top_p = custom.get("top_p")
                 if model is None:
                     model = custom["model"]
             if system_instructions:
@@ -823,6 +855,8 @@ def create_server(
                 output_mode=output_mode,
                 constrain_summary=constrain_summary,
                 subagent_roles=subagent_roles,
+                temperature=persona_temperature,
+                top_p=persona_top_p,
             )
             agent_config: LocalOpenAIAgentConfig | None = None
             try:
@@ -866,21 +900,23 @@ def create_server(
         finally:
             await tm.release_reservation(token)
 
-    @server.tool()
-    async def magnitude_mcp_agent_review(
-        prompt: str, model: str | None = None, wait_seconds: int = 30, auto_load: bool = False,
+    async def _run_exclusive_workflow(
+        label: str,
+        prompt: str,
+        model: str | None,
+        wait_seconds: int,
+        auto_load: bool,
+        prepare: Callable[[], None],
+        execute: Callable[[AgentRunRequest, Any], Awaitable[AgentRunResult]],
     ) -> dict[str, Any]:
-        """Run explicit MCP Agent security/API/test review and synthesis using inline text."""
-        from magnitude_subagent.mcp_agent_workflows import configured_runtime, run_review, validate_request
-
         try:
-            validate_request(client, prompt)
-            python = configured_runtime()
-            if not 0 <= wait_seconds <= 30:
-                return _error_payload("invalid_request", "wait_seconds must be 0..30")
+            prepare()
         except MagnitudeError as exc:
             return _error_payload(exc.code, exc.detail)
-        token, conflict = await tm.try_reserve(label="mcp-agent-review", exclusive=True)
+        wait_error = _validate_wait_seconds(wait_seconds, maximum=30)
+        if wait_error is not None:
+            return wait_error
+        token, conflict = await tm.try_reserve(label=label, exclusive=True)
         if conflict is not None:
             return {"status": "busy", **conflict}
         try:
@@ -889,13 +925,33 @@ def create_server(
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
             req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
-
-            async def runner(request: AgentRunRequest, on_progress=None) -> AgentRunResult:
-                return await run_review(request, client, python, on_progress)
-
-            return await tm.start_task(req, runner, wait_seconds=wait_seconds, reservation_token=token, exclusive_task=True)
+            return await tm.start_task(
+                req, execute, wait_seconds=wait_seconds, reservation_token=token, exclusive_task=True
+            )
         finally:
             await tm.release_reservation(token)
+
+    @server.tool()
+    async def magnitude_mcp_agent_review(
+        prompt: str, model: str | None = None, wait_seconds: int = 30, auto_load: bool = False,
+    ) -> dict[str, Any]:
+        """Run explicit MCP Agent security/API/test review and synthesis using inline text."""
+        from magnitude_subagent.mcp_agent_workflows import configured_runtime, run_review, validate_request
+
+        python: Path | None = None
+
+        def _prepare() -> None:
+            nonlocal python
+            validate_request(client, prompt)
+            python = configured_runtime()
+
+        async def _execute(request: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
+            assert python is not None
+            return await run_review(request, client, python, on_progress)
+
+        return await _run_exclusive_workflow(
+            "mcp-agent-review", prompt, model, wait_seconds, auto_load, _prepare, _execute
+        )
 
     @server.tool()
     async def magnitude_deepagents_plan(
@@ -904,58 +960,41 @@ def create_server(
         """Run an explicit single-turn Deep Agents plan with virtual scratch only."""
         from magnitude_subagent.deepagents_adapter import configured_runtime, run_deepagents_plan, validate_request
 
-        try:
+        python: Path | None = None
+
+        def _prepare() -> None:
+            nonlocal python
             validate_request(client, prompt)
             python = configured_runtime()
-            if not 0 <= wait_seconds <= 30:
-                return _error_payload("invalid_request", "wait_seconds must be 0..30")
-        except MagnitudeError as exc:
-            return _error_payload(exc.code, exc.detail)
-        token, conflict = await tm.try_reserve(label="deepagents-plan", exclusive=True)
-        if conflict is not None:
-            return {"status": "busy", **conflict}
-        try:
-            try:
-                resolved = await client.resolve_model(model, auto_load=auto_load)
-            except MagnitudeError as exc:
-                return _error_payload(exc.code, exc.detail)
-            req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
 
-            async def runner(request: AgentRunRequest, on_progress=None) -> AgentRunResult:
-                return await run_deepagents_plan(request, client, python, on_progress)
+        async def _execute(request: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
+            assert python is not None
+            return await run_deepagents_plan(request, client, python, on_progress)
 
-            return await tm.start_task(req, runner, wait_seconds=wait_seconds, reservation_token=token, exclusive_task=True)
-        finally:
-            await tm.release_reservation(token)
+        return await _run_exclusive_workflow(
+            "deepagents-plan", prompt, model, wait_seconds, auto_load, _prepare, _execute
+        )
 
     @server.tool()
     async def magnitude_pal_chat(prompt: str, model: str | None = None, wait_seconds: int = 30) -> dict[str, Any]:
         """Run explicit local PAL chat, single turn, no workspace or tools. Requires configured sidecar."""
         from magnitude_subagent.pal_adapter import configured_runtime, run_pal_chat, validate_request
 
-        try:
+        source: Path | None = None
+        python: Path | None = None
+
+        def _prepare() -> None:
+            nonlocal source, python
             validate_request(client, prompt)
             source, python = configured_runtime()
-            if not 0 <= wait_seconds <= 30:
-                return _error_payload("invalid_request", "wait_seconds must be 0..30")
-        except MagnitudeError as exc:
-            return _error_payload(exc.code, exc.detail)
-        token, conflict = await tm.try_reserve(label="pal-chat", exclusive=True)
-        if conflict is not None:
-            return {"status": "busy", **conflict}
-        try:
-            try:
-                resolved = await client.resolve_model(model, auto_load=False)
-            except MagnitudeError as exc:
-                return _error_payload(exc.code, exc.detail)
-            req = AgentRunRequest(prompt=prompt, model=resolved, base_url=client.base_url, mode="chat")
 
-            async def runner(request: AgentRunRequest, on_progress=None) -> AgentRunResult:
-                return await run_pal_chat(request, client, source, python, on_progress)
+        async def _execute(request: AgentRunRequest, on_progress: Any = None) -> AgentRunResult:
+            assert source is not None and python is not None
+            return await run_pal_chat(request, client, source, python, on_progress)
 
-            return await tm.start_task(req, runner, wait_seconds=wait_seconds, reservation_token=token, exclusive_task=True)
-        finally:
-            await tm.release_reservation(token)
+        return await _run_exclusive_workflow(
+            "pal-chat", prompt, model, wait_seconds, False, _prepare, _execute
+        )
 
     @server.tool()
     async def magnitude_plan_documentation(
@@ -996,6 +1035,9 @@ def create_server(
         project_memory_query: str | None = None,
     ) -> dict[str, Any]:
         """Continue an existing Magnitude subagent conversation by conversation_id."""
+        wait_error = _validate_wait_seconds(wait_seconds)
+        if wait_error is not None:
+            return wait_error
         token, conflict = await tm.try_reserve(
             label=f"resume:{conversation_id}", exclusive=auto_load,
             conversation_id=conversation_id,
@@ -1126,6 +1168,9 @@ def create_server(
     @server.tool()
     async def magnitude_task_status(task_id: str, wait_seconds: int = 0) -> dict[str, Any]:
         """Check status of a running or finished Magnitude subagent task."""
+        wait_error = _validate_wait_seconds(wait_seconds)
+        if wait_error is not None:
+            return wait_error
         return await tm.get_status(task_id, wait_seconds=wait_seconds)
 
     @server.tool()

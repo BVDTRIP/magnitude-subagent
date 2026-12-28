@@ -1,3 +1,5 @@
+from pathlib import Path
+import tomllib
 from unittest.mock import AsyncMock
 
 from magnitude_subagent import integrations
@@ -50,3 +52,14 @@ def test_managed_inventory_does_not_claim_verified_versions(monkeypatch, tmp_pat
         assert items[name]["state"] == "present"
         assert items[name]["installed_versions"] == {}
         assert "presence only" in items[name]["limit"]
+
+
+def test_pydantic_ai_inventory_matches_pyproject_pin():
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    planner_deps = data["project"]["optional-dependencies"]["planner"]
+    pinned = next(d for d in planner_deps if d.startswith("pydantic-ai-slim"))
+    expected_version = pinned.split("==", 1)[1]
+
+    items = {item["id"]: item for item in integrations.integration_inventory()}
+    assert items["pydantic-ai"]["version"] == expected_version
