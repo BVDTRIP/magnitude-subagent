@@ -23,6 +23,7 @@ import { Dialog } from '@astryxdesign/core/Dialog';
 import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
+import { Switch } from '@astryxdesign/core/Switch';
 import { Button } from '@astryxdesign/core/Button';
 import { useToast } from '@astryxdesign/core/Toast';
 
@@ -119,6 +120,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
   const [personas, setPersonas] = useState<ChatPersona[]>([]);
   const [newChatPersonaId, setNewChatPersonaId] = useState<string | null>(null);
   const [newChatDelegation, setNewChatDelegation] = useState<ChatDelegation>('off');
+  const [newChatSmartRouting, setNewChatSmartRouting] = useState<boolean>(false);
   const loadIntegrations = useCallback(async () => {
     const app = appRef.current;
     if (!app) throw new Error('MCP app not connected');
@@ -726,6 +728,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
     selectionGate.invalidate();
     isNewChatDraftRef.current = true;
     setNewChatWorkspace('');
+    setNewChatSmartRouting(false);
     setMemoryDraft(null);
     updateSelection(null);
     setErrorText(null);
@@ -775,6 +778,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                 profile: 'lightweight',
                 ...(newChatPersonaId ? { persona_id: newChatPersonaId } : {}),
                 ...newChatDelegationArgs(newChatDelegation),
+                ...(newChatSmartRouting ? { smart_routing: true } : {}),
                 wait_seconds: 30,
               },
             });
@@ -802,7 +806,7 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
         setErrorText(`Send failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [applyPayload, beginRun, finishRun, memoryDraft, newChatDelegation, newChatPersonaId, newChatWorkspace, switchingModel, updatePendingPrompt, updateSending],
+    [applyPayload, beginRun, finishRun, memoryDraft, newChatDelegation, newChatPersonaId, newChatSmartRouting, newChatWorkspace, switchingModel, updatePendingPrompt, updateSending],
   );
 
   const handleRetryMismatch = useCallback(async () => {
@@ -989,12 +993,20 @@ function MagnitudeChatWorkspace({ onColorModeChange }: MagnitudeChatWorkspacePro
                     ) : (
                       <VStack gap={1}>
                         {!selectedConversationId && (
-                          <VStack padding={2}>
+                          <VStack padding={2} gap={2}>
                             <TextInput label="Workspace path" size="sm" isOptional value={newChatWorkspace}
                               isDisabled={isBusy} onChange={value => {
                                 setNewChatWorkspace(value);
                                 setMemoryDraft(null);
                               }} />
+                            <Switch
+                              label="Smart routing"
+                              labelTooltip="Run optional Codemode capability routing before starting this chat"
+                              size="sm"
+                              value={newChatSmartRouting}
+                              isDisabled={isBusy}
+                              onChange={setNewChatSmartRouting}
+                            />
                           </VStack>
                         )}
                         {(selectedConversationId ? metaWorkspace : newChatWorkspace.trim()) && (

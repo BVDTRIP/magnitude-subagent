@@ -21,4 +21,32 @@ describe('integration inventory', () => {
     expect(() => parseIntegrationInventory({...response, integrations: [{...item, installed_versions: {foo: true}}]})).toThrow();
     expect(() => parseIntegrationInventory({...response, live_health_checked: true})).toThrow();
   });
+  it('parses codemode, capability-wiki, and rizzo-flow inventory entries cleanly', () => {
+    const agenticEntries = [
+      {
+        id: 'codemode', name: 'Codemode Gateway', version: 'local', state: 'present',
+        installed_versions: {}, scope: 'MAGNITUDE_CODEMODE_URL loopback config check.',
+        limit: 'Config/loopback check only; not live health.',
+      },
+      {
+        id: 'capability-wiki', name: 'Agent Capability Wiki', version: 'local', state: 'offline_only',
+        installed_versions: {}, scope: 'Skill discovery catalog.',
+        limit: 'Routed via Codemode /orchestrate when enabled; no live health checked here.',
+      },
+      {
+        id: 'rizzo-flow', name: 'Rizzo Flow (System One)', version: 'local', state: 'offline_only',
+        installed_versions: {}, scope: 'Zero-token intent routing.',
+        limit: 'Zero-token routing invoked by Codemode /orchestrate when enabled; fails open if offline.',
+      },
+    ];
+    const parsed = parseIntegrationInventory({
+      status: 'ok',
+      live_health_checked: false,
+      integrations: [item, ...agenticEntries],
+    });
+    expect(parsed.map(entry => entry.id)).toEqual(['pal', 'codemode', 'capability-wiki', 'rizzo-flow']);
+    expect(parsed[1].state).toBe('present');
+    expect(parsed[2].state).toBe('offline_only');
+    expect(parsed[3].state).toBe('offline_only');
+  });
 });
