@@ -218,9 +218,11 @@ export function WorkspacePanel({
     }
   }, [callTool]);
 
-  const loadApprovals = useCallback(async () => {
+  const loadApprovals = useCallback(async ({ clearError = true }: { clearError?: boolean } = {}) => {
     setLoadingApprovals(true);
-    setApprovalsError(null);
+    if (clearError) {
+      setApprovalsError(null);
+    }
     try {
       const res = await callTool('magnitude_list_pending_approvals', {});
       if (res?.status !== 'ok' || !Array.isArray(res.approvals)) {
@@ -369,7 +371,7 @@ export function WorkspacePanel({
       await loadApprovals();
     } catch (err) {
       setApprovalsError(err instanceof Error ? err.message : String(err));
-      await loadApprovals();
+      await loadApprovals({ clearError: false });
     } finally {
       setActingApproval(null);
     }
