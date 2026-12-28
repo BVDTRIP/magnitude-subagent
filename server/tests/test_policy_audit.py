@@ -241,3 +241,43 @@ async def test_run_agent_turn_survives_policy_audit_sqlite_error(tmp_path: Path,
     assert result.text == "Still finished."
 
 
+def test_policy_codemode_readonly_vs_execute() -> None:
+    readonly_tools = (
+        "magnitude_search_capabilities",
+        "magnitude_get_capability_details",
+        "magnitude_orchestrate_turn",
+        "search_capabilities",
+        "get_capability_details",
+        "get_execution_status",
+    )
+    for tool in readonly_tools:
+        ro_decision = evaluate_tool_policy(tool, mode="readonly")
+        assert ro_decision.decision == "allow"
+        assert resolve_permission_level(tool, ro_decision) == "allow"
+
+        coding_decision = evaluate_tool_policy(tool, mode="coding")
+        assert coding_decision.decision == "allow"
+        assert resolve_permission_level(tool, coding_decision) == "allow"
+
+        chat_decision = evaluate_tool_policy(tool, mode="chat")
+        assert chat_decision.decision == "deny"
+        assert chat_decision.rule == "deny_chat_mode"
+        assert resolve_permission_level(tool, chat_decision) == "deny"
+
+    for mutating_tool in ("magnitude_execute_capability", "execute"):
+        ro_decision = evaluate_tool_policy(mutating_tool, mode="readonly")
+        assert ro_decision.decision == "deny"
+        assert ro_decision.rule == "deny_readonly_mode"
+        assert resolve_permission_level(mutating_tool, ro_decision) == "deny"
+
+        chat_decision = evaluate_tool_policy(mutating_tool, mode="chat")
+        assert chat_decision.decision == "deny"
+        assert chat_decision.rule == "deny_chat_mode"
+        assert resolve_permission_level(mutating_tool, chat_decision) == "deny"
+
+        coding_decision = evaluate_tool_policy(mutating_tool, mode="coding")
+        assert coding_decision.decision == "allow"
+        assert resolve_permission_level(mutating_tool, coding_decision) == "ask"
+
+
+
