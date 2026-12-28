@@ -407,3 +407,38 @@ def test_concurrent_apply_single_winner_no_clobber(tmp_path: Path, monkeypatch) 
     assert isinstance(errors[0], ValueError)
     assert "already_applied" in str(errors[0])
     assert target.read_text(encoding="utf-8") == "updated\n"
+
+
+@pytest.mark.asyncio
+async def test_policy_audit_sqlite_errors_do_not_break_staged_tools(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+    from magnitude_subagent.policy_audit import PolicyAuditStore
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = workspace / "a.txt"
+    target.write_text("v1\n", encoding="utf-8")
+
+    server = create_server(session_store=SessionStore(tmp_path / "state"))
+    staged = _extract_payload(
+        await server.call_tool(
+            "magnitude_stage_change",
+            {"workspace": str(workspace), "rel_path": "a.txt", "new_content": "v2\n"},
+        )
+    )
+    change_id = staged["change"]["id"]
+
+    def boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(PolicyAuditStore, "list_events", boom)
+    monkeypatch.setattr(PolicyAuditStore, "record", boom)
+
+    listed = _extract_payload(await server.call_tool("magnitude_list_policy_audit", {"limit": 5}))
+    assert listed["status"] == "error"
+    assert listed["error"] == "policy_audit_unavailable"
+
+    applied = _extract_payload(await server.call_tool("magnitude_apply_staged_change", {"change_id": change_id}))
+    assert applied["status"] == "ok"
+    assert applied["change"]["status"] == "applied"
+    assert target.read_text(encoding="utf-8") == "v2\n"

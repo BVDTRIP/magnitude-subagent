@@ -14,8 +14,8 @@ from .db import connect_db
 PolicyOutcome = Literal["allow", "deny"]
 PermissionLevel = Literal["allow", "ask", "deny"]
 
-_WRITE_TOOLS = frozenset({"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "delete_file"})
-_READ_TOOLS = frozenset({"read_file", "list_dir", "find_by_name", "grep_search", "view_file", "view_file_outline", "view_code_item"})
+_WRITE_TOOLS = frozenset({"write_file", "create_file", "edit_file", "replace_file_content", "multi_replace_file_content", "delete_file"})
+_READ_TOOLS = frozenset({"read_file", "list_dir", "list_directory", "search_directory", "find_file", "find_by_name", "grep_search", "view_file", "view_file_outline", "view_code_item"})
 _WEB_TOOLS = frozenset({"search_web", "read_url_content", "fetch_url"})
 _SHELL_TOOLS = frozenset({"run_command"})
 _KNOWN_TOOLS = _SHELL_TOOLS | _WEB_TOOLS | _WRITE_TOOLS | _READ_TOOLS

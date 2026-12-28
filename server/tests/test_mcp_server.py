@@ -1507,3 +1507,58 @@ async def test_complete_text_forwards_sampling_hints_and_preserves_qwen_default(
     payload4 = json.loads(route.calls.last.request.content)
     assert payload4["temperature"] == 0.7
     assert payload4["top_p"] == 0.85
+
+
+@pytest.mark.asyncio
+async def test_ui_delete_session_rejects_traversal_id(tmp_path: Path) -> None:
+    server = create_server(session_store=SessionStore(tmp_path))
+    payload = _extract_payload(
+        await server.call_tool("magnitude_ui_delete_session", {"conversation_id": "../evil"})
+    )
+    assert payload["status"] == "error"
+    assert payload["error"] == "invalid_conversation"
+
+
+@pytest.mark.asyncio
+async def test_wait_seconds_bounds_enforced(tmp_path: Path) -> None:
+    server = create_server(session_store=SessionStore(tmp_path))
+    for tool_name, args in (
+        ("magnitude_task_status", {"task_id": "abc", "wait_seconds": -1}),
+        ("magnitude_task_status", {"task_id": "abc", "wait_seconds": 301}),
+        ("magnitude_invoke_subagent", {"prompt": "hi", "mode": "chat", "wait_seconds": 301}),
+        ("magnitude_send_message", {"conversation_id": "c1", "message": "hi", "wait_seconds": -1}),
+    ):
+        payload = _extract_payload(await server.call_tool(tool_name, args))
+        assert payload["status"] == "error"
+        assert payload["error"] == "invalid_request"
+
+
+@pytest.mark.asyncio
+async def test_json_summary_forwards_custom_persona_sampling_hints(tmp_path: Path) -> None:
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    client.resolve_model = AsyncMock(return_value="m1")
+    seen_kwargs: list[dict] = []
+
+    async def fake_complete_text(model, prompt, instruction, **kwargs):
+        seen_kwargs.append(kwargs)
+        return '{"summary": "Brief answer."}'
+
+    client.complete_text = fake_complete_text  # type: ignore[method-assign]
+    server = create_server(magnitude_client=client, session_store=SessionStore(tmp_path))
+
+    saved = _extract_payload(await server.call_tool("magnitude_save_persona", {
+        "name": "Terse",
+        "instructions": "Be brief.",
+        "temperature": 0.25,
+        "top_p": 0.8,
+    }))
+    persona_id = saved["persona"]["id"]
+
+    res = _extract_payload(await server.call_tool("magnitude_invoke_subagent", {
+        "prompt": "Summarize.",
+        "mode": "chat",
+        "output_mode": "json_summary",
+        "persona_id": persona_id,
+    }))
+    assert res["status"] == "completed"
+    assert seen_kwargs == [{"temperature": 0.25, "top_p": 0.8}]

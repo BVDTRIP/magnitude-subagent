@@ -810,6 +810,26 @@ def test_session_store_atomic_write(tmp_path, monkeypatch):
     ]
 
 
+def test_append_turn_preserves_corrupt_transcript_instead_of_overwriting(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    store.save_metadata("conv-corrupt", {"model": "m"})
+    transcript_path = tmp_path / "conv-corrupt.transcript.json"
+    transcript_path.write_text("{not valid json", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        store.append_turn("conv-corrupt", {"prompt": "new", "text": "reply"})
+
+    assert transcript_path.read_text(encoding="utf-8") == "{not valid json"
+
+
+def test_append_turn_creates_new_transcript_when_missing(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    store.append_turn("conv-new", {"prompt": "hi", "text": "hello"})
+    turns = store.load_transcript("conv-new", strict=True)
+    assert len(turns) == 1
+    assert turns[0]["prompt"] == "hi"
+
+
 @pytest.mark.asyncio
 async def test_run_agent_turn_reuses_prebuilt_agent_config(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
