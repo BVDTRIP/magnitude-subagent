@@ -94,6 +94,7 @@ async def test_health_returns_json_and_disables_env_proxy(
     http_client = client._make_http_client(timeout=2.0)
     try:
         assert http_client.trust_env is False
+        assert http_client.follow_redirects is False
     finally:
         await http_client.aclose()
 
@@ -156,7 +157,7 @@ async def test_call_mcp_tool_posts_jsonrpc_and_parses_result(respx_mock) -> None
         "event: message\n"
         'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
         "event: message\n"
-        'data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\\"status\\":\\"COMPLETED\\",\\"count\\":2}"}]}}\n\n'
+        'data: {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\\"status\\":\\"COMPLETED\\",\\"count\\":2}"}]}}\n\n'
     )
     respx_mock.post("http://127.0.0.1:4319/mcp").respond(
         200,
@@ -183,7 +184,7 @@ async def test_call_mcp_tool_raises_on_jsonrpc_error_and_is_error(respx_mock) ->
         200,
         json={
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": 2,
             "result": {
                 "isError": True,
                 "content": [{"type": "text", "text": "policy denied"}],
@@ -213,3 +214,34 @@ async def test_codemode_client_http_and_transport_errors(respx_mock) -> None:
     with pytest.raises(CodemodeError) as exc_http:
         await client.orchestrate({"goal": "x"})
     assert exc_http.value.code == "codemode_http_error"
+
+    respx_mock.post("http://127.0.0.1:4319/orchestrate").respond(
+        302, headers={"Location": "http://169.254.169.254/latest/meta-data"}
+    )
+    with pytest.raises(CodemodeError) as exc_redirect:
+        await client.orchestrate({"goal": "x"})
+    assert exc_redirect.value.code == "codemode_http_error"
+
+
+@pytest.mark.asyncio
+async def test_sse_rejects_mismatched_id_and_allows_id_none_error(respx_mock) -> None:
+    client = CodemodeClient(auth_token="   ")
+    assert client._headers() == {}
+
+    respx_mock.post("http://127.0.0.1:4319/mcp").respond(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        text='event: message\ndata: {"jsonrpc":"2.0","id":999,"result":{"ok":true}}\n\n',
+    )
+    with pytest.raises(CodemodeError) as exc_mismatch:
+        await client.call_mcp_tool("search_capabilities", {"query": "git"})
+    assert exc_mismatch.value.code == "invalid_response"
+
+    respx_mock.post("http://127.0.0.1:4319/mcp").respond(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        text='event: message\ndata: {"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}\n\n',
+    )
+    with pytest.raises(CodemodeError) as exc_null_err:
+        await client.call_mcp_tool("search_capabilities", {"query": "git"})
+    assert exc_null_err.value.code == "mcp_rpc_error"
