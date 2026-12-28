@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseSamplingHint } from './PersonaEditor';
 import { buildSaveMemoryArgs } from './ProjectMemoryPanel';
-import { validateWorkflowPresetDraft } from './WorkspacePanel';
+import { buildDecideApprovalArgs, validateWorkflowPresetDraft } from './WorkspacePanel';
 
 describe('parseSamplingHint', () => {
   it('accepts empty strings as null', () => {
@@ -127,5 +127,19 @@ describe('validateWorkflowPresetDraft', () => {
         maxModelCalls: '12.5',
       }).ok,
     ).toBe(false);
+  });
+});
+
+describe('buildDecideApprovalArgs', () => {
+  it('trims non-empty reason and omits blank reason', () => {
+    expect(buildDecideApprovalArgs('appr-1', 'approve', '  verified diff  ')).toEqual({
+      request_id: 'appr-1',
+      decision: 'approve',
+      reason: 'verified diff',
+    });
+    expect(buildDecideApprovalArgs('appr-2', 'deny', '   ')).toEqual({
+      request_id: 'appr-2',
+      decision: 'deny',
+    });
   });
 });

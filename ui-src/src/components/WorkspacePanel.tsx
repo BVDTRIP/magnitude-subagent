@@ -39,6 +39,33 @@ export interface WorkflowPresetItem {
   max_model_calls: number;
 }
 
+export interface ApprovalRequestItem {
+  id: string;
+  conversation_id: string | null;
+  tool_name: string;
+  args_summary: string;
+  status: string;
+  reason: string | null;
+  created_at: number;
+  expires_at: number;
+  decided_at: number | null;
+}
+
+export type ApprovalDecision = 'approve' | 'deny';
+
+export function buildDecideApprovalArgs(
+  requestId: string,
+  decision: ApprovalDecision,
+  reason: string,
+): { request_id: string; decision: ApprovalDecision; reason?: string } {
+  const trimmed = reason.trim();
+  return {
+    request_id: requestId,
+    decision,
+    ...(trimmed ? { reason: trimmed } : {}),
+  };
+}
+
 export interface PresetDraft {
   name: string;
   engine: WorkflowEngine;
@@ -125,7 +152,7 @@ export function WorkspacePanel({
   onTrackAsyncRun,
   onRefreshSessions,
 }: WorkspacePanelProps) {
-  const [tab, setTab] = useState<'changes' | 'workflows'>('changes');
+  const [tab, setTab] = useState<'changes' | 'workflows' | 'approvals'>('changes');
 
   // Staged changes state
   const [workspaceFilter, setWorkspaceFilter] = useState(initialWorkspace);
@@ -149,6 +176,14 @@ export function WorkspacePanel({
   const [presetsError, setPresetsError] = useState<string | null>(null);
   const [presetsNotice, setPresetsNotice] = useState<string | null>(null);
   const [runOutput, setRunOutput] = useState<{ presetName: string; text: string } | null>(null);
+
+  // Pending approvals state
+  const [approvals, setApprovals] = useState<ApprovalRequestItem[]>([]);
+  const [loadingApprovals, setLoadingApprovals] = useState(false);
+  const [actingApproval, setActingApproval] = useState<{ id: string; decision: ApprovalDecision } | null>(null);
+  const [approvalReason, setApprovalReason] = useState('');
+  const [approvalsError, setApprovalsError] = useState<string | null>(null);
+  const [approvalsNotice, setApprovalsNotice] = useState<string | null>(null);
 
   const loadChanges = useCallback(async (ws = workspaceFilter) => {
     setLoadingChanges(true);
@@ -183,9 +218,26 @@ export function WorkspacePanel({
     }
   }, [callTool]);
 
+  const loadApprovals = useCallback(async () => {
+    setLoadingApprovals(true);
+    setApprovalsError(null);
+    try {
+      const res = await callTool('magnitude_list_pending_approvals', {});
+      if (res?.status !== 'ok' || !Array.isArray(res.approvals)) {
+        throw new Error(res?.detail || res?.error || 'Failed to load pending approvals.');
+      }
+      setApprovals(res.approvals as ApprovalRequestItem[]);
+    } catch (err) {
+      setApprovalsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingApprovals(false);
+    }
+  }, [callTool]);
+
   useEffect(() => {
     void loadChanges(initialWorkspace);
     void loadPresets();
+    void loadApprovals();
     // Load initial workspace lists on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -299,11 +351,35 @@ export function WorkspacePanel({
     }
   }
 
+  async function handleApprovalDecision(item: ApprovalRequestItem, decision: ApprovalDecision) {
+    if (actingApproval) return;
+    setActingApproval({ id: item.id, decision });
+    setApprovalsError(null);
+    setApprovalsNotice(null);
+    try {
+      const res = await callTool(
+        'magnitude_decide_approval',
+        buildDecideApprovalArgs(item.id, decision, approvalReason),
+      );
+      if (res?.status !== 'ok') {
+        throw new Error(res?.detail || res?.error || `Failed to ${decision} approval request.`);
+      }
+      setApprovalReason('');
+      setApprovalsNotice(`${decision === 'approve' ? 'Approved' : 'Denied'} ${item.tool_name}.`);
+      await loadApprovals();
+    } catch (err) {
+      setApprovalsError(err instanceof Error ? err.message : String(err));
+      await loadApprovals();
+    } finally {
+      setActingApproval(null);
+    }
+  }
+
   const presetDraftCheck = validateWorkflowPresetDraft(draft);
 
   return (
     <VStack padding={3} gap={3}>
-      <TabList value={tab} onChange={v => setTab(v as 'changes' | 'workflows')} size="sm" hasDivider>
+      <TabList value={tab} onChange={v => setTab(v as 'changes' | 'workflows' | 'approvals')} size="sm" hasDivider>
         <Tab
           value="changes"
           label="Staged changes"
@@ -313,6 +389,11 @@ export function WorkspacePanel({
           value="workflows"
           label="Workflow presets"
           endContent={presets.length > 0 ? <Badge variant="neutral" label={String(presets.length)} /> : undefined}
+        />
+        <Tab
+          value="approvals"
+          label="Approvals"
+          endContent={approvals.length > 0 ? <Badge variant="neutral" label={String(approvals.length)} /> : undefined}
         />
       </TabList>
 
@@ -415,7 +496,7 @@ export function WorkspacePanel({
             </VStack>
           )}
         </VStack>
-      ) : (
+      ) : tab === 'workflows' ? (
         <VStack gap={3}>
           <HStack align="center" justify="between" wrap="wrap" gap={2}>
             <Heading level={4}>Workflow presets</Heading>
@@ -635,6 +716,108 @@ export function WorkspacePanel({
             isActionLoading={isDeletingPreset}
             onAction={() => void handleDeletePreset()}
           />
+        </VStack>
+      ) : (
+        <VStack gap={3}>
+          <HStack align="center" justify="between" wrap="wrap" gap={2}>
+            <Heading level={4}>Approvals</Heading>
+            <Button
+              label="Refresh"
+              size="sm"
+              variant="secondary"
+              isLoading={loadingApprovals}
+              isDisabled={Boolean(actingApproval)}
+              onClick={() => void loadApprovals()}
+            />
+          </HStack>
+
+          <TextInput
+            label="Decision reason"
+            size="sm"
+            isOptional
+            placeholder="Optional note recorded on approve or deny"
+            value={approvalReason}
+            isDisabled={loadingApprovals || Boolean(actingApproval)}
+            onChange={setApprovalReason}
+          />
+
+          {approvalsError && (
+            <Banner
+              status="error"
+              title="Approvals"
+              description={approvalsError}
+              isDismissable
+              dismissLabel="Dismiss"
+              onDismiss={() => setApprovalsError(null)}
+            />
+          )}
+
+          {approvalsNotice && (
+            <Banner
+              status="success"
+              title="Approvals"
+              description={approvalsNotice}
+              isDismissable
+              dismissLabel="Dismiss"
+              onDismiss={() => setApprovalsNotice(null)}
+            />
+          )}
+
+          {loadingApprovals && approvals.length === 0 ? (
+            <Text size="sm" color="secondary">Loading pending approvals…</Text>
+          ) : approvals.length === 0 ? (
+            <Text size="sm" color="secondary">No pending approval requests.</Text>
+          ) : (
+            <VStack gap={3}>
+              {approvals.map((item, idx) => {
+                const isThisActing = actingApproval?.id === item.id;
+                return (
+                  <VStack key={item.id} gap={2}>
+                    {idx > 0 && <Divider />}
+                    <HStack align="center" justify="between" wrap="wrap" gap={2}>
+                      <Code>{item.tool_name}</Code>
+                      <HStack gap={1} wrap="wrap">
+                        <Token label={item.status} size="sm" />
+                        {item.conversation_id && <Token label={item.conversation_id} size="sm" color="gray" />}
+                      </HStack>
+                    </HStack>
+                    <CodeBlock
+                      code={item.args_summary || '(no arguments)'}
+                      language="text"
+                      title={item.id}
+                      hasLanguageLabel={false}
+                      isWrapped
+                      maxHeight={140}
+                      width="100%"
+                      size="sm"
+                      container="section"
+                    />
+                    <Text size="sm" color="secondary">
+                      Expires {new Date(item.expires_at * 1000).toLocaleTimeString()}
+                    </Text>
+                    <HStack gap={2} wrap="wrap">
+                      <Button
+                        label="Approve"
+                        size="sm"
+                        variant="primary"
+                        isLoading={isThisActing && actingApproval?.decision === 'approve'}
+                        isDisabled={Boolean(actingApproval)}
+                        onClick={() => void handleApprovalDecision(item, 'approve')}
+                      />
+                      <Button
+                        label="Deny"
+                        size="sm"
+                        variant="destructive"
+                        isLoading={isThisActing && actingApproval?.decision === 'deny'}
+                        isDisabled={Boolean(actingApproval)}
+                        onClick={() => void handleApprovalDecision(item, 'deny')}
+                      />
+                    </HStack>
+                  </VStack>
+                );
+              })}
+            </VStack>
+          )}
         </VStack>
       )}
     </VStack>

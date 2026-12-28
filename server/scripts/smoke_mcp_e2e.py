@@ -39,6 +39,8 @@ TOOL_META = {
     "magnitude_mcp_agent_review": {},
     "magnitude_list_personas": {},
     "magnitude_list_policy_audit": {},
+    "magnitude_list_pending_approvals": {},
+    "magnitude_decide_approval": {},
     "magnitude_stage_change": {},
     "magnitude_apply_staged_change": {},
     "magnitude_discard_staged_change": {},

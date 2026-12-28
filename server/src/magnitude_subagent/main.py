@@ -28,6 +28,7 @@ from magnitude_subagent.agent_runner import (
     build_agent_config,
     run_agent_turn,
 )
+from magnitude_subagent.approval_queue import ApprovalQueueStore
 from magnitude_subagent.ast_preview import AstPreviewError, search_python
 from magnitude_subagent.capability_orchestrator import format_capability_brief, orchestrate_agent_turn
 from magnitude_subagent.codemode_client import CodemodeClient, CodemodeError
@@ -107,6 +108,7 @@ def create_server(
     memory = ProjectMemory(store.save_dir / "project-memory.sqlite3")
     persona_store = PersonaStore(store.save_dir / "personas.sqlite3")
     policy_audit = PolicyAuditStore(store.save_dir / "policy-audit.sqlite3")
+    approval_queue = ApprovalQueueStore(store.save_dir / "approval-queue.sqlite3", policy_audit=policy_audit)
     staged_changes = StagedChangeStore(store.save_dir / "staged-changes.sqlite3")
     workflow_presets = WorkflowPresetStore(store.save_dir / "workflow-presets.sqlite3")
     try:
@@ -685,6 +687,37 @@ def create_server(
             "status": "ok",
             "events": events,
         }
+
+    @server.tool()
+    async def magnitude_list_pending_approvals(
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """List non-expired pending approval requests, optionally filtered by conversation."""
+        try:
+            approvals = approval_queue.list_pending(conversation_id=conversation_id)
+        except sqlite3.Error:
+            return _error_payload("approval_queue_unavailable", "The approval queue database is unavailable.")
+        return {"status": "ok", "approvals": approvals}
+
+    @server.tool()
+    async def magnitude_decide_approval(
+        request_id: str,
+        decision: Literal["approve", "deny"],
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Approve or deny a pending approval request (fail-closed on expired or already-decided)."""
+        try:
+            approval = approval_queue.decide(request_id, decision, reason=reason)
+        except KeyError:
+            return _error_payload("unknown_approval_request", "No approval request with that ID exists.")
+        except ValueError as exc:
+            detail = str(exc)
+            if detail in ("approval_expired", "approval_already_decided"):
+                return _error_payload(detail, f"Approval request '{request_id}' cannot be decided ({detail}).")
+            return _error_payload("invalid_approval_decision", detail)
+        except sqlite3.Error:
+            return _error_payload("approval_queue_unavailable", "The approval queue database is unavailable.")
+        return {"status": "ok", "approval": approval}
 
     @server.tool()
     async def magnitude_stage_change(
