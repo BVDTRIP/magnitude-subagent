@@ -61,6 +61,8 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_load_model",
         "magnitude_list_personas",
         "magnitude_list_policy_audit",
+        "magnitude_list_pending_approvals",
+        "magnitude_decide_approval",
         "magnitude_stage_change",
         "magnitude_apply_staged_change",
         "magnitude_discard_staged_change",
