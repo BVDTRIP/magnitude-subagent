@@ -29,12 +29,19 @@ from magnitude_subagent.agent_runner import (
     run_agent_turn,
 )
 from magnitude_subagent.ast_preview import AstPreviewError, search_python
+from magnitude_subagent.capability_orchestrator import format_capability_brief, orchestrate_agent_turn
+from magnitude_subagent.codemode_client import CodemodeClient, CodemodeError
 from magnitude_subagent.rtk_filter import RtkFilterError, filter_output
 from magnitude_subagent.harness_profiles import get_active_harness_profile
 from magnitude_subagent.integrations import integration_inventory
 from magnitude_subagent.magnitude_client import MagnitudeClient, MagnitudeError
 from magnitude_subagent.personas import PERSONAS, PersonaStore, resolve_persona_instructions
-from magnitude_subagent.policy_audit import PolicyAuditStore, PolicyDecision
+from magnitude_subagent.policy_audit import (
+    PolicyAuditStore,
+    PolicyDecision,
+    evaluate_tool_policy,
+    resolve_permission_level,
+)
 from magnitude_subagent.project_memory import ProjectMemory
 from magnitude_subagent.staged_changes import StagedChangeStore
 from magnitude_subagent.session_export import (
@@ -89,6 +96,7 @@ def create_server(
     task_manager: TaskManager | None = None,
     session_store: SessionStore | None = None,
     runner: Callable[[AgentRunRequest], Awaitable[AgentRunResult]] | None = None,
+    codemode_client: CodemodeClient | None = None,
 ) -> MCPServer:
     """Create and configure the `magnitude-subagent` MCP server."""
     client = magnitude_client or MagnitudeClient()
@@ -99,6 +107,9 @@ def create_server(
     policy_audit = PolicyAuditStore(store.save_dir / "policy-audit.sqlite3")
     staged_changes = StagedChangeStore(store.save_dir / "staged-changes.sqlite3")
     workflow_presets = WorkflowPresetStore(store.save_dir / "workflow-presets.sqlite3")
+
+    def _get_codemode_client() -> CodemodeClient:
+        return codemode_client if codemode_client is not None else CodemodeClient()
 
     async def _default_runner(
         req: AgentRunRequest,
@@ -730,6 +741,108 @@ def create_server(
             return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
         return {"status": "ok", "changes": changes}
 
+    @server.tool()
+    async def magnitude_orchestrate_turn(
+        task: str,
+        mode: Literal["coding", "readonly", "chat"] = "coding",
+        workspace: str | None = None,
+        max_skills: int = 3,
+        max_tools: int = 5,
+    ) -> dict[str, Any]:
+        """Run Codemode capability orchestration and return a compact brief plus raw plan."""
+        payload: dict[str, Any] = {
+            "task": task,
+            "surface": "code" if mode == "coding" else "agent",
+            "workspaceHints": {"hasSourceRepo": True} if workspace else None,
+            "maxSkills": max(1, min(int(max_skills), 10)),
+            "maxTools": max(1, min(int(max_tools), 20)),
+        }
+        try:
+            res = await _get_codemode_client().orchestrate(payload)
+        except CodemodeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        return {"status": "ok", "brief": format_capability_brief(res), "result": res}
+
+    @server.tool()
+    async def magnitude_search_capabilities(
+        query: str,
+        limit: int = 8,
+        include_cold: bool = True,
+    ) -> dict[str, Any]:
+        """Search Codemode MCP capabilities across active and cold catalogs."""
+        try:
+            res = await _get_codemode_client().call_mcp_tool(
+                "search_capabilities",
+                {
+                    "query": query,
+                    "limit": max(1, min(int(limit), 25)),
+                    "include_cold": include_cold,
+                },
+            )
+        except CodemodeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        return {"status": "ok", "result": res}
+
+    @server.tool()
+    async def magnitude_get_capability_details(
+        capability_ids: list[str],
+        include_raw_schema: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect Codemode capability schemas and prerequisites before executing."""
+        try:
+            res = await _get_codemode_client().call_mcp_tool(
+                "get_capability_details",
+                {
+                    "capability_ids": capability_ids[:20],
+                    "include_raw_schema": include_raw_schema,
+                },
+            )
+        except CodemodeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        return {"status": "ok", "result": res}
+
+    @server.tool()
+    async def magnitude_execute_capability(
+        capability_id: str,
+        arguments: dict[str, Any] | None = None,
+        mode: Literal["coding", "readonly", "chat"] = "coding",
+        approval_token: str | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a Codemode MCP capability subject to mode policy and explicit approval."""
+        decision = evaluate_tool_policy(
+            "magnitude_execute_capability",
+            arguments,
+            mode=mode,
+            route="codemode_gateway",
+        )
+        level = resolve_permission_level("magnitude_execute_capability", decision)
+        if level == "deny":
+            policy_audit.record_safe(decision, conversation_id=conversation_id)
+            return _error_payload("capability_denied", decision.reason)
+        token_value = (approval_token or "").strip()
+        if level == "ask" and not token_value:
+            policy_audit.record_safe(decision, conversation_id=conversation_id)
+            return {
+                "status": "pending_approval",
+                "error": "approval_required",
+                "capability_id": capability_id,
+                "detail": "An explicit operator approval_token is required to execute capabilities in coding mode.",
+            }
+        policy_audit.record_safe(decision, conversation_id=conversation_id)
+        exec_args: dict[str, Any] = {
+            "mode": "single",
+            "capability_id": capability_id,
+            "arguments": arguments or {},
+        }
+        if token_value:
+            exec_args["approval_token"] = token_value
+        try:
+            res = await _get_codemode_client().call_mcp_tool("execute", exec_args)
+        except CodemodeError as exc:
+            return _error_payload(exc.code, exc.detail)
+        return {"status": "ok", "result": res}
+
     @server.tool(meta=INLINE_UI_META)
     async def magnitude_invoke_subagent(
         prompt: str,
@@ -755,6 +868,7 @@ def create_server(
         subagent_roles: list[str] | None = None,
         persona_id: str | None = None,
         project_memory_query: str | None = None,
+        smart_routing: bool = False,
     ) -> dict[str, Any]:
         """Invoke a local Magnitude SDK subagent; json_summary is for new tool-free chat only."""
         wait_error = _validate_wait_seconds(wait_seconds)
@@ -784,6 +898,8 @@ def create_server(
             system_instructions = instructions
 
         json_summary = output_mode == "json_summary"
+        if smart_routing and json_summary:
+            return _error_payload("invalid_request", "smart_routing is unavailable in json_summary mode.")
         memory_context = None
         if project_memory_query is not None:
             if json_summary:
@@ -825,9 +941,22 @@ def create_server(
             except MagnitudeError as exc:
                 return _error_payload(exc.code, exc.detail)
 
+            capability_brief: str | None = None
+            if smart_routing and not json_summary:
+                brief, _ = await orchestrate_agent_turn(
+                    prompt,
+                    mode=mode,
+                    workspace=workspace,
+                    client=codemode_client,
+                    enabled=True,
+                )
+                capability_brief = brief or None
+
             req = AgentRunRequest(
                 prompt=prompt,
                 project_memory_context=memory_context,
+                capability_brief=capability_brief,
+                smart_routing=smart_routing,
                 model=resolved_model,
                 base_url=client.base_url,
                 workspace=workspace,
@@ -1027,6 +1156,7 @@ def create_server(
         auto_load: bool = False,
         wait_seconds: int = 30,
         project_memory_query: str | None = None,
+        smart_routing: bool = False,
     ) -> dict[str, Any]:
         """Continue an existing Magnitude subagent conversation by conversation_id."""
         wait_error = _validate_wait_seconds(wait_seconds)
@@ -1124,9 +1254,22 @@ def create_server(
                     else custom_instructions_val
                 )
 
+            capability_brief: str | None = None
+            if smart_routing:
+                brief, _ = await orchestrate_agent_turn(
+                    message,
+                    mode=mode_val,
+                    workspace=meta.get("workspace"),
+                    client=codemode_client,
+                    enabled=True,
+                )
+                capability_brief = brief or None
+
             req = AgentRunRequest(
                 prompt=message,
                 project_memory_context=memory_context,
+                capability_brief=capability_brief,
+                smart_routing=smart_routing,
                 model=expected_model,
                 base_url=endpoint,
                 workspace=meta.get("workspace"),
