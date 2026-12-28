@@ -233,3 +233,44 @@ async def test_remote_catalog_requires_explicit_model_without_using_local_cli(re
     with pytest.raises(MagnitudeError, match="remote_model_load_unsupported"):
         await client.load_model("remote-model")
     client._list_cli_models.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_http_catalog_blocks_redirects(respx_mock):
+    redirect_route = respx_mock.get("http://127.0.0.1:10100/inference/v1/models").respond(
+        302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
+    )
+    target_route = respx_mock.get("http://169.254.169.254/latest/meta-data/").respond(
+        200, json={"data": [{"id": "hijacked"}]}
+    )
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+
+    async with client._make_http_client(1.0) as http_client:
+        assert http_client.follow_redirects is False
+        assert http_client.trust_env is False
+
+    with pytest.raises(MagnitudeError) as exc:
+        await client._get_http_catalog()
+    assert exc.value.code == "magnitude_unreachable"
+    assert redirect_route.call_count == 1
+    assert target_route.call_count == 0
+
+
+def test_validate_text_endpoint_respects_no_proxy(monkeypatch):
+    for var in ("http_proxy", "https_proxy", "all_proxy", "ALL_PROXY", "no_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy:8080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    assert client.validate_text_endpoint() == "http://127.0.0.1:10100/inference/v1"
+
+
+def test_supports_summary_constraint_localhost_alias():
+    from magnitude_subagent.magnitude_client import QWEN35_4B_GGUF
+
+    assert MagnitudeClient(base_url="http://localhost:10100/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is True
+    assert MagnitudeClient(base_url="http://[::1]:10100/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is True
+    assert MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is True
+    assert MagnitudeClient(base_url="http://localhost:10101/inference/v1").supports_summary_constraint(QWEN35_4B_GGUF) is False
+

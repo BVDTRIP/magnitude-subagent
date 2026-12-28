@@ -125,8 +125,8 @@ async def test_run_agent_turn_records_policy_audit_event(tmp_path: Path) -> None
     assert by_tool["run_command"]["rule"] == "deny_shell_disabled"
     assert by_tool["run_command"]["route"] == "sdk_tool"
     assert by_tool["run_command"]["mode"] == "readonly"
-    assert by_tool["unknown"]["decision"] == "allow"
-    assert by_tool["unknown"]["rule"] == "allow_mode_cap"
+    assert by_tool["unknown"]["decision"] == "deny"
+    assert by_tool["unknown"]["rule"] == "deny_unknown_tool"
 
 
 def test_resolve_permission_level_returns_deny_for_policy_denied_tools() -> None:
@@ -152,3 +152,31 @@ def test_resolve_permission_level_returns_ask_for_permitted_mutating_and_shell_t
         level: PermissionLevel = resolve_permission_level(tool, mode="coding")
         assert level == "ask"
     assert resolve_permission_level(" run_command ", {"command": "dir"}, mode="coding", allow_shell=True) == "ask"
+
+
+def test_unknown_sdk_tool_denied_in_chat_and_readonly() -> None:
+    readonly_decision = evaluate_tool_policy(
+        "unknown_exec", {}, mode="readonly", allow_shell=False, allow_web=False
+    )
+    assert readonly_decision.decision == "deny"
+    assert readonly_decision.rule == "deny_unknown_tool"
+
+    chat_decision = evaluate_tool_policy(
+        "unknown_exec", {}, mode="chat", allow_shell=False, allow_web=False
+    )
+    assert chat_decision.decision == "deny"
+    assert chat_decision.rule == "deny_unknown_tool"
+
+
+def test_unknown_sdk_tool_in_coding_requires_ask() -> None:
+    decision = evaluate_tool_policy(
+        "unknown_exec", {}, mode="coding", allow_shell=False, allow_web=False
+    )
+    assert decision.decision == "allow"
+    assert decision.rule == "allow_unknown_coding_tool"
+    assert resolve_permission_level("unknown_exec", decision) == "ask"
+    assert (
+        resolve_permission_level("unknown_exec", {}, mode="coding", allow_shell=False, allow_web=False)
+        == "ask"
+    )
+
