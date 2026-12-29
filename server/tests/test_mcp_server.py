@@ -53,6 +53,7 @@ async def test_create_server_registers_tools_with_zero_stdout(tmp_path, capsys):
         "magnitude_repo_map",
         "magnitude_inspect_project_rules",
         "magnitude_compact_context",
+        "magnitude_search_sessions",
         "magnitude_plan_documentation",
         "magnitude_pal_chat",
         "magnitude_deepagents_plan",
