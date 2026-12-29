@@ -19,6 +19,7 @@ from google.antigravity.hooks import policy, post_tool_call
 from magnitude_subagent.ast_preview import ast_grep_python
 from magnitude_subagent.db import write_text_atomic
 from magnitude_subagent.loop_guard import LoopGuard
+from magnitude_subagent.project_rules import load_workspace_rules
 from magnitude_subagent.rtk_filter import rtk_git_status
 from magnitude_subagent.session_export import transcript_fingerprint
 from magnitude_subagent.tool_error_hints import explain_tool_error
@@ -108,6 +109,7 @@ class AgentRunRequest:
     smart_routing: bool = False
     temperature: float | None = None
     top_p: float | None = None
+    include_project_rules: bool = True
 
 
 _MUTATING_TOOLS = frozenset(
@@ -951,6 +953,18 @@ async def run_agent_turn(
         conversation = getattr(agent, "conversation", None) if req.enable_subagents else None
         history_start = len(conversation.history) if conversation is not None else 0
         prefix_sections: list[str] = []
+        if (
+            req.include_project_rules
+            and req.conversation_id is None
+            and req.mode in {"readonly", "coding"}
+            and req.workspace
+        ):
+            try:
+                rules_rendered = load_workspace_rules(req.workspace)["rendered"]
+            except (ValueError, OSError):
+                rules_rendered = ""
+            if rules_rendered:
+                prefix_sections.append(rules_rendered)
         if req.capability_brief and req.capability_brief.strip():
             prefix_sections.append(
                 "Capability routing brief below is reference guidance for tool and skill selection.\n"

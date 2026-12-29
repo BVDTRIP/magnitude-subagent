@@ -45,6 +45,7 @@ from magnitude_subagent.policy_audit import (
     resolve_permission_level,
 )
 from magnitude_subagent.project_memory import ProjectMemory
+from magnitude_subagent.project_rules import LoadedRuleFile, load_workspace_rules
 from magnitude_subagent.repo_map import build_repo_map, render_repo_map_section
 from magnitude_subagent.search_providers import search_provider_catalog
 from magnitude_subagent.staged_changes import StagedChangeStore
@@ -235,6 +236,30 @@ def create_server(
         except ValueError as exc:
             return _error_payload("invalid_workspace", str(exc))
         return {"status": "ok", **res, "rendered": render_repo_map_section(res)}
+
+    def _serialize_rule_file(rf: LoadedRuleFile | None) -> dict[str, Any] | None:
+        if rf is None:
+            return None
+        return {
+            "name": rf.name,
+            "text": rf.text,
+            "truncated": rf.truncated,
+            "warnings": list(rf.warnings),
+        }
+
+    @server.tool()
+    async def magnitude_inspect_project_rules(workspace: str) -> dict[str, Any]:
+        """Inspect and scan workspace AGENTS.md/CLAUDE.md and .lurules for invisible Unicode and prompt injection."""
+        try:
+            loaded = load_workspace_rules(workspace)
+        except ValueError as exc:
+            return _error_payload("invalid_workspace", str(exc))
+        return {
+            "status": "ok",
+            "project_file": _serialize_rule_file(loaded["project_file"]),
+            "lurules": _serialize_rule_file(loaded["lurules"]),
+            "rendered": loaded["rendered"],
+        }
 
     @server.tool()
     async def magnitude_compact_context(
