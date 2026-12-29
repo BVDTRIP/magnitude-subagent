@@ -28,6 +28,7 @@ TOOL_META = {
     "magnitude_status": {},
     "magnitude_ast_preview": {},
     "magnitude_rtk_filter": {},
+    "magnitude_parse_test_output": {},
     "magnitude_repo_map": {},
     "magnitude_inspect_project_rules": {},
     "magnitude_compact_context": {},

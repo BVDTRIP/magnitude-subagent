@@ -57,6 +57,7 @@ from magnitude_subagent.session_export import (
 )
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
+from magnitude_subagent.test_runner_parser import detect_runner_from_files, parse_test_output, sniff_runner
 from magnitude_subagent.workflow_presets import WorkflowPresetStore
 
 
@@ -212,6 +213,34 @@ def create_server(
             return filter_output(output, filter_name)
         except RtkFilterError as exc:
             return _error_payload(exc.code, str(exc))
+
+    @server.tool()
+    async def magnitude_parse_test_output(
+        output: str,
+        runner: str = "auto",
+        exit_code: int | None = None,
+        workspace: str | None = None,
+    ) -> dict[str, Any]:
+        """Parse raw test runner output (pytest/vitest/jest/cargo/node) into structured counts and failure names."""
+        resolved_ws: Path | None = None
+        if workspace is not None:
+            try:
+                resolved_ws = StagedChangeStore._resolve_workspace(workspace)
+            except ValueError as exc:
+                return _error_payload("invalid_workspace", str(exc))
+
+        effective_runner = runner
+        if (runner or "auto").strip().lower() == "auto" and resolved_ws is not None:
+            if sniff_runner(output) == "unknown":
+                try:
+                    top_names = [entry.name for entry in resolved_ws.iterdir()]
+                except OSError:
+                    top_names = []
+                detected = detect_runner_from_files(top_names)
+                if detected != "unknown":
+                    effective_runner = detected
+
+        return {"status": "ok", **parse_test_output(output, runner=effective_runner, exit_code=exit_code)}
 
     @server.tool(title="Preview inline Python AST edits")
     async def magnitude_ast_preview(
