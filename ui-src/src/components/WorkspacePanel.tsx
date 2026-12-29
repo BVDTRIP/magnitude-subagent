@@ -51,6 +51,67 @@ export interface ApprovalRequestItem {
   decided_at: number | null;
 }
 
+export interface CheckpointItem {
+  id: string;
+  workspace: string;
+  conversation_id: string | null;
+  label: string;
+  created_at: number;
+  entry_count?: number;
+  text_count: number;
+  missing_count: number;
+  unkept_count: number;
+}
+
+export interface CheckpointRewindResult {
+  checkpoint_id: string;
+  workspace: string;
+  conversation_id: string | null;
+  dry_run: boolean;
+  rewound_checkpoints: string[];
+  restored: string[];
+  deleted: string[];
+  skipped: Array<{ rel_path: string; reason?: string | null }>;
+}
+
+export interface WorkflowChainStep {
+  id: string;
+  type: string;
+  [key: string]: unknown;
+}
+
+export interface WorkflowChainItem {
+  id: string;
+  name: string;
+  description: string;
+  mode: WorkflowMode;
+  steps: WorkflowChainStep[];
+  variables: Record<string, string>;
+  updated_at: number;
+}
+
+export interface WorkflowChainStepResult {
+  step_id: string;
+  type: string;
+  status: string;
+  output?: string;
+  tool?: string;
+  memory_id?: string;
+  title?: string;
+  iterations?: number;
+  [key: string]: unknown;
+}
+
+export interface WorkflowChainRunResult {
+  chainId: string;
+  chainName: string;
+  status: string;
+  stepsExecuted: number;
+  results: WorkflowChainStepResult[];
+  lastOutput: string;
+  failedStepId?: string;
+}
+
 export type ApprovalDecision = 'approve' | 'deny';
 
 export function buildDecideApprovalArgs(
@@ -63,6 +124,64 @@ export function buildDecideApprovalArgs(
     request_id: requestId,
     decision,
     ...(trimmed ? { reason: trimmed } : {}),
+  };
+}
+
+export function buildRewindCheckpointArgs(
+  checkpointId: string,
+  dryRun: boolean,
+): { checkpoint_id: string; dry_run: boolean } {
+  return {
+    checkpoint_id: checkpointId,
+    dry_run: dryRun,
+  };
+}
+
+export type RunWorkflowChainArgsValidation =
+  | {
+      ok: true;
+      args: {
+        chain_id: string;
+        variables: Record<string, string>;
+        workspace?: string;
+      };
+    }
+  | { ok: false; error: string };
+
+export function buildRunWorkflowChainArgs(
+  chainId: string,
+  rawVariablesJson: string,
+  workspace?: string,
+): RunWorkflowChainArgsValidation {
+  const trimmedVars = rawVariablesJson.trim();
+  let variables: Record<string, string> = {};
+  if (trimmedVars) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmedVars);
+    } catch {
+      return { ok: false, error: 'Variables must be valid JSON (e.g. {"key": "value"}).' };
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'Variables JSON must be an object mapping keys to string values.' };
+    }
+    const entries: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value !== 'string') {
+        return { ok: false, error: `Variable "${key}" must have a string value.` };
+      }
+      entries[key] = value;
+    }
+    variables = entries;
+  }
+  const trimmedWorkspace = workspace?.trim() ?? '';
+  return {
+    ok: true,
+    args: {
+      chain_id: chainId,
+      variables,
+      ...(trimmedWorkspace ? { workspace: trimmedWorkspace } : {}),
+    },
   };
 }
 
@@ -152,7 +271,7 @@ export function WorkspacePanel({
   onTrackAsyncRun,
   onRefreshSessions,
 }: WorkspacePanelProps) {
-  const [tab, setTab] = useState<'changes' | 'workflows' | 'approvals'>('changes');
+  const [tab, setTab] = useState<'changes' | 'workflows' | 'chains' | 'checkpoints' | 'approvals'>('changes');
 
   // Staged changes state
   const [workspaceFilter, setWorkspaceFilter] = useState(initialWorkspace);
@@ -176,6 +295,29 @@ export function WorkspacePanel({
   const [presetsError, setPresetsError] = useState<string | null>(null);
   const [presetsNotice, setPresetsNotice] = useState<string | null>(null);
   const [runOutput, setRunOutput] = useState<{ presetName: string; text: string } | null>(null);
+
+  // Workflow chains state
+  const [chains, setChains] = useState<WorkflowChainItem[]>([]);
+  const [loadingChains, setLoadingChains] = useState(false);
+  const [chainVariablesJson, setChainVariablesJson] = useState('');
+  const [chainWorkspace, setChainWorkspace] = useState(initialWorkspace);
+  const [runningChainId, setRunningChainId] = useState<string | null>(null);
+  const [chainsError, setChainsError] = useState<string | null>(null);
+  const [chainsNotice, setChainsNotice] = useState<string | null>(null);
+  const [chainRunResult, setChainRunResult] = useState<WorkflowChainRunResult | null>(null);
+
+  // Checkpoints state
+  const [checkpointWorkspace, setCheckpointWorkspace] = useState(initialWorkspace);
+  const [checkpoints, setCheckpoints] = useState<CheckpointItem[]>([]);
+  const [loadingCheckpoints, setLoadingCheckpoints] = useState(false);
+  const [rewindingCheckpoint, setRewindingCheckpoint] = useState<{ id: string; dryRun: boolean } | null>(null);
+  const [confirmRewindCheckpoint, setConfirmRewindCheckpoint] = useState<CheckpointItem | null>(null);
+  const [checkpointsError, setCheckpointsError] = useState<string | null>(null);
+  const [checkpointsNotice, setCheckpointsNotice] = useState<string | null>(null);
+  const [rewindPreview, setRewindPreview] = useState<{
+    checkpointLabel: string;
+    result: CheckpointRewindResult;
+  } | null>(null);
 
   // Pending approvals state
   const [approvals, setApprovals] = useState<ApprovalRequestItem[]>([]);
@@ -218,6 +360,53 @@ export function WorkspacePanel({
     }
   }, [callTool]);
 
+  const loadChains = useCallback(async ({ clearError = true }: { clearError?: boolean } = {}) => {
+    setLoadingChains(true);
+    if (clearError) {
+      setChainsError(null);
+    }
+    try {
+      const res = await callTool('magnitude_list_workflow_chains', {});
+      if (res?.status !== 'ok' || !Array.isArray(res.chains)) {
+        throw new Error(res?.detail || res?.error || 'Failed to load workflow chains.');
+      }
+      setChains(res.chains as WorkflowChainItem[]);
+    } catch (err) {
+      setChainsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingChains(false);
+    }
+  }, [callTool]);
+
+  const loadCheckpoints = useCallback(
+    async (ws = checkpointWorkspace, { clearError = true }: { clearError?: boolean } = {}) => {
+      const trimmed = ws.trim();
+      if (!trimmed) {
+        setCheckpoints([]);
+        if (clearError) {
+          setCheckpointsError(null);
+        }
+        return;
+      }
+      setLoadingCheckpoints(true);
+      if (clearError) {
+        setCheckpointsError(null);
+      }
+      try {
+        const res = await callTool('magnitude_list_checkpoints', { workspace: trimmed });
+        if (res?.status !== 'ok' || !Array.isArray(res.checkpoints)) {
+          throw new Error(res?.detail || res?.error || 'Failed to load checkpoints.');
+        }
+        setCheckpoints(res.checkpoints as CheckpointItem[]);
+      } catch (err) {
+        setCheckpointsError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoadingCheckpoints(false);
+      }
+    },
+    [callTool, checkpointWorkspace],
+  );
+
   const loadApprovals = useCallback(async ({ clearError = true }: { clearError?: boolean } = {}) => {
     setLoadingApprovals(true);
     if (clearError) {
@@ -239,6 +428,8 @@ export function WorkspacePanel({
   useEffect(() => {
     void loadChanges(initialWorkspace);
     void loadPresets();
+    void loadChains();
+    void loadCheckpoints(initialWorkspace);
     void loadApprovals();
     // Load initial workspace lists on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -353,6 +544,87 @@ export function WorkspacePanel({
     }
   }
 
+  async function handleRunChain(chain: WorkflowChainItem) {
+    if (runningChainId) return;
+    const check = buildRunWorkflowChainArgs(chain.id, chainVariablesJson, chainWorkspace);
+    if (!check.ok) {
+      setChainsError(check.error);
+      return;
+    }
+    setRunningChainId(chain.id);
+    setChainsError(null);
+    setChainsNotice(null);
+    setChainRunResult(null);
+    try {
+      const res = await callTool('magnitude_run_workflow_chain', check.args);
+      if (!res) {
+        throw new Error('Unexpected empty response from workflow chain run.');
+      }
+      if (res.status === 'ok' || res.status === 'failed') {
+        const stepResults = Array.isArray(res.results) ? (res.results as WorkflowChainStepResult[]) : [];
+        const stepsExecuted = typeof res.steps_executed === 'number' ? res.steps_executed : stepResults.length;
+        setChainRunResult({
+          chainId: chain.id,
+          chainName: chain.name,
+          status: String(res.status),
+          stepsExecuted,
+          results: stepResults,
+          lastOutput: typeof res.last_output === 'string' ? res.last_output : '',
+          ...(typeof res.failed_step_id === 'string' ? { failedStepId: res.failed_step_id } : {}),
+        });
+        if (res.status === 'ok') {
+          setChainsNotice(`Chain "${chain.name}" completed (${stepsExecuted} steps).`);
+        } else {
+          setChainsError(res.detail || res.error || `Chain "${chain.name}" failed.`);
+        }
+        return;
+      }
+      throw new Error(res.detail || res.error || `Workflow chain returned status: ${String(res.status)}`);
+    } catch (err) {
+      setChainsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunningChainId(null);
+    }
+  }
+
+  async function handleRewindCheckpoint(checkpoint: CheckpointItem, dryRun: boolean) {
+    if (rewindingCheckpoint) return;
+    setRewindingCheckpoint({ id: checkpoint.id, dryRun });
+    setCheckpointsError(null);
+    setCheckpointsNotice(null);
+    try {
+      const res = await callTool(
+        'magnitude_rewind_checkpoint',
+        buildRewindCheckpointArgs(checkpoint.id, dryRun),
+      );
+      if (res?.status !== 'ok' || !res.rewind) {
+        throw new Error(res?.detail || res?.error || `Failed to ${dryRun ? 'preview' : 'execute'} checkpoint rewind.`);
+      }
+      const rewind = res.rewind as CheckpointRewindResult;
+      setRewindPreview({
+        checkpointLabel: checkpoint.label || checkpoint.id,
+        result: rewind,
+      });
+      if (dryRun) {
+        setCheckpointsNotice(
+          `Dry-run for "${checkpoint.label || checkpoint.id}": ${rewind.restored.length} restored, ${rewind.deleted.length} deleted, ${rewind.skipped.length} skipped.`,
+        );
+      } else {
+        setConfirmRewindCheckpoint(null);
+        setCheckpointsNotice(
+          `Rewound "${checkpoint.label || checkpoint.id}": ${rewind.restored.length} restored, ${rewind.deleted.length} deleted, ${rewind.skipped.length} skipped.`,
+        );
+        await loadCheckpoints(checkpointWorkspace);
+      }
+    } catch (err) {
+      setConfirmRewindCheckpoint(null);
+      setCheckpointsError(err instanceof Error ? err.message : String(err));
+      await loadCheckpoints(checkpointWorkspace, { clearError: false });
+    } finally {
+      setRewindingCheckpoint(null);
+    }
+  }
+
   async function handleApprovalDecision(item: ApprovalRequestItem, decision: ApprovalDecision) {
     if (actingApproval) return;
     setActingApproval({ id: item.id, decision });
@@ -381,7 +653,12 @@ export function WorkspacePanel({
 
   return (
     <VStack padding={3} gap={3}>
-      <TabList value={tab} onChange={v => setTab(v as 'changes' | 'workflows' | 'approvals')} size="sm" hasDivider>
+      <TabList
+        value={tab}
+        onChange={v => setTab(v as 'changes' | 'workflows' | 'chains' | 'checkpoints' | 'approvals')}
+        size="sm"
+        hasDivider
+      >
         <Tab
           value="changes"
           label="Staged changes"
@@ -391,6 +668,16 @@ export function WorkspacePanel({
           value="workflows"
           label="Workflow presets"
           endContent={presets.length > 0 ? <Badge variant="neutral" label={String(presets.length)} /> : undefined}
+        />
+        <Tab
+          value="chains"
+          label="Chains"
+          endContent={chains.length > 0 ? <Badge variant="neutral" label={String(chains.length)} /> : undefined}
+        />
+        <Tab
+          value="checkpoints"
+          label="Checkpoints"
+          endContent={checkpoints.length > 0 ? <Badge variant="neutral" label={String(checkpoints.length)} /> : undefined}
         />
         <Tab
           value="approvals"
@@ -717,6 +1004,331 @@ export function WorkspacePanel({
             actionVariant="destructive"
             isActionLoading={isDeletingPreset}
             onAction={() => void handleDeletePreset()}
+          />
+        </VStack>
+      ) : tab === 'chains' ? (
+        <VStack gap={3}>
+          <HStack align="center" justify="between" wrap="wrap" gap={2}>
+            <Heading level={4}>Workflow chains</Heading>
+            <Button
+              label="Refresh"
+              size="sm"
+              variant="secondary"
+              isLoading={loadingChains}
+              isDisabled={Boolean(runningChainId)}
+              onClick={() => void loadChains()}
+            />
+          </HStack>
+
+          <TextArea
+            label="Variables JSON"
+            size="sm"
+            rows={2}
+            isOptional
+            placeholder='{"key": "value"}'
+            description="Optional JSON object with string values passed into chain templates."
+            value={chainVariablesJson}
+            isDisabled={Boolean(runningChainId)}
+            onChange={setChainVariablesJson}
+          />
+          <TextInput
+            label="Workspace path"
+            size="sm"
+            isOptional
+            placeholder="Optional absolute path for workspace-scoped steps"
+            value={chainWorkspace}
+            isDisabled={Boolean(runningChainId)}
+            onChange={setChainWorkspace}
+          />
+
+          {chainsError && (
+            <Banner
+              status="error"
+              title="Workflow chains"
+              description={chainsError}
+              isDismissable
+              dismissLabel="Dismiss"
+              onDismiss={() => setChainsError(null)}
+            />
+          )}
+
+          {chainsNotice && (
+            <Banner
+              status="success"
+              title="Workflow chains"
+              description={chainsNotice}
+              isDismissable
+              dismissLabel="Dismiss"
+              onDismiss={() => setChainsNotice(null)}
+            />
+          )}
+
+          {chainRunResult && (
+            <VStack gap={2}>
+              <HStack align="center" justify="between" wrap="wrap" gap={2}>
+                <HStack align="center" gap={2} wrap="wrap">
+                  <Heading level={5}>Run · {chainRunResult.chainName}</Heading>
+                  <Badge
+                    variant={chainRunResult.status === 'ok' ? 'success' : 'error'}
+                    label={chainRunResult.status}
+                  />
+                  <Token label={`${chainRunResult.stepsExecuted} steps`} size="sm" />
+                </HStack>
+                <Button label="Clear" size="sm" variant="ghost" onClick={() => setChainRunResult(null)} />
+              </HStack>
+
+              {chainRunResult.results.length > 0 && (
+                <VStack gap={2}>
+                  {chainRunResult.results.map((step, idx) => {
+                    const stepOutput =
+                      typeof step.output === 'string' && step.output.trim()
+                        ? step.output
+                        : JSON.stringify(step, null, 2);
+                    return (
+                      <VStack key={`${step.step_id}-${idx}`} gap={1}>
+                        <HStack align="center" justify="between" wrap="wrap" gap={2}>
+                          <Code>{step.step_id}</Code>
+                          <HStack gap={1} wrap="wrap">
+                            <Token label={step.type} size="sm" color="blue" />
+                            <Token label={step.status} size="sm" />
+                            {step.tool && <Token label={step.tool} size="sm" color="gray" />}
+                          </HStack>
+                        </HStack>
+                        <CodeBlock
+                          code={stepOutput}
+                          language="text"
+                          title={step.step_id}
+                          hasLanguageLabel={false}
+                          isWrapped
+                          maxHeight={160}
+                          width="100%"
+                          size="sm"
+                          container="section"
+                        />
+                      </VStack>
+                    );
+                  })}
+                </VStack>
+              )}
+
+              {chainRunResult.lastOutput.trim() && (
+                <VStack gap={1}>
+                  <Text size="sm" color="secondary">Final output</Text>
+                  <CodeBlock
+                    code={chainRunResult.lastOutput}
+                    language="text"
+                    title="last_output"
+                    hasLanguageLabel={false}
+                    isWrapped
+                    maxHeight={200}
+                    width="100%"
+                    size="sm"
+                    container="section"
+                  />
+                </VStack>
+              )}
+              <Divider />
+            </VStack>
+          )}
+
+          {loadingChains && chains.length === 0 ? (
+            <Text size="sm" color="secondary">Loading workflow chains…</Text>
+          ) : chains.length === 0 ? (
+            <Text size="sm" color="secondary">No workflow chains saved yet.</Text>
+          ) : (
+            <VStack gap={3}>
+              {chains.map((chain, idx) => {
+                const defaultVarKeys = Object.keys(chain.variables || {});
+                return (
+                  <VStack key={chain.id} gap={1}>
+                    {idx > 0 && <Divider />}
+                    <HStack align="center" justify="between" wrap="wrap" gap={2}>
+                      <Heading level={5}>{chain.name}</Heading>
+                      <HStack gap={1} wrap="wrap">
+                        <Token label={chain.mode} size="sm" color="blue" />
+                        <Token label={`${chain.steps.length} steps`} size="sm" />
+                        {defaultVarKeys.length > 0 && (
+                          <Token label={`vars: ${defaultVarKeys.join(', ')}`} size="sm" color="gray" />
+                        )}
+                      </HStack>
+                    </HStack>
+                    {chain.description && (
+                      <Text size="sm" color="secondary">{chain.description}</Text>
+                    )}
+                    <HStack gap={2} wrap="wrap">
+                      <Button
+                        label="Run chain"
+                        size="sm"
+                        variant="primary"
+                        isLoading={runningChainId === chain.id}
+                        isDisabled={isBusy || Boolean(runningChainId)}
+                        onClick={() => void handleRunChain(chain)}
+                      />
+                    </HStack>
+                  </VStack>
+                );
+              })}
+            </VStack>
+          )}
+        </VStack>
+      ) : tab === 'checkpoints' ? (
+        <VStack gap={3}>
+          <HStack align="center" justify="between" wrap="wrap" gap={2}>
+            <Heading level={4}>Checkpoints</Heading>
+            <Button
+              label="Refresh"
+              size="sm"
+              variant="secondary"
+              isLoading={loadingCheckpoints}
+              isDisabled={Boolean(rewindingCheckpoint) || !checkpointWorkspace.trim()}
+              onClick={() => void loadCheckpoints()}
+            />
+          </HStack>
+
+          <TextInput
+            label="Workspace path"
+            size="sm"
+            placeholder="Absolute workspace path"
+            value={checkpointWorkspace}
+            isDisabled={loadingCheckpoints || Boolean(rewindingCheckpoint)}
+            onChange={setCheckpointWorkspace}
+            onEnter={() => void loadCheckpoints()}
+          />
+
+          {checkpointsError && (
+            <Banner
+              status="error"
+              title="Checkpoints"
+              description={checkpointsError}
+              isDismissable
+              dismissLabel="Dismiss"
+              onDismiss={() => setCheckpointsError(null)}
+            />
+          )}
+
+          {checkpointsNotice && (
+            <Banner
+              status="success"
+              title="Checkpoints"
+              description={checkpointsNotice}
+              isDismissable
+              dismissLabel="Dismiss"
+              onDismiss={() => setCheckpointsNotice(null)}
+            />
+          )}
+
+          {rewindPreview && (
+            <VStack gap={2}>
+              <HStack align="center" justify="between" wrap="wrap" gap={2}>
+                <HStack align="center" gap={2} wrap="wrap">
+                  <Heading level={5}>
+                    {rewindPreview.result.dry_run ? 'Rewind preview' : 'Rewind applied'} · {rewindPreview.checkpointLabel}
+                  </Heading>
+                  <Badge
+                    variant={rewindPreview.result.dry_run ? 'neutral' : 'success'}
+                    label={rewindPreview.result.dry_run ? 'dry run' : 'applied'}
+                  />
+                </HStack>
+                <Button label="Clear" size="sm" variant="ghost" onClick={() => setRewindPreview(null)} />
+              </HStack>
+              <CodeBlock
+                code={JSON.stringify(
+                  {
+                    rewound_checkpoints: rewindPreview.result.rewound_checkpoints,
+                    restored: rewindPreview.result.restored,
+                    deleted: rewindPreview.result.deleted,
+                    skipped: rewindPreview.result.skipped,
+                  },
+                  null,
+                  2,
+                )}
+                language="json"
+                title={rewindPreview.result.checkpoint_id}
+                hasLanguageLabel={false}
+                isWrapped
+                maxHeight={200}
+                width="100%"
+                size="sm"
+                container="section"
+              />
+              <Divider />
+            </VStack>
+          )}
+
+          {!checkpointWorkspace.trim() ? (
+            <Text size="sm" color="secondary">Enter a workspace path to list checkpoints.</Text>
+          ) : loadingCheckpoints && checkpoints.length === 0 ? (
+            <Text size="sm" color="secondary">Loading checkpoints…</Text>
+          ) : checkpoints.length === 0 ? (
+            <Text size="sm" color="secondary">No checkpoints recorded for this workspace.</Text>
+          ) : (
+            <VStack gap={3}>
+              {checkpoints.map((cp, idx) => {
+                const isThisRewinding = rewindingCheckpoint?.id === cp.id;
+                return (
+                  <VStack key={cp.id} gap={1}>
+                    {idx > 0 && <Divider />}
+                    <HStack align="center" justify="between" wrap="wrap" gap={2}>
+                      <Heading level={5}>{cp.label || cp.id}</Heading>
+                      <HStack gap={1} wrap="wrap">
+                        <Token label={`${cp.text_count} text`} size="sm" color="blue" />
+                        <Token label={`${cp.missing_count} missing`} size="sm" />
+                        <Token label={`${cp.unkept_count} unkept`} size="sm" color="gray" />
+                        {cp.conversation_id && <Token label={cp.conversation_id} size="sm" color="gray" />}
+                      </HStack>
+                    </HStack>
+                    <HStack align="center" gap={2} wrap="wrap">
+                      <Code>{cp.id}</Code>
+                      <Text size="sm" color="secondary">
+                        {new Date(cp.created_at * 1000).toLocaleString()}
+                      </Text>
+                    </HStack>
+                    <HStack gap={2} wrap="wrap">
+                      <Button
+                        label="Preview rewind"
+                        size="sm"
+                        variant="secondary"
+                        isLoading={isThisRewinding && rewindingCheckpoint?.dryRun === true}
+                        isDisabled={isBusy || Boolean(rewindingCheckpoint)}
+                        onClick={() => void handleRewindCheckpoint(cp, true)}
+                      />
+                      <Button
+                        label="Rewind"
+                        size="sm"
+                        variant="destructive"
+                        isLoading={isThisRewinding && rewindingCheckpoint?.dryRun === false}
+                        isDisabled={isBusy || Boolean(rewindingCheckpoint)}
+                        onClick={() => setConfirmRewindCheckpoint(cp)}
+                      />
+                    </HStack>
+                  </VStack>
+                );
+              })}
+            </VStack>
+          )}
+
+          <AlertDialog
+            isOpen={confirmRewindCheckpoint !== null}
+            onOpenChange={open => {
+              if (!open && !(rewindingCheckpoint && !rewindingCheckpoint.dryRun)) {
+                setConfirmRewindCheckpoint(null);
+              }
+            }}
+            title="Rewind workspace to checkpoint?"
+            description={
+              confirmRewindCheckpoint
+                ? `Restore files to pre-turn state at "${confirmRewindCheckpoint.label || confirmRewindCheckpoint.id}" (${confirmRewindCheckpoint.text_count} text, ${confirmRewindCheckpoint.missing_count} missing, ${confirmRewindCheckpoint.unkept_count} unkept).`
+                : ''
+            }
+            actionLabel="Rewind workspace"
+            cancelLabel="Cancel"
+            actionVariant="destructive"
+            isActionLoading={Boolean(rewindingCheckpoint && !rewindingCheckpoint.dryRun)}
+            onAction={() => {
+              if (confirmRewindCheckpoint) {
+                void handleRewindCheckpoint(confirmRewindCheckpoint, false);
+              }
+            }}
           />
         </VStack>
       ) : (

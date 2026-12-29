@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { parseSamplingHint } from './PersonaEditor';
 import { buildSaveMemoryArgs } from './ProjectMemoryPanel';
-import { buildDecideApprovalArgs, validateWorkflowPresetDraft } from './WorkspacePanel';
+import {
+  buildDecideApprovalArgs,
+  buildRewindCheckpointArgs,
+  buildRunWorkflowChainArgs,
+  validateWorkflowPresetDraft,
+} from './WorkspacePanel';
 
 describe('parseSamplingHint', () => {
   it('accepts empty strings as null', () => {
@@ -141,5 +146,72 @@ describe('buildDecideApprovalArgs', () => {
       request_id: 'appr-2',
       decision: 'deny',
     });
+  });
+});
+
+describe('buildRewindCheckpointArgs', () => {
+  it('builds dry-run and destructive rewind arguments', () => {
+    expect(buildRewindCheckpointArgs('cp-123', true)).toEqual({
+      checkpoint_id: 'cp-123',
+      dry_run: true,
+    });
+    expect(buildRewindCheckpointArgs('cp-123', false)).toEqual({
+      checkpoint_id: 'cp-123',
+      dry_run: false,
+    });
+  });
+});
+
+describe('buildRunWorkflowChainArgs', () => {
+  it('parses valid JSON object with string values and trims workspace', () => {
+    expect(
+      buildRunWorkflowChainArgs('chain-1', ' { "topic": "auth", "branch": "main" } ', '  C:\\repo  '),
+    ).toEqual({
+      ok: true,
+      args: {
+        chain_id: 'chain-1',
+        variables: { topic: 'auth', branch: 'main' },
+        workspace: 'C:\\repo',
+      },
+    });
+  });
+
+  it('defaults empty or whitespace variables JSON to {} and omits blank workspace', () => {
+    expect(buildRunWorkflowChainArgs('chain-2', '   ', '   ')).toEqual({
+      ok: true,
+      args: {
+        chain_id: 'chain-2',
+        variables: {},
+      },
+    });
+    expect(buildRunWorkflowChainArgs('chain-3', '')).toEqual({
+      ok: true,
+      args: {
+        chain_id: 'chain-3',
+        variables: {},
+      },
+    });
+  });
+
+  it('rejects non-object JSON payloads such as arrays, primitives, or null', () => {
+    expect(buildRunWorkflowChainArgs('chain-1', '[1, 2]').ok).toBe(false);
+    expect(buildRunWorkflowChainArgs('chain-1', 'null').ok).toBe(false);
+    expect(buildRunWorkflowChainArgs('chain-1', '"hello"').ok).toBe(false);
+    expect(buildRunWorkflowChainArgs('chain-1', '42').ok).toBe(false);
+  });
+
+  it('rejects objects with non-string values', () => {
+    expect(buildRunWorkflowChainArgs('chain-1', '{"count": 2}').ok).toBe(false);
+    expect(buildRunWorkflowChainArgs('chain-1', '{"ok": true}').ok).toBe(false);
+    expect(buildRunWorkflowChainArgs('chain-1', '{"nested": {}}').ok).toBe(false);
+    expect(buildRunWorkflowChainArgs('chain-1', '{"empty": null}').ok).toBe(false);
+  });
+
+  it('rejects invalid JSON syntax', () => {
+    const res = buildRunWorkflowChainArgs('chain-1', '{not valid json');
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.length).toBeGreaterThan(0);
+    }
   });
 });
