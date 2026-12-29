@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import stat
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -93,6 +94,15 @@ class CheckpointStore:
         if hit is not None:
             raise ValueError(f"secret_path: Access to {hit.path!r} is blocked ({hit.reason}).")
 
+    @staticmethod
+    def _reject_directory(target: Path) -> None:
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            raise ValueError("Target path must be a file, not a directory.")
+
     def _snapshot_file(self, target: Path) -> tuple[str, str | None, str | None, str | None]:
         """Snapshot a validated workspace file as (state_kind, content, unkept_reason, sha256_before)."""
         StagedChangeStore._reject_reparse_or_symlink(target, "Target path")
@@ -100,6 +110,8 @@ class CheckpointStore:
             return "missing", None, None, None
         st = os.lstat(target)
         StagedChangeStore._reject_reparse_or_symlink(target, "Target path")
+        if stat.S_ISDIR(st.st_mode):
+            raise ValueError("Target path must be a file, not a directory.")
         if st.st_size > self._max_file_bytes:
             return "unkept", None, "too_big", None
         raw = target.read_bytes()
@@ -393,6 +405,7 @@ class CheckpointStore:
                     if entry["state_kind"] == "unkept":
                         continue
                     target_path, canonical_rel = StagedChangeStore._resolve_target(resolved_ws, rel_path)
+                    self._reject_directory(target_path)
                     self._check_secret_path(rel_path, canonical_rel, target_path)
 
                 restored: list[str] = []
@@ -405,6 +418,7 @@ class CheckpointStore:
                         skipped.append({"rel_path": rel_path, "reason": entry["unkept_reason"]})
                         continue
                     target_path, canonical_rel = StagedChangeStore._resolve_target(resolved_ws, rel_path)
+                    self._reject_directory(target_path)
                     self._check_secret_path(rel_path, canonical_rel, target_path)
                     if state_kind == "text":
                         write_text_atomic(target_path, str(entry["content"]))
