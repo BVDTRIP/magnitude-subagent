@@ -29,6 +29,7 @@ TOOL_META = {
     "magnitude_ast_preview": {},
     "magnitude_rtk_filter": {},
     "magnitude_repo_map": {},
+    "magnitude_inspect_project_rules": {},
     "magnitude_compact_context": {},
     "magnitude_get_child_result": {},
     "magnitude_validate_json_summary": {},
