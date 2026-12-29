@@ -59,6 +59,7 @@ from magnitude_subagent.session_export import (
 from magnitude_subagent.structured_output import MAX_SUMMARY_CHARS, InvalidStructuredOutput, parse_json_summary
 from magnitude_subagent.task_manager import TaskManager
 from magnitude_subagent.test_runner_parser import detect_runner_from_files, parse_test_output, sniff_runner
+from magnitude_subagent.workflow_chains import WorkflowChainStore, execute_workflow_chain
 from magnitude_subagent.workflow_presets import WorkflowPresetStore
 
 
@@ -115,6 +116,7 @@ def create_server(
     approval_queue = ApprovalQueueStore(store.save_dir / "approval-queue.sqlite3", policy_audit=policy_audit)
     staged_changes = StagedChangeStore(store.save_dir / "staged-changes.sqlite3")
     checkpoints = CheckpointStore(store.save_dir / "checkpoints.sqlite3", policy_audit=policy_audit)
+    workflow_chains = WorkflowChainStore(store.save_dir / "workflow-chains.sqlite3")
     workflow_presets = WorkflowPresetStore(store.save_dir / "workflow-presets.sqlite3")
     try:
         workflow_presets.seed_builtin_presets()
@@ -781,6 +783,163 @@ def create_server(
                 auto_load=auto_load,
             )
         return _error_payload("invalid_workflow_preset", f"Unsupported workflow preset engine '{engine}'.")
+
+    @server.tool()
+    async def magnitude_save_workflow_chain(
+        name: str,
+        steps: list[dict[str, Any]],
+        description: str = "",
+        mode: str = "readonly",
+        variables: dict[str, str] | None = None,
+        chain_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a bounded multi-step workflow chain."""
+        try:
+            chain = workflow_chains.save(
+                name=name,
+                steps=steps,
+                description=description,
+                mode=mode,
+                variables=variables,
+                chain_id=chain_id,
+            )
+        except ValueError as exc:
+            return _error_payload("invalid_workflow_chain", str(exc))
+        except KeyError:
+            return _error_payload("unknown_workflow_chain", "Select an existing workflow chain.")
+        except sqlite3.Error:
+            return _error_payload("workflow_chain_store_unavailable", "The workflow chain database is unavailable.")
+        return {"status": "ok", "chain": chain}
+
+    @server.tool()
+    async def magnitude_list_workflow_chains() -> dict[str, Any]:
+        """List saved multi-step workflow chains."""
+        try:
+            chains = workflow_chains.list()
+        except sqlite3.Error:
+            return _error_payload("workflow_chain_store_unavailable", "The workflow chain database is unavailable.")
+        return {"status": "ok", "chains": chains}
+
+    @server.tool()
+    async def magnitude_delete_workflow_chain(chain_id: str) -> dict[str, Any]:
+        """Delete a saved multi-step workflow chain by ID."""
+        try:
+            deleted = workflow_chains.delete(chain_id)
+        except sqlite3.Error:
+            return _error_payload("workflow_chain_store_unavailable", "The workflow chain database is unavailable.")
+        if not deleted:
+            return _error_payload("unknown_workflow_chain", "Select an existing workflow chain.")
+        return {"status": "ok", "chain_id": chain_id}
+
+    @server.tool()
+    async def magnitude_run_workflow_chain(
+        chain_id: str,
+        variables: dict[str, str] | None = None,
+        workspace: str | None = None,
+        approved_tools: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a saved bounded multi-step workflow chain with policy-gated tools and safe variable interpolation."""
+        try:
+            chain = workflow_chains.get(chain_id)
+        except sqlite3.Error:
+            return _error_payload("workflow_chain_store_unavailable", "The workflow chain database is unavailable.")
+        if chain is None:
+            return _error_payload("unknown_workflow_chain", "Select an existing workflow chain.")
+
+        resolved_model: str | None = None
+
+        async def _prompt_runner(prompt: str, instruction: str) -> str:
+            nonlocal resolved_model
+            if resolved_model is None:
+                resolved_model = await client.resolve_model(None, auto_load=False)
+            return await client.complete_text(
+                resolved_model,
+                prompt,
+                instruction or "You are a concise, accurate local assistant.",
+            )
+
+        async def _tool_runner(tool_name: str, args: dict[str, Any]) -> str:
+            if tool_name == "repo_map":
+                target_ws = args.get("workspace") or workspace
+                if not isinstance(target_ws, str) or not target_ws.strip():
+                    raise ValueError("repo_map requires a workspace path.")
+                res = build_repo_map(
+                    target_ws,
+                    query=args.get("query"),
+                    limit=max(1, min(int(args.get("limit", 20)), 100)),
+                )
+                return json.dumps({**res, "rendered": render_repo_map_section(res)})
+            if tool_name == "parse_test_output":
+                res = parse_test_output(
+                    str(args.get("output", "")),
+                    runner=str(args.get("runner", "auto")),
+                    exit_code=args.get("exit_code"),
+                )
+                return json.dumps(res)
+            if tool_name == "search_sessions":
+                res = store.search_sessions(
+                    str(args.get("query", "")),
+                    exclude_conversation_id=args.get("exclude_conversation_id"),
+                    limit=int(args.get("limit", 5)),
+                )
+                return json.dumps(res)
+            if tool_name == "search_project_memory":
+                target_ws = args.get("workspace") or workspace
+                if not isinstance(target_ws, str) or not target_ws.strip():
+                    raise ValueError("search_project_memory requires a workspace path.")
+                res = memory.search(
+                    target_ws,
+                    str(args.get("query", "")),
+                    int(args.get("limit", 10)),
+                    ranked=bool(args.get("ranked", False)),
+                )
+                return json.dumps(res)
+            if tool_name == "ast_preview":
+                res = search_python(
+                    str(args.get("source", "")),
+                    str(args.get("pattern", "")),
+                    args.get("replacement"),
+                )
+                return json.dumps(res)
+            if tool_name == "rtk_filter":
+                res = filter_output(
+                    str(args.get("output", "")),
+                    str(args.get("filter_name", "")),
+                )
+                return json.dumps(res)
+            if tool_name == "codemode_search":
+                res = await _get_codemode_client().call_mcp_tool(
+                    "search_capabilities",
+                    {
+                        "query": str(args.get("query", "")),
+                        "limit": max(1, min(int(args.get("limit", 8)), 25)),
+                        "include_cold": bool(args.get("include_cold", True)),
+                    },
+                )
+                return json.dumps(res)
+            raise ValueError(f"Unsupported workflow chain tool '{tool_name}'.")
+
+        approved_set = frozenset(
+            t.strip() for t in (approved_tools or []) if isinstance(t, str) and t.strip()
+        )
+        try:
+            result = await execute_workflow_chain(
+                chain,
+                runtime_variables=variables,
+                workspace=workspace,
+                prompt_runner=_prompt_runner,
+                tool_runner=_tool_runner,
+                project_memory=memory,
+                policy_audit=policy_audit,
+                approved_tools=approved_set,
+            )
+        except (MagnitudeError, CodemodeError) as exc:
+            return _error_payload(exc.code, exc.detail)
+        except (AstPreviewError, RtkFilterError) as exc:
+            return _error_payload(exc.code, str(exc))
+        except ValueError as exc:
+            return _error_payload("invalid_workflow_chain", str(exc))
+        return {"chain_id": chain_id, **result}
 
     @server.tool()
     async def magnitude_list_policy_audit(
