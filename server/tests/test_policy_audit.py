@@ -280,4 +280,35 @@ def test_policy_codemode_readonly_vs_execute() -> None:
         assert resolve_permission_level(mutating_tool, coding_decision) == "ask"
 
 
+def test_evaluate_tool_policy_denies_secret_paths_in_all_modes() -> None:
+    secret_cases = [
+        ("read_file", {"path": "%USERPROFILE%\\.ssh\\id_ed25519"}),
+        ("read_file", {"path": "$HOME/.aws/credentials"}),
+        ("read_file", {"path": "file:///C:/Users/alice/.env.local"}),
+        ("run_command", {"command": "type ..\\.env.production"}),
+        ("execute", {"mode": "single", "arguments": {"file_path": "~/.kube/config"}}),
+    ]
+    for mode in ("chat", "readonly", "coding"):
+        for tool, args in secret_cases:
+            decision = evaluate_tool_policy(
+                tool,
+                args,
+                mode=mode,
+                allow_shell=True,
+                allow_web=True,
+                route="sdk_tool",
+            )
+            assert decision.decision == "deny", f"{tool} {args} in {mode}"
+            assert decision.rule == "deny_secret_path", f"{tool} {args} in {mode} got {decision.rule}"
+            assert resolve_permission_level(tool, decision) == "deny"
+
+    # Safe example/template env files remain allowed in readonly and coding modes
+    for safe_path in (".env.example", ".env.template", ".env.sample", ".env.dist", ".env.defaults"):
+        for mode in ("readonly", "coding"):
+            decision = evaluate_tool_policy("read_file", {"path": safe_path}, mode=mode)
+            assert decision.decision == "allow", f"{safe_path} should be allowed in {mode}"
+            assert decision.rule != "deny_secret_path"
+
+
+
 

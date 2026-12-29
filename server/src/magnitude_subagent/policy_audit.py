@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from .agent_runner import AgentMode, is_destructive_command
 from .db import connect_db
+from .secret_paths import detect_secret_access
 
 PolicyOutcome = Literal["allow", "deny"]
 PermissionLevel = Literal["allow", "ask", "deny"]
@@ -69,6 +70,18 @@ def evaluate_tool_policy(
     ts = datetime.now(timezone.utc).isoformat()
     tool = (tool_name or "").strip()
     tool_args = args if isinstance(args, dict) else {}
+
+    hit = detect_secret_access(tool, tool_args)
+    if hit is not None:
+        return PolicyDecision(
+            "deny",
+            "deny_secret_path",
+            f"Access to {hit.path!r} is blocked ({hit.reason}).",
+            route,
+            tool,
+            mode,
+            ts,
+        )
 
     if tool in _SHELL_TOOLS:
         if not (mode == "coding" and allow_shell):
