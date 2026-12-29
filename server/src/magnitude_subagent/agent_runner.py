@@ -21,6 +21,7 @@ from magnitude_subagent.db import write_text_atomic
 from magnitude_subagent.loop_guard import LoopGuard
 from magnitude_subagent.project_rules import load_workspace_rules
 from magnitude_subagent.rtk_filter import rtk_git_status
+from magnitude_subagent.secret_paths import detect_secret_access
 from magnitude_subagent.session_export import transcript_fingerprint
 from magnitude_subagent.session_search import extract_query_terms, rank_session_hits
 from magnitude_subagent.tool_error_hints import explain_tool_error
@@ -78,6 +79,16 @@ def is_destructive_command(args: dict[str, Any]) -> bool:
 
     normalized = re.sub(r"\s+", " ", raw_cmd.strip().lower())
     return any(pat.search(normalized) for pat in _DESTRUCTIVE_PATTERNS)
+
+
+def is_secret_tool_call(tool_call: types.ToolCall) -> bool:
+    """Return True if an SDK tool call targets a protected secret path."""
+    raw_name = getattr(tool_call, "name", "")
+    if hasattr(raw_name, "value"):
+        raw_name = raw_name.value
+    tool_name = raw_name if isinstance(raw_name, str) else str(raw_name or "")
+    raw_args = getattr(tool_call, "args", None)
+    return detect_secret_access(tool_name, raw_args if isinstance(raw_args, dict) else None) is not None
 
 
 @dataclass
@@ -856,7 +867,14 @@ def build_agent_config(
             run_command_config=run_cmd_cfg,
         )
 
-    policies: list[Any] = []
+    policies: list[Any] = [
+        policy.deny(
+            "*",
+            when=is_secret_tool_call,
+            name="deny_secret_path",
+            reason="Access to protected secret paths is denied.",
+        )
+    ]
     if sandbox_requested:
         policies.append(
             policy.deny(

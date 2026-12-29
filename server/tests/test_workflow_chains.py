@@ -407,3 +407,180 @@ async def test_mcp_workflow_chain_crud_and_run_tools_registered(tmp_path):
     )
     assert deleted["status"] == "ok"
     assert deleted["chain_id"] == chain_id
+
+
+def test_validate_rejects_cross_boundary_condition_jump_inside_loop_body(tmp_path):
+    store = WorkflowChainStore(tmp_path / "chains.sqlite3")
+    with pytest.raises(ValueError, match="outside the loop"):
+        store.save(
+            "Cross-boundary loop jump",
+            [
+                {"id": "outside", "type": "prompt", "prompt": "outside"},
+                {
+                    "id": "loop1",
+                    "type": "loop",
+                    "max_iterations": 2,
+                    "body_step_ids": ["cond_in_loop", "body_work"],
+                },
+                {
+                    "id": "cond_in_loop",
+                    "type": "condition",
+                    "source": "last_output",
+                    "operator": "truthy",
+                    "then_step_id": "outside",
+                    "else_step_id": "body_work",
+                },
+                {"id": "body_work", "type": "prompt", "prompt": "work"},
+            ],
+        )
+
+    # Jumps staying inside the loop body remain valid.
+    saved = store.save(
+        "In-body loop jump",
+        [
+            {
+                "id": "loop1",
+                "type": "loop",
+                "max_iterations": 2,
+                "body_step_ids": ["cond_in_loop", "body_work"],
+            },
+            {
+                "id": "cond_in_loop",
+                "type": "condition",
+                "source": "last_output",
+                "operator": "truthy",
+                "then_step_id": "body_work",
+            },
+            {"id": "body_work", "type": "prompt", "prompt": "work"},
+        ],
+    )
+    assert saved["id"].startswith("chain-")
+
+
+@pytest.mark.asyncio
+async def test_execute_chain_blocks_secret_top_level_workspace_and_chat_mode_tools(tmp_path):
+    audit = PolicyAuditStore(tmp_path / "audit.sqlite3")
+    tool_runner = AsyncMock(return_value="should not run")
+    prompt_runner = AsyncMock(return_value="ok")
+
+    # 1. Secret top-level workspace when step omits workspace arg -> deny_secret_path
+    secret_ws_chain = {
+        "id": "c-secret-ws",
+        "name": "Secret WS",
+        "mode": "readonly",
+        "variables": {},
+        "steps": [
+            {"id": "m1", "type": "tool", "tool_name": "repo_map", "arguments": {"query": "id"}},
+        ],
+    }
+    res_secret = await execute_workflow_chain(
+        secret_ws_chain,
+        workspace="C:\\Users\\alice\\.ssh",
+        prompt_runner=prompt_runner,
+        tool_runner=tool_runner,
+        policy_audit=audit,
+    )
+    assert res_secret["status"] == "failed"
+    assert res_secret["error"] == "policy_denied"
+    assert res_secret["failed_step_id"] == "m1"
+    tool_runner.assert_not_awaited()
+    events = audit.list_events(limit=5)
+    assert events[0]["rule"] == "deny_secret_path"
+
+    # 2. Chat mode denies workflow_chain tools with deny_chat_mode
+    chat_chain = {
+        "id": "c-chat-tool",
+        "name": "Chat Tool",
+        "mode": "chat",
+        "variables": {},
+        "steps": [
+            {"id": "m1", "type": "tool", "tool_name": "search_project_memory", "arguments": {"query": "auth"}},
+        ],
+    }
+    res_chat = await execute_workflow_chain(
+        chat_chain,
+        workspace=str(tmp_path),
+        prompt_runner=prompt_runner,
+        tool_runner=tool_runner,
+        policy_audit=audit,
+    )
+    assert res_chat["status"] == "failed"
+    assert res_chat["error"] == "policy_denied"
+    assert res_chat["failed_step_id"] == "m1"
+    tool_runner.assert_not_awaited()
+    events_after = audit.list_events(limit=5)
+    assert events_after[0]["rule"] == "deny_chat_mode"
+
+
+@pytest.mark.asyncio
+async def test_mcp_run_workflow_chain_coerces_string_exit_code_and_handles_sqlite_error(tmp_path, monkeypatch):
+    import sqlite3
+
+    client = MagnitudeClient(base_url="http://127.0.0.1:10100/inference/v1")
+    server = create_server(
+        magnitude_client=client,
+        task_manager=TaskManager(max_concurrent=1),
+        session_store=SessionStore(tmp_path),
+    )
+
+    saved = _extract_payload(
+        await server.call_tool(
+            "magnitude_save_workflow_chain",
+            {
+                "name": "Parse Tests",
+                "mode": "readonly",
+                "variables": {"rc": "0"},
+                "steps": [
+                    {
+                        "id": "parse",
+                        "type": "tool",
+                        "tool_name": "parse_test_output",
+                        "arguments": {
+                            "output": "=== 2 passed in 0.12s ===",
+                            "runner": "pytest",
+                            "exit_code": "{{rc}}",
+                        },
+                    }
+                ],
+            },
+        )
+    )
+    assert saved["status"] == "ok"
+    chain_id = saved["chain"]["id"]
+
+    # Interpolated "0" must coerce to int 0 -> passed=True (string "0" != 0 would fail!)
+    ran_zero = _extract_payload(
+        await server.call_tool(
+            "magnitude_run_workflow_chain",
+            {"chain_id": chain_id, "variables": {"rc": "0"}},
+        )
+    )
+    assert ran_zero["status"] == "ok"
+    parsed_zero = json.loads(ran_zero["results"][0]["output"])
+    assert parsed_zero["passed"] is True
+    assert parsed_zero["passed_count"] == 2
+    assert "exit_code=" not in parsed_zero["summary"]
+
+    # Interpolated "1" must coerce to int 1 -> passed=False with exit_code=1
+    ran_one = _extract_payload(
+        await server.call_tool(
+            "magnitude_run_workflow_chain",
+            {"chain_id": chain_id, "variables": {"rc": "1"}},
+        )
+    )
+    assert ran_one["status"] == "ok"
+    parsed_one = json.loads(ran_one["results"][0]["output"])
+    assert parsed_one["passed"] is False
+    assert "exit_code=1" in parsed_one["summary"]
+
+    # Simulate sqlite3.Error raised inside execute_workflow_chain
+    async def _boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("magnitude_subagent.main.execute_workflow_chain", _boom)
+    err = _extract_payload(
+        await server.call_tool("magnitude_run_workflow_chain", {"chain_id": chain_id})
+    )
+    assert err["status"] == "error"
+    assert err["error"] == "workflow_chains_unavailable"
+    assert "database is locked" in err["detail"]

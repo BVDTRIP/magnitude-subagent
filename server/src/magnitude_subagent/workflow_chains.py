@@ -238,7 +238,24 @@ def validate_workflow_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]
                 if bid not in step_by_id:
                     raise ValueError(f"Loop step '{sid}' references unknown body_step_id '{bid}'.")
 
-    # Third pass: detect cycles and excessive nesting depth in loop body_step_ids.
+    # Third pass: detect cycles, excessive nesting depth, and cross-boundary condition jumps in loop bodies.
+    for step in normalized:
+        if step["type"] != "loop":
+            continue
+        loop_id = step["id"]
+        body_set = set(step["body_step_ids"])
+        for bid in step["body_step_ids"]:
+            body_step = step_by_id[bid]
+            if body_step["type"] != "condition":
+                continue
+            for field in ("then_step_id", "else_step_id"):
+                target = body_step.get(field)
+                if target is not None and target not in body_set:
+                    raise ValueError(
+                        f"Condition step '{bid}' inside loop '{loop_id}' cannot jump to "
+                        f"{field} '{target}' outside the loop's body_step_ids."
+                    )
+
     def _check_loop_depth(loop_id: str, stack: set[str], depth: int) -> None:
         if depth > MAX_WORKFLOW_DEPTH:
             raise ValueError(
@@ -468,8 +485,13 @@ async def execute_workflow_chain(
         if step_type == "tool":
             tool_name = step["tool_name"]
             rendered_args = _interpolate_value(step.get("arguments") or {}, variables)
+            policy_args = (
+                {**rendered_args, "workspace": workspace}
+                if workspace and not rendered_args.get("workspace")
+                else rendered_args
+            )
             route = "workflow_chain" if tool_name in SAFE_WORKFLOW_TOOLS else "sdk_tool"
-            decision = evaluate_tool_policy(tool_name, rendered_args, mode=mode, route=route)
+            decision = evaluate_tool_policy(tool_name, policy_args, mode=mode, route=route)
             level = resolve_permission_level(tool_name, decision)
 
             if level == "deny":
