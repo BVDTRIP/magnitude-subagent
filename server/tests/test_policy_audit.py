@@ -310,5 +310,63 @@ def test_evaluate_tool_policy_denies_secret_paths_in_all_modes() -> None:
             assert decision.rule != "deny_secret_path"
 
 
+def test_evaluate_tool_policy_denies_workflow_chain_tools_in_chat_mode() -> None:
+    for tool in (
+        "repo_map",
+        "search_project_memory",
+        "search_sessions",
+        "ast_preview",
+        "parse_test_output",
+        "rtk_filter",
+        "codemode_search",
+    ):
+        chat_decision = evaluate_tool_policy(tool, {}, mode="chat", route="workflow_chain")
+        assert chat_decision.decision == "deny"
+        assert chat_decision.rule == "deny_chat_mode"
+        assert resolve_permission_level(tool, chat_decision) == "deny"
+
+        ro_decision = evaluate_tool_policy(tool, {}, mode="readonly", route="workflow_chain")
+        assert ro_decision.decision == "allow"
+        assert resolve_permission_level(tool, ro_decision) == "allow"
+
+
+@pytest.mark.asyncio
+async def test_build_agent_config_enforces_pre_execution_deny_secret_path_policy(tmp_path: Path) -> None:
+    from google.antigravity import types
+    from google.antigravity.hooks import policy
+    from magnitude_subagent.agent_runner import build_agent_config
+
+    req = AgentRunRequest(
+        prompt="inspect files",
+        model="m1",
+        base_url="http://127.0.0.1:10100/inference/v1",
+        workspace=str(tmp_path),
+        mode="coding",
+        allow_shell=True,
+    )
+    cfg, _ = build_agent_config(req, tmp_path / "sessions")
+    policy_names = [getattr(p, "name", "") for p in (cfg.policies or [])]
+    assert "deny_secret_path" in policy_names
+
+    decide_hook = policy.enforce(cfg.policies)
+    secret_read = await decide_hook.run(
+        None,
+        types.ToolCall(id="tc-sec-1", name="read_file", args={"path": str(tmp_path / ".env")}),
+    )
+    assert secret_read.allow is False
+
+    secret_ssh = await decide_hook.run(
+        None,
+        types.ToolCall(id="tc-sec-2", name="run_command", args={"CommandLine": "cat ~/.ssh/id_rsa"}),
+    )
+    assert secret_ssh.allow is False
+
+    safe_read = await decide_hook.run(
+        None,
+        types.ToolCall(id="tc-ok-1", name="read_file", args={"path": str(tmp_path / ".env.example")}),
+    )
+    assert safe_read.allow is True
+
+
 
 

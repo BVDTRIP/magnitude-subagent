@@ -95,7 +95,7 @@ export interface WorkflowChainStepResult {
   type: string;
   status: string;
   output?: string;
-  tool?: string;
+  tool_name?: string;
   memory_id?: string;
   title?: string;
   iterations?: number;
@@ -1073,6 +1073,9 @@ export function WorkspacePanel({
                     label={chainRunResult.status}
                   />
                   <Token label={`${chainRunResult.stepsExecuted} steps`} size="sm" />
+                  {chainRunResult.failedStepId && (
+                    <Token label={`failed: ${chainRunResult.failedStepId}`} size="sm" color="gray" />
+                  )}
                 </HStack>
                 <Button label="Clear" size="sm" variant="ghost" onClick={() => setChainRunResult(null)} />
               </HStack>
@@ -1091,7 +1094,7 @@ export function WorkspacePanel({
                           <HStack gap={1} wrap="wrap">
                             <Token label={step.type} size="sm" color="blue" />
                             <Token label={step.status} size="sm" />
-                            {step.tool && <Token label={step.tool} size="sm" color="gray" />}
+                            {step.tool_name && <Token label={step.tool_name} size="sm" color="gray" />}
                           </HStack>
                         </HStack>
                         <CodeBlock

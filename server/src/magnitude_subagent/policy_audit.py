@@ -32,6 +32,15 @@ CODEMODE_MUTATING_TOOLS = frozenset({
 
 _WRITE_TOOLS = frozenset({"write_file", "create_file", "edit_file", "replace_file_content", "multi_replace_file_content", "delete_file"})
 _READ_TOOLS = frozenset({"read_file", "list_dir", "list_directory", "search_directory", "find_file", "find_by_name", "grep_search", "view_file", "view_file_outline", "view_code_item"}) | CODEMODE_READONLY_TOOLS
+_WORKFLOW_CHAIN_TOOLS = frozenset({
+    "repo_map",
+    "parse_test_output",
+    "search_sessions",
+    "search_project_memory",
+    "ast_preview",
+    "rtk_filter",
+    "codemode_search",
+})
 _WEB_TOOLS = frozenset({"search_web", "read_url_content", "fetch_url"})
 _SHELL_TOOLS = frozenset({"run_command"})
 _KNOWN_TOOLS = _SHELL_TOOLS | _WEB_TOOLS | _WRITE_TOOLS | _READ_TOOLS | CODEMODE_MUTATING_TOOLS
@@ -95,8 +104,14 @@ def evaluate_tool_policy(
             return PolicyDecision("deny", "deny_web_disabled", "Web tools are disabled for this run.", route, tool, mode, ts)
         return PolicyDecision("allow", "allow_web_enabled", "Web tool permitted.", route, tool, mode, ts)
 
-    if mode == "chat" and (tool in _WRITE_TOOLS or tool in _READ_TOOLS or tool in CODEMODE_MUTATING_TOOLS):
-        return PolicyDecision("deny", "deny_chat_mode", "Workspace file tools are disabled in chat mode.", route, tool, mode, ts)
+    if mode == "chat" and (
+        route == "workflow_chain"
+        or tool in _WRITE_TOOLS
+        or tool in _READ_TOOLS
+        or tool in CODEMODE_MUTATING_TOOLS
+        or tool in _WORKFLOW_CHAIN_TOOLS
+    ):
+        return PolicyDecision("deny", "deny_chat_mode", "Workspace and workflow tools are disabled in chat mode.", route, tool, mode, ts)
 
     if mode == "readonly" and (tool in _WRITE_TOOLS or tool in CODEMODE_MUTATING_TOOLS):
         return PolicyDecision("deny", "deny_readonly_mode", "Write tools are disabled in readonly mode.", route, tool, mode, ts)

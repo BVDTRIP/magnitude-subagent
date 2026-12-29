@@ -870,10 +870,23 @@ def create_server(
                 )
                 return json.dumps({**res, "rendered": render_repo_map_section(res)})
             if tool_name == "parse_test_output":
+                raw_exit = args.get("exit_code")
+                exit_code: int | None
+                if raw_exit is None or raw_exit == "":
+                    exit_code = None
+                elif isinstance(raw_exit, bool):
+                    raise ValueError("parse_test_output exit_code must be an integer.")
+                elif isinstance(raw_exit, int):
+                    exit_code = raw_exit
+                elif isinstance(raw_exit, str):
+                    stripped = raw_exit.strip()
+                    exit_code = int(stripped) if stripped else None
+                else:
+                    raise ValueError("parse_test_output exit_code must be an integer.")
                 res = parse_test_output(
                     str(args.get("output", "")),
                     runner=str(args.get("runner", "auto")),
-                    exit_code=args.get("exit_code"),
+                    exit_code=exit_code,
                 )
                 return json.dumps(res)
             if tool_name == "search_sessions":
@@ -937,6 +950,8 @@ def create_server(
             return _error_payload(exc.code, exc.detail)
         except (AstPreviewError, RtkFilterError) as exc:
             return _error_payload(exc.code, str(exc))
+        except sqlite3.Error as exc:
+            return _error_payload("workflow_chains_unavailable", str(exc))
         except ValueError as exc:
             return _error_payload("invalid_workflow_chain", str(exc))
         return {"chain_id": chain_id, **result}

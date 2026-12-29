@@ -6,6 +6,8 @@ import {
   buildRewindCheckpointArgs,
   buildRunWorkflowChainArgs,
   validateWorkflowPresetDraft,
+  type WorkflowChainRunResult,
+  type WorkflowChainStepResult,
 } from './WorkspacePanel';
 
 describe('parseSamplingHint', () => {
@@ -213,5 +215,28 @@ describe('buildRunWorkflowChainArgs', () => {
     if (!res.ok) {
       expect(res.error.length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('WorkflowChainStepResult schema alignment', () => {
+  it('types backend tool_name on step results and failedStepId on run result', () => {
+    const step: WorkflowChainStepResult = {
+      step_id: 's1',
+      type: 'tool',
+      status: 'ok',
+      tool_name: 'repo_map',
+      output: '{}',
+    };
+    const run: WorkflowChainRunResult = {
+      chainId: 'chain-1',
+      chainName: 'Map',
+      status: 'failed',
+      stepsExecuted: 1,
+      results: [step],
+      lastOutput: '',
+      failedStepId: 's2',
+    };
+    expect(step.tool_name).toBe('repo_map');
+    expect(run.failedStepId).toBe('s2');
   });
 });
