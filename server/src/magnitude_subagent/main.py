@@ -31,6 +31,7 @@ from magnitude_subagent.agent_runner import (
 from magnitude_subagent.approval_queue import ApprovalQueueStore
 from magnitude_subagent.ast_preview import AstPreviewError, search_python
 from magnitude_subagent.capability_orchestrator import format_capability_brief, orchestrate_agent_turn
+from magnitude_subagent.checkpoints import CheckpointStore
 from magnitude_subagent.codemode_client import CodemodeClient, CodemodeError
 from magnitude_subagent.context_compaction import compact_turns
 from magnitude_subagent.rtk_filter import RtkFilterError, filter_output
@@ -113,6 +114,7 @@ def create_server(
     policy_audit = PolicyAuditStore(store.save_dir / "policy-audit.sqlite3")
     approval_queue = ApprovalQueueStore(store.save_dir / "approval-queue.sqlite3", policy_audit=policy_audit)
     staged_changes = StagedChangeStore(store.save_dir / "staged-changes.sqlite3")
+    checkpoints = CheckpointStore(store.save_dir / "checkpoints.sqlite3", policy_audit=policy_audit)
     workflow_presets = WorkflowPresetStore(store.save_dir / "workflow-presets.sqlite3")
     try:
         workflow_presets.seed_builtin_presets()
@@ -928,6 +930,62 @@ def create_server(
         except sqlite3.Error:
             return _error_payload("staged_changes_unavailable", "The staged changes database is unavailable.")
         return {"status": "ok", "changes": changes}
+
+    @server.tool()
+    async def magnitude_create_checkpoint(
+        workspace: str,
+        rel_paths: list[str],
+        conversation_id: str | None = None,
+        label: str = "",
+    ) -> dict[str, Any]:
+        """Snapshot 1..100 workspace files into a bounded turn checkpoint before editing."""
+        try:
+            checkpoint = checkpoints.create_checkpoint(
+                workspace,
+                rel_paths,
+                conversation_id=conversation_id,
+                label=label,
+            )
+        except ValueError as exc:
+            return _error_payload("invalid_checkpoint", str(exc))
+        except (OSError, sqlite3.Error) as exc:
+            return _error_payload("checkpoints_unavailable", f"Failed to create checkpoint: {exc}")
+        return {"status": "ok", "checkpoint": checkpoint}
+
+    @server.tool()
+    async def magnitude_list_checkpoints(
+        workspace: str,
+        conversation_id: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """List recent workspace turn checkpoints with per-state entry counts."""
+        try:
+            items = checkpoints.list_checkpoints(
+                workspace,
+                conversation_id=conversation_id,
+                limit=limit,
+            )
+        except ValueError as exc:
+            return _error_payload("invalid_checkpoint", str(exc))
+        except sqlite3.Error:
+            return _error_payload("checkpoints_unavailable", "The checkpoints database is unavailable.")
+        return {"status": "ok", "checkpoints": items}
+
+    @server.tool()
+    async def magnitude_rewind_checkpoint(
+        checkpoint_id: str,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Rewind workspace files to their pre-turn state at or after `checkpoint_id`."""
+        try:
+            result = checkpoints.rewind(checkpoint_id, dry_run=dry_run)
+        except KeyError:
+            return _error_payload("unknown_checkpoint", f"No checkpoint with ID '{checkpoint_id}' exists.")
+        except ValueError as exc:
+            return _error_payload("invalid_checkpoint_rewind", str(exc))
+        except (OSError, sqlite3.Error) as exc:
+            return _error_payload("checkpoints_unavailable", f"Failed to rewind checkpoint: {exc}")
+        return {"status": "ok", "rewind": result}
 
     @server.tool()
     async def magnitude_orchestrate_turn(
