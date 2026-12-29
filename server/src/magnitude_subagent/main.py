@@ -289,6 +289,27 @@ def create_server(
         compacted = compact_turns(turns, keep_recent=clamped_keep, max_chars=clamped_max_chars)
         return {"status": "ok", "conversation_id": conversation_id, **compacted}
 
+    @server.tool()
+    async def magnitude_search_sessions(
+        query: str,
+        exclude_conversation_id: str | None = None,
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Search saved Magnitude subagent session transcripts and return ranked bounded excerpts."""
+        excluded = (
+            exclude_conversation_id.strip()
+            if isinstance(exclude_conversation_id, str) and exclude_conversation_id.strip()
+            else None
+        )
+        try:
+            return store.search_sessions(
+                query,
+                exclude_conversation_id=excluded,
+                limit=limit,
+            )
+        except ValueError as exc:
+            return _error_payload("query_too_vague", str(exc))
+
     @server.tool(title="Magnitude Chat", meta=PANE_UI_META)
     async def magnitude_open_chat(conversation_id: str | None = None) -> dict[str, Any]:
         """Open the Magnitude Subagent Chat panel (side pane or sidebar)."""

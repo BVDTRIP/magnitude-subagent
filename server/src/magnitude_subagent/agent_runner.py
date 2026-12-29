@@ -22,6 +22,7 @@ from magnitude_subagent.loop_guard import LoopGuard
 from magnitude_subagent.project_rules import load_workspace_rules
 from magnitude_subagent.rtk_filter import rtk_git_status
 from magnitude_subagent.session_export import transcript_fingerprint
+from magnitude_subagent.session_search import extract_query_terms, rank_session_hits
 from magnitude_subagent.tool_error_hints import explain_tool_error
 from magnitude_subagent.config_loader import (
     load_allowlisted_mcp_servers,
@@ -321,6 +322,71 @@ class SessionStore:
             )
         sessions.sort(key=lambda s: s["updated_at"], reverse=True)
         return sessions[:limit]
+
+    def search_sessions(
+        self,
+        query: str,
+        *,
+        exclude_conversation_id: str | None = None,
+        limit: int = 5,
+        max_sessions: int = 200,
+    ) -> dict[str, Any]:
+        """Search up to `max_sessions` most-recent saved transcripts and return ranked bounded excerpts."""
+        if not extract_query_terms(query):
+            raise ValueError("query_too_vague")
+        if not self.save_dir.is_dir():
+            return rank_session_hits(
+                query,
+                [],
+                exclude_conversation_id=exclude_conversation_id,
+                limit=limit,
+            )
+
+        candidates: list[tuple[float, str, dict[str, Any]]] = []
+        for meta_file in self.save_dir.glob("*.meta.json"):
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            try:
+                conv_id = str(meta.get("conversation_id") or meta_file.name.removesuffix(".meta.json"))
+                if not conv_id:
+                    continue
+                if exclude_conversation_id is not None and conv_id == exclude_conversation_id:
+                    continue
+                updated_at = float(meta.get("updated_at") or meta_file.stat().st_mtime)
+            except (OSError, ValueError, TypeError, OverflowError, AttributeError):
+                continue
+            if not math.isfinite(updated_at):
+                continue
+            candidates.append((updated_at, conv_id, meta))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        capped = candidates[: max(1, int(max_sessions))]
+
+        loaded: list[dict[str, Any]] = []
+        for updated_at, conv_id, meta in capped:
+            try:
+                turns = self.load_transcript(conv_id, strict=True)
+            except (OSError, ValueError):
+                continue
+            loaded.append(
+                {
+                    "conversation_id": conv_id,
+                    "title": str(meta.get("title") or ""),
+                    "updated_at": updated_at,
+                    "turns": turns,
+                }
+            )
+
+        return rank_session_hits(
+            query,
+            loaded,
+            exclude_conversation_id=exclude_conversation_id,
+            limit=limit,
+        )
 
     def fork_session(self, conversation_id: str, up_to_turn: int) -> str:
         """Create an archived fork containing the first `up_to_turn` turns without mutating the source."""
