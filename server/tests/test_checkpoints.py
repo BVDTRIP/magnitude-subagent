@@ -377,3 +377,37 @@ async def test_mcp_checkpoint_tools_registered_and_record_audit(tmp_path: Path) 
         ev["rule"] == "checkpoint_rewind" and ev["decision"] == "allow"
         for ev in audit["events"]
     )
+
+
+def test_checkpoint_and_rewind_reject_directory_targets_without_partial_mutation(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    existing_dir = workspace / "subdir"
+    existing_dir.mkdir()
+
+    store = CheckpointStore(tmp_path / "checkpoints.sqlite3")
+
+    # 1. Directory target at create_checkpoint time must fail with ValueError (and in _snapshot_file).
+    with pytest.raises(ValueError, match="directory"):
+        store.create_checkpoint(str(workspace), ["subdir"])
+    with pytest.raises(ValueError, match="directory"):
+        store._snapshot_file(existing_dir)
+
+    # 2. Missing path created as a directory before rewind must fail closed in pre-validation
+    #    before any earlier sorted file ("a_first.txt") is mutated.
+    first_file = workspace / "a_first.txt"
+    first_file.write_text("v1\n", encoding="utf-8")
+    cp = store.create_checkpoint(str(workspace), ["a_first.txt", "z_becomes_dir"])
+
+    first_file.write_text("v2\n", encoding="utf-8")
+    became_dir = workspace / "z_becomes_dir"
+    became_dir.mkdir()
+
+    with pytest.raises(ValueError, match="directory"):
+        store.rewind(cp["id"])
+
+    # Earlier file must remain untouched and checkpoint must still exist.
+    assert first_file.read_text(encoding="utf-8") == "v2\n"
+    assert became_dir.is_dir()
+    assert len(store.list_checkpoints(str(workspace))) == 1
+
